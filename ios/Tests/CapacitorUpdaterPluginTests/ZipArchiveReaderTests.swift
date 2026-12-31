@@ -67,6 +67,20 @@ final class ZipArchiveReaderTests: XCTestCase {
         XCTAssertEqual(try readAll(reader, reader.entries[3]), empty)
     }
 
+    func testDeflatedEntriesWithDifferentInputAndOutputSizes() throws {
+        let payloads = [Data(), Data([42]), compressibleData(count: 4097), randomData(count: 4096)]
+        var writer = TestZipWriter()
+        for (index, payload) in payloads.enumerated() {
+            writer.addFile("entry-\(index)", payload, method: .deflate)
+        }
+        let reader = try ZipArchiveReader(url: try writeZip(writer, zip64: true))
+        for (index, payload) in payloads.enumerated() {
+            let entry = reader.entries[index]
+            XCTAssertEqual(try readAll(reader, entry, bufferSize: 256 * 1024), payload)
+            XCTAssertEqual(try readAll(reader, entry, bufferSize: 4096), payload)
+        }
+    }
+
     func testReadsIncompressibleDeflatedEntryWithSmallBuffer() throws {
         let payload = randomData(count: 200_000)
         var writer = TestZipWriter()
@@ -263,7 +277,7 @@ final class ZipArchiveReaderTests: XCTestCase {
 
     func testRejectsDeflatedOutputThatDiffersFromDeclaredSize() throws {
         let payload = compressibleData(count: 100_000)
-        for declaredSize: UInt32 in [10, 200_000] {
+        for declaredSize: UInt32 in [0, 10, 200_000] {
             var writer = TestZipWriter()
             writer.addFile("app.js", payload, method: .deflate)
             var data = writer.build()

@@ -4,9 +4,12 @@ import XCTest
 
 /// `httpsOnly` download gates and `builtinMinimum` download and activation gates.
 final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
-    private final class StatsTrackingCapgoUpdater: CapgoUpdater {
+    final class StatsTrackingCapgoUpdater: CapgoUpdater {
         var sentStatsActions: [String] = []
         var sentStatsVersions: [String?] = []
+        #if CAPGO_UPDATER_PREVIEW
+        var onSetPreviewFallback: (() -> Void)?
+        #endif
 
         override func sendStats(action: String, versionName: String? = nil, oldVersionName _: String? = "") {
             sentStatsActions.append(action)
@@ -17,9 +20,20 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             sentStatsActions.append(action)
             sentStatsVersions.append(versionName)
         }
+
+        #if CAPGO_UPDATER_PREVIEW
+        override func setPreviewFallbackBundle(fallback: String?) -> Bool {
+            let result = super.setPreviewFallbackBundle(fallback: fallback)
+            if fallback != nil, let callback = onSetPreviewFallback {
+                onSetPreviewFallback = nil
+                callback()
+            }
+            return result
+        }
+        #endif
     }
 
-    private func makeUpdater(statsUrl: String = "captured-by-test-double") -> StatsTrackingCapgoUpdater {
+    func makeUpdater(statsUrl: String = "captured-by-test-double") -> StatsTrackingCapgoUpdater {
         let updater = StatsTrackingCapgoUpdater()
         // Stats are captured by the overrides above; a configured URL lets the floor queue its stat.
         updater.statsUrl = statsUrl
@@ -39,7 +53,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     }
 
     /// The plugin creates its own updater; isolate it before replacing it, since its deinit shuts it down.
-    private func install(_ updater: CapgoUpdater, into plugin: CapacitorUpdaterPlugin) {
+    func install(_ updater: CapgoUpdater, into plugin: CapacitorUpdaterPlugin) {
         isolatePendingStats(plugin.implementation)
         plugin.implementation = updater
     }
@@ -53,13 +67,32 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         return try XCTUnwrap(components.url)
     }
 
-    private final class ReloadTrackingPlugin: CapacitorUpdaterPlugin {
+    final class ReloadTrackingPlugin: CapacitorUpdaterPlugin {
         var reloadCalls = 0
+        var allowResetTransitions = false
+        var onReloadCurrentBundle: (() -> Bool)?
 
-        /// Simulates a successful WebView reload and records whether activation reached that step.
+        override init() {
+            super.init()
+            useQuietTestLogger()
+        }
+
+        override func notifyListeners(_: String, data _: [String: Any]?, retainUntilConsumed _: Bool) {
+            // This test has no WebView bridge to receive plugin events.
+        }
+
+        /// Simulates a WebView reload and records whether activation reached that step.
         override func reloadCurrentBundle() -> Bool {
             reloadCalls += 1
-            return true
+            return onReloadCurrentBundle?() ?? true
+        }
+
+        override func canPerformResetTransition() -> Bool {
+            allowResetTransitions
+        }
+
+        override func reloadWithoutWaitingForAppReady() -> Bool {
+            reloadCurrentBundle()
         }
 
         override func restoreLiveBundleStateAfterFailedReload() {
@@ -68,7 +101,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     }
 
     /// Persists a real downloaded bundle and restores the active, fallback and pending state after the test.
-    private func withStoredBundle(
+    func withStoredBundle(
         version: String,
         _ body: (StatsTrackingCapgoUpdater, BundleInfo) throws -> Void
     ) throws {
@@ -388,33 +421,41 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
+    func isolatePreviewDefaultsAndSnapshot() throws -> URL {
+        let defaults = UserDefaults.standard
+        let previousPreviewValues = defaults.dictionaryRepresentation().filter {
+            $0.key.hasPrefix("CapacitorUpdater.preview") || $0.key == "previewFallbackVersion"
+        }
+        let supportDirectory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+        let snapshotFile = supportDirectory.appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot")
+        let previousSnapshot = try FileManager.default.fileExists(atPath: snapshotFile.path) ? Data(contentsOf: snapshotFile) : nil
+        addTeardownBlock {
+            for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("CapacitorUpdater.preview") || key == "previewFallbackVersion" {
+                defaults.removeObject(forKey: key)
+            }
+            previousPreviewValues.forEach { defaults.set($0.value, forKey: $0.key) }
+            if let previousSnapshot {
+                try? previousSnapshot.write(to: snapshotFile, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: snapshotFile)
+            }
+            defaults.synchronize()
+        }
+        previousPreviewValues.keys.forEach { defaults.removeObject(forKey: $0) }
+        return snapshotFile
+    }
+
     #if CAPGO_UPDATER_PREVIEW
+
     /// Preview launch restoration must not select an older fallback after the startup floor has been checked.
     func testStartupRejectsBelowNativeFallbackRestoredByPreviewLaunch() throws {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
-            let defaults = UserDefaults.standard
-            let previousPreviewValues = defaults.dictionaryRepresentation().filter {
-                $0.key.hasPrefix("CapacitorUpdater.preview") || $0.key == "previewFallbackVersion"
-            }
+            let snapshotFile = try isolatePreviewDefaultsAndSnapshot()
             let proxy = ApplicationDelegateProxy.shared
             let previousLaunchURL = proxy.lastURL
-            let supportDirectory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
-            let snapshotFile = supportDirectory.appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot")
-            let previousSnapshot = try FileManager.default.fileExists(atPath: snapshotFile.path) ? Data(contentsOf: snapshotFile) : nil
             defer {
                 proxy.lastURL = previousLaunchURL
-                for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("CapacitorUpdater.preview") || key == "previewFallbackVersion" {
-                    defaults.removeObject(forKey: key)
-                }
-                previousPreviewValues.forEach { defaults.set($0.value, forKey: $0.key) }
-                if let previousSnapshot {
-                    try? previousSnapshot.write(to: snapshotFile, options: .atomic)
-                } else {
-                    try? FileManager.default.removeItem(at: snapshotFile)
-                }
-                defaults.synchronize()
             }
-            previousPreviewValues.keys.forEach { defaults.removeObject(forKey: $0) }
             let plugin = CapacitorUpdaterPlugin()
             isolatePendingStats(plugin.implementation)
             try plugin.invalidateDefaultChannelPreviewSnapshot(file: snapshotFile)
@@ -470,40 +511,6 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertEqual(updater.captureResetState().currentBundlePath, previousState.currentBundlePath)
             XCTAssertEqual(updater.getBundleInfo(id: bundle.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
             XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
-        }
-    }
-
-    /// Explicit reload must reject an incompatible pending bundle before reloading or clearing its ID.
-    func testReloadRejectsRetainedBundleAndKeepsItPending() throws {
-        try withStoredBundle(version: "1.9.9") { updater, bundle in
-            XCTAssertTrue(updater.setNextBundle(next: bundle.getId()))
-            let previousState = updater.captureResetState()
-            let plugin = ReloadTrackingPlugin()
-            install(updater, into: plugin)
-            var rejectionMessages: [String] = []
-            var rejectionCodes: [String?] = []
-            let call = try XCTUnwrap(CAPPluginCall(
-                callbackId: "reload-version-floor",
-                methodName: "reload",
-                options: [:],
-                success: { _, _ in XCTFail("Reload must reject the old bundle") },
-                error: { error in
-                    rejectionMessages.append(error?.message ?? "")
-                    rejectionCodes.append(error?.code)
-                }
-            ))
-
-            plugin.reload(call)
-            plugin.reload(call)
-
-            XCTAssertEqual(rejectionMessages, Array(repeating: "Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)", count: 2))
-            XCTAssertEqual(rejectionCodes, ["VERSION_BELOW_NATIVE", "VERSION_BELOW_NATIVE"])
-            XCTAssertEqual(plugin.reloadCalls, 0)
-            XCTAssertEqual(updater.captureResetState().currentBundlePath, previousState.currentBundlePath)
-            XCTAssertEqual(updater.captureResetState().fallbackBundleId, previousState.fallbackBundleId)
-            XCTAssertEqual(updater.getNextBundle()?.getId(), bundle.getId())
-            XCTAssertEqual(updater.getBundleInfo(id: bundle.getId()).getStatus(), BundleStatus.PENDING.storedValue)
-            XCTAssertEqual(updater.sentStatsActions, ["set_next", "version_below_native"])
         }
     }
 

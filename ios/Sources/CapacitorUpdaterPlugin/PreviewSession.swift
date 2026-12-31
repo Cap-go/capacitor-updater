@@ -206,6 +206,11 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func listPreviewInfos(cleanup: Bool = true) -> [[String: Any]] {
+        guard !self.previewSessions().isEmpty else {
+            return []
+        }
+
+        // Read sessions again after scanning so cleanup includes changes made during the scan.
         let availableBundleIds = Set(self.implementation.list().map { $0.getId() })
         let currentBundleId = self.implementation.getCurrentBundleId()
         var sessions = self.previewSessions()
@@ -404,7 +409,7 @@ extension CapacitorUpdaterPlugin {
         }
     }
 
-    private func preparePreviewFallbackIfNeeded() -> Bool {
+    func preparePreviewFallbackIfNeeded() -> Bool {
         if self.previewSessionEnabled {
             return true
         }
@@ -415,19 +420,22 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
-        if let previousNext = self.implementation.getNextBundle(),
-           !previousNext.isDeleted(),
-           !previousNext.isErrorStatus() {
-            UserDefaults.standard.set(previousNext.getId(), forKey: self.previewPreviousNextBundleDefaultsKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
-        }
-
         let previousDefaultChannel = self.persistedDefaultChannel()
         guard self.persistDefaultChannelPreviewSnapshot(channel: previousDefaultChannel) else {
             logger.error("Could not durably save the default channel preview snapshot")
             return false
         }
+
+        self.nextBundleLock.lock()
+        if !self.previewSessionEnabled {
+            let previousNextId = self.implementation.captureNextBundleId()
+            if let previousNextId {
+                UserDefaults.standard.set(previousNextId, forKey: self.previewPreviousNextBundleDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
+            }
+        }
+        self.nextBundleLock.unlock()
         UserDefaults.standard.set(self.implementation.appId, forKey: self.previewPreviousAppIdDefaultsKey)
         if let previousDefaultChannel = previousDefaultChannel {
             UserDefaults.standard.set(previousDefaultChannel, forKey: self.previewPreviousDefaultChannelDefaultsKey)
@@ -442,9 +450,24 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
-    private func activatePreviewSessionState() {
+    func activatePreviewSessionState() {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        self.activatePreviewSessionStateLocked(recaptureNextBundle: true, stagedPreviousNextBundleId: nil)
+    }
+
+    private func activatePreviewSessionStateLocked(recaptureNextBundle: Bool, stagedPreviousNextBundleId: String?) {
+        let wasActive = self.previewSessionEnabled
         self.clearIncomingPreviewTransition()
         self.hidePreviewTransitionLoader(reason: "preview-session-started")
+        if !wasActive {
+            let previousNextId = recaptureNextBundle ? self.implementation.captureNextBundleId() : stagedPreviousNextBundleId
+            if let previousNextId {
+                UserDefaults.standard.set(previousNextId, forKey: self.previewPreviousNextBundleDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
+            }
+        }
         self.previewSessionEnabled = true
         self.previewSessionAlertPending = true
         self.implementation.previewSession = true
@@ -557,6 +580,8 @@ extension CapacitorUpdaterPlugin {
 
             self.nextBundleLock.lock()
             let previousState = self.implementation.captureResetState()
+            let stagedWhilePreviewActive = self.previewSessionEnabled
+            let stagedPreviousNextId = stagedWhilePreviewActive ? nil : self.implementation.captureNextBundleId()
             let previousBundleStatus = self.implementation.getBundleInfo(id: id).getStatus()
             guard self.implementation.set(id: id) else {
                 self.nextBundleLock.unlock()
@@ -590,7 +615,10 @@ extension CapacitorUpdaterPlugin {
             let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
             if isCurrentGeneration {
                 self.updateCurrentPreviewSessionMetadata(from: preview)
-                self.activatePreviewSessionState()
+                self.activatePreviewSessionStateLocked(
+                    recaptureNextBundle: stagedWhilePreviewActive,
+                    stagedPreviousNextBundleId: stagedPreviousNextId
+                )
                 _ = self.recordPreviewBundle(bundle)
                 self.notifyBundleSet(bundle)
             }
@@ -623,6 +651,8 @@ extension CapacitorUpdaterPlugin {
 
         self.nextBundleLock.lock()
         let previousState = self.implementation.captureResetState()
+        let stagedWhilePreviewActive = self.previewSessionEnabled
+        let stagedPreviousNextId = stagedWhilePreviewActive ? nil : self.implementation.captureNextBundleId()
         let previousBundleStatus = self.implementation.getBundleInfo(id: trimmedId).getStatus()
         guard self.implementation.set(id: trimmedId) else {
             self.nextBundleLock.unlock()
@@ -654,7 +684,10 @@ extension CapacitorUpdaterPlugin {
         let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
         if isCurrentGeneration {
             self.updateCurrentPreviewSessionMetadata(from: preview)
-            self.activatePreviewSessionState()
+            self.activatePreviewSessionStateLocked(
+                recaptureNextBundle: stagedWhilePreviewActive,
+                stagedPreviousNextBundleId: stagedPreviousNextId
+            )
             _ = self.recordPreviewBundle(bundle)
             self.notifyBundleSet(bundle)
         }
@@ -1409,15 +1442,8 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func restorePreviewPreviousNextBundle() {
-        guard let previousNextBundleId = UserDefaults.standard.string(forKey: self.previewPreviousNextBundleDefaultsKey),
-              !previousNextBundleId.isEmpty else {
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
-            return
-        }
-        if !self.implementation.setNextBundle(next: previousNextBundleId) {
-            logger.warn("Could not restore pre-preview next bundle: \(previousNextBundleId)")
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
-        }
+        let previousNextBundleId = UserDefaults.standard.string(forKey: self.previewPreviousNextBundleDefaultsKey)
+        self.restoreNextBundleSnapshotWithGeneration(previousNextBundleId: previousNextBundleId)
     }
 
     func showPreviewSessionNoticeIfNeeded() {

@@ -1110,6 +1110,15 @@ public class DownloadService extends Worker {
     }
 
     static boolean copyStreamUnchecked(final InputStream input, final File dest, final BooleanSupplier shouldStop) throws IOException {
+        return copyStreamUnchecked(input, dest, shouldStop, -1);
+    }
+
+    static boolean copyStreamUnchecked(
+        final InputStream input,
+        final File dest,
+        final BooleanSupplier shouldStop,
+        final long sizeHint
+    ) throws IOException {
         if (shouldStopTransfer(shouldStop)) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
         }
@@ -1123,7 +1132,7 @@ public class DownloadService extends Worker {
         final File tempFile = File.createTempFile("capgo_asset_", ".tmp", parent);
         try {
             try (FileOutputStream outStream = new FileOutputStream(tempFile)) {
-                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes(sizeHint)];
                 int length;
                 while ((length = input.read(buffer)) != -1) {
                     if (shouldStopTransfer(shouldStop)) {
@@ -1173,7 +1182,7 @@ public class DownloadService extends Worker {
                     if (!verdict) return false;
                 }
                 return verdict != null
-                    ? copyStreamUnchecked(in, dest, shouldStop)
+                    ? copyStreamUnchecked(in, dest, shouldStop, entry.size)
                     : copyStreamIfChecksumMatches(in, dest, expectedHash, shouldStop);
             }
         } catch (IOException e) {
@@ -3831,7 +3840,10 @@ public class DownloadService extends Worker {
         }
     }
 
-    /** Regular file at the manifest path inside the installed bundle, or {@code null}. Symlinks are never followed. */
+    /**
+     * Regular file at the manifest path inside the installed bundle, or {@code null}. Symlinks are never followed.
+     * Files over the manifest size limit are rejected here, so the size API and the update agree on what is reusable.
+     */
     static File resolveCurrentBundleFile(final File bundleRoot, final String fileName) {
         if (bundleRoot == null || fileName == null) {
             return null;
@@ -3839,7 +3851,11 @@ public class DownloadService extends Worker {
         try {
             final String name = fileName.endsWith(".br") ? fileName.substring(0, fileName.length() - 3) : fileName;
             final File resolved = CapgoUpdater.resolveInsideCanonicalBase(bundleRoot, name);
-            return resolved.equals(new File(bundleRoot, name)) && resolved.isFile() ? resolved : null;
+            final boolean reusable =
+                resolved.equals(new File(bundleRoot, name)) &&
+                resolved.isFile() &&
+                resolved.length() <= MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES;
+            return reusable ? resolved : null;
         } catch (IOException invalid) {
             return null;
         }
@@ -3860,7 +3876,7 @@ public class DownloadService extends Worker {
             return false;
         }
         final File source = resolveCurrentBundleFile(bundleRoot, fileName);
-        if (source == null || source.length() > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+        if (source == null) {
             return false;
         }
         try (InputStream input = new FileInputStream(source)) {
