@@ -205,6 +205,7 @@ try {
     }
   }
   const bundles = [];
+  const checksumFormats = new Set();
   for (const testCase of cases) {
     const { zip, checksum, zipPath, files } = await testCase.build();
     const encrypted = unwrap(
