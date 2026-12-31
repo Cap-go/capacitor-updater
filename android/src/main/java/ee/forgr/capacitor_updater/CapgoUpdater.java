@@ -881,6 +881,60 @@ public class CapgoUpdater {
         );
     }
 
+    /**
+     * One persisted record ("version\nchecksum") of the last bundle rolled back for missing notifyAppReady. A single
+     * key keeps storage bounded; a different offer, an explicit set/next/reset/setChannel or a native app update
+     * clears it.
+     */
+    static final String FAILED_ACTIVATION_KEY = "capgo_failed_activation";
+
+    void markFailedActivation(final BundleInfo bundle) {
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor == null || bundle == null || bundle.isBuiltin()) {
+            return;
+        }
+        final String version = bundle.getVersionName();
+        if (version == null || version.isEmpty()) {
+            return;
+        }
+        final String checksum = bundle.getChecksum() == null ? "" : bundle.getChecksum();
+        prefsEditor.putString(FAILED_ACTIVATION_KEY, version + "\n" + checksum);
+        prefsEditor.commit();
+    }
+
+    /**
+     * True when the automatic offer is the exact bundle that already failed activation. Any other offer clears the
+     * record so the next failure starts fresh. A null/empty offered checksum matches on version.
+     */
+    boolean isFailedActivationOffer(final String version, final String offeredChecksum) {
+        final String record = this.prefs == null ? null : this.prefs.getString(FAILED_ACTIVATION_KEY, null);
+        if (record == null || version == null || version.isEmpty()) {
+            return false;
+        }
+        final int split = record.indexOf('\n');
+        final String failedVersion = split < 0 ? record : record.substring(0, split);
+        final String failedChecksum = split < 0 ? "" : record.substring(split + 1);
+        final String offered = offeredChecksum == null ? "" : offeredChecksum;
+        final boolean sameChecksum = failedChecksum.isEmpty() || offered.isEmpty() || failedChecksum.equalsIgnoreCase(offered);
+        if (failedVersion.equals(version) && sameChecksum) {
+            return true;
+        }
+        this.clearFailedActivation();
+        return false;
+    }
+
+    void clearFailedActivation() {
+        if (this.prefs == null || !this.prefs.contains(FAILED_ACTIVATION_KEY)) {
+            return;
+        }
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor == null) {
+            return;
+        }
+        prefsEditor.remove(FAILED_ACTIVATION_KEY);
+        prefsEditor.commit();
+    }
+
     void markInterruptedDownloadBundle(final String bundleId) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor == null || bundleId == null || bundleId.isEmpty()) {
