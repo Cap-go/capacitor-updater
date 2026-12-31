@@ -15,6 +15,7 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 import com.getcapacitor.CapConfig;
 import com.getcapacitor.PluginConfig;
+import com.google.common.util.concurrent.ListenableFuture;
 import java.io.*;
 import java.io.FileInputStream;
 import java.net.HttpURLConnection;
@@ -152,6 +153,16 @@ public class DownloadService extends Worker {
     @androidx.annotation.Nullable
     static Logger logger() {
         return logger;
+    }
+
+    private static void debugManifestFile(String prefix, String value) {
+        final Logger log = logger;
+        if (log == null) return;
+        final Logger.LogLevel level = log.level;
+        // Custom loggers can override debug() independently of the built-in level filter.
+        if (level == null || level == Logger.LogLevel.debug || log.getClass() != Logger.class) {
+            log.debug(prefix + value);
+        }
     }
 
     public static void setLogger(Logger loggerInstance) {
@@ -788,10 +799,13 @@ public class DownloadService extends Worker {
     private synchronized void writeProgress() {
         progressWriting = true;
         sentProgressPercent = lastProgressPercent;
-        setProgressAsync(new Data.Builder().putInt(PERCENT, sentProgressPercent).build()).addListener(
-            this::onProgressWritten,
-            Runnable::run
-        );
+        final ListenableFuture<Void> write = setProgressAsync(new Data.Builder().putInt(PERCENT, sentProgressPercent).build());
+        if (write == null) {
+            // No future to wait on (a custom or test ProgressUpdater): never block later writes or the download.
+            progressWriting = false;
+            return;
+        }
+        write.addListener(this::onProgressWritten, Runnable::run);
     }
 
     // Also runs for failed and cancelled writes, and inline for a write that is already complete.
@@ -1358,11 +1372,12 @@ public class DownloadService extends Worker {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
-                final long sizeHint = entry != null && entry.size < 0 ? -1 : builtinAssetSizeHint(in);
-                if (entry != null && (entry.size < 0 || (entry.size > 0 && sizeHint == entry.size))) {
+                // An unreadable length (-1) never trusts a sized table entry: the asset is hashed instead.
+                final long length = builtinAssetSizeHint(in);
+                if (entry != null && (entry.size < 0 || (entry.size > 0 && length == entry.size))) {
                     return entry.hash.equalsIgnoreCase(expectedHash);
                 }
-                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, sizeHint));
+                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, length));
             }
         } catch (IOException e) {
             return false;
@@ -2033,22 +2048,22 @@ public class DownloadService extends Worker {
                         }
                         try {
                             if (isVerifiedManifestTarget(task.targetFile, task.finalFileHash, shouldStop)) {
-                                if (logger != null) logger.debug("already staged " + task.fileName);
+                                debugManifestFile("already staged ", task.fileName);
                             } else if (
                                 tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop) ||
                                 (!shouldStopTransfer(shouldStop) &&
                                     task.legacyCacheFile != null &&
                                     tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop))
                             ) {
-                                if (logger != null) logger.debug("already cached " + task.fileName);
+                                debugManifestFile("already cached ", task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash, shouldStop)) {
-                                if (logger != null) logger.debug("using builtin asset " + task.fileName);
+                                debugManifestFile("using builtin asset ", task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
-                                if (logger != null) logger.debug("using builtin file " + task.fileName);
+                                debugManifestFile("using builtin file ", task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else if (
@@ -2061,7 +2076,7 @@ public class DownloadService extends Worker {
                                     shouldStop
                                 )
                             ) {
-                                if (logger != null) logger.debug("using current bundle file " + task.fileName);
+                                debugManifestFile("using current bundle file ", task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else {
@@ -3330,7 +3345,7 @@ public class DownloadService extends Worker {
         boolean allowEngine,
         boolean[] engineBodyFailed
     ) throws Exception {
-        if (logger != null) logger.debug("downloadAndVerify " + downloadUrl);
+        debugManifestFile("downloadAndVerify ", downloadUrl);
 
         File finalTargetFile = targetFile;
         File cacheFolder = new File(getApplicationContext().getCacheDir(), "capgo_downloads");

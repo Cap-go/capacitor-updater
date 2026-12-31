@@ -475,7 +475,7 @@ public class ManifestRetriesTest {
             .isStopped();
         doAnswer((call) -> {
             progress.release();
-            return DownloadProgressTest.ProgressWrite.done();
+            return null;
         })
             .when(worker)
             .setProgressAsync(any());

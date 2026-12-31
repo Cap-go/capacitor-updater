@@ -20,6 +20,7 @@ import android.content.Context;
 import androidx.lifecycle.MutableLiveData;
 import androidx.work.Data;
 import androidx.work.ListenableWorker;
+import androidx.work.ProgressUpdater;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 import androidx.work.WorkerParameters;
@@ -807,7 +808,7 @@ public class AndroidManifestReliabilityTest {
         WorkerParameters params = mock(WorkerParameters.class);
         when(params.getId()).thenReturn(workId);
         when(params.getRunAttemptCount()).thenReturn(runAttemptCount);
-        when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
+        when(params.getProgressUpdater()).thenReturn(mock(ProgressUpdater.class));
         when(params.getInputData()).thenReturn(
             new Data.Builder()
                 .putString(DownloadService.ID, id)

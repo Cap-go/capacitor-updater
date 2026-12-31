@@ -573,7 +573,7 @@ public class AndroidCoreHardeningTest {
         WorkerParameters params = mock(WorkerParameters.class);
         when(params.getId()).thenReturn(UUID.randomUUID());
         when(params.getInputData()).thenReturn(Data.EMPTY);
-        when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
+        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
         DownloadService worker = new DownloadService(context, params);
         File cache = new File(context.getCacheDir(), "capgo_downloads");
         assertTrue(cache.isDirectory() || cache.mkdirs());

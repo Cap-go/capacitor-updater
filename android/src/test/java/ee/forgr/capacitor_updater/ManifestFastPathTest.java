@@ -185,7 +185,7 @@ public class ManifestFastPathTest {
             .when(worker)
             .getInputData();
         doReturn(false).when(worker).isStopped();
-        doReturn(DownloadProgressTest.ProgressWrite.done()).when(worker).setProgressAsync(any());
+        doReturn(null).when(worker).setProgressAsync(any());
         DownloadService.setLogger(mock(Logger.class));
 
         final JSONArray manifest = new JSONArray();
