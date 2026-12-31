@@ -2605,7 +2605,7 @@ import UIKit
             ? resolvedBundleDirPath
             : "\(resolvedBundleDirPath)/"
 
-        var allFilesCached = true
+        var checkCacheFirst = true
         for case let fileURL as URL in enumerator {
             autoreleasepool {
                 let resourceValues = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
@@ -2625,29 +2625,25 @@ import UIKit
                     return
                 }
 
-                // After the first miss we need the builtin table anyway, so avoid extra cache probes.
+                // New ZIP filenames can miss both sources. Keep checking the cache first until
+                // an actual builtin candidate needs the hash table, then avoid extra probes.
                 lazy var cacheFile = cacheFolder.appendingPathComponent("\(checksum)_\(fileURL.lastPathComponent)", isDirectory: false)
-                if allFilesCached {
-                    if fileManager.fileExists(atPath: cacheFile.path) {
-                        return
-                    }
-                    allFilesCached = false
+                if checkCacheFirst && fileManager.fileExists(atPath: cacheFile.path) {
+                    return
                 }
 
                 // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
                 // so there's no need to also duplicate this file into the delta cache
                 let builtinLookupName = knownEntry?.originalFileName ?? relativePath
-                let isBuiltinOrigin: Bool
-                if let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: builtinLookupName) {
-                    isBuiltinOrigin = builtinFileMatches(builtinFilePath, expectedHash: checksum)
-                } else {
-                    isBuiltinOrigin = false
-                }
-                if isBuiltinOrigin {
-                    return
+                if let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: builtinLookupName),
+                   !checkCacheFirst || manifest != nil || !Self.builtinPathIsMissing(builtinFilePath) {
+                    checkCacheFirst = false
+                    if builtinFileMatches(builtinFilePath, expectedHash: checksum) {
+                        return
+                    }
                 }
 
-                // Check again on the first miss in case a download finished during the builtin lookup.
+                // A download may have finished during the builtin lookup.
                 if fileManager.fileExists(atPath: cacheFile.path) {
                     return
                 }
@@ -2659,6 +2655,12 @@ import UIKit
                 }
             }
         }
+    }
+
+    // Leave symlinks and inconclusive errors to the normal builtin verifier.
+    private static func builtinPathIsMissing(_ file: URL) -> Bool {
+        var info = Darwin.stat()
+        return Darwin.lstat(file.path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
 
     private func createInfoObject(appIdOverride: String? = nil) -> InfoObject {
