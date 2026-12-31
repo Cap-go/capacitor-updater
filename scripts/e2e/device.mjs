@@ -3,7 +3,15 @@
 // the example app reports its state to. No UI automation driver runs on the device.
 import { spawn } from 'node:child_process';
 
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+
 const APP_ID = 'app.capgo.updater';
+const androidHome = process.env.ANDROID_HOME ?? process.env.ANDROID_SDK_ROOT;
+const ADB =
+  androidHome && existsSync(path.join(androidHome, 'platform-tools', 'adb'))
+    ? path.join(androidHome, 'platform-tools', 'adb')
+    : 'adb';
 const ANDROID_ACTIVITY = `${APP_ID}/.MainActivity`;
 
 function run(command, args, { timeoutMs = 30_000, allowFailure = false, input } = {}) {
@@ -99,7 +107,7 @@ export class AndroidDevice {
 
   adb(args, options) {
     const prefix = this.serial ? ['-s', this.serial] : [];
-    return run('adb', [...prefix, ...args], options);
+    return run(ADB, [...prefix, ...args], options);
   }
 
   async shell(command, options) {
@@ -127,7 +135,7 @@ export class AndroidDevice {
     await this.adb(['reverse', `tcp:${this.port}`, `tcp:${this.port}`]);
     await this.adb(['logcat', '-c'], { allowFailure: true });
     this.logs = new LogStream();
-    this.logs.attach('adb', [...(this.serial ? ['-s', this.serial] : []), 'logcat', '-v', 'time']);
+    this.logs.attach(ADB, [...(this.serial ? ['-s', this.serial] : []), 'logcat', '-v', 'time']);
   }
 
   async install(apkPath) {
