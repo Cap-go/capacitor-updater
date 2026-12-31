@@ -745,6 +745,21 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void truncatedLargeArchiveIsRejectedOnLowRamDevices() throws Exception {
+        CapgoUpdater lowRam = largeZipUpdater(true);
+        File target = new File(perfTestRoot, "truncated").getCanonicalFile();
+        byte[] whole = Files.readAllBytes(writeLargeZip("whole.zip", "last.js", "").toPath());
+        // Cut off the central directory: only complete local entries remain, as after an interrupted transfer.
+        File truncated = new File(perfTestRoot, "truncated.zip");
+        Files.write(truncated.toPath(), Arrays.copyOf(whole, whole.length - 512));
+        org.junit.Assert.assertThrows(
+            java.util.zip.ZipException.class,
+            () -> ParallelZip.extract(lowRam, truncated, target, 4096, 0, 0, () -> false, (ignored) -> {})
+        );
+        org.junit.Assert.assertFalse(target.exists());
+    }
+
+    @Test
     public void largeZip64ArchiveKeepsOrderedReader() throws Exception {
         CapgoUpdater updater = largeZipUpdater(false);
         byte[] plain = Files.readAllBytes(writeLargeZip("plain.zip", "last.js", "").toPath());

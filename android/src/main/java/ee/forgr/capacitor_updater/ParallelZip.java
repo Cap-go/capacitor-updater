@@ -64,9 +64,10 @@ final class ParallelZip {
         long sourceLength = source.length();
         if (sourceLength > MAX_ZIP32_BYTES || root.exists() || bufferSize <= 0) return false;
         boolean large = sourceLength > SMALL_ARCHIVE_BYTES;
-        if (large && updater.isLowRamDevice()) return false;
+        // Inspect first: it reads only the archive tail and rejects a truncated archive, as on every device.
         Zip32Directory directory = inspectSupportedZip32Directory(source);
         if (directory == null) return false;
+        if (large && updater.isLowRamDevice()) return false;
         // The declared index size decides before ZipFile loads the directory.
         if (large && directory.centralDirectorySize > MAX_LARGE_INDEX_BYTES) return false;
         sourceLength = directory.fileLength;
@@ -76,12 +77,9 @@ final class ParallelZip {
         } catch (ZipException error) {
             // Android can reject exact duplicates while indexing, before destination preflight.
             // Only that case can use the existing ordered reader. Other indexing errors remain fatal.
-            // Large archives always used that reader, so it also decides on their indexing errors.
             String message = error.getMessage();
             if (
-                large ||
-                "invalid CEN header (duplicate entry)".equals(message) ||
-                (message != null && message.startsWith("Duplicate entry name:"))
+                "invalid CEN header (duplicate entry)".equals(message) || (message != null && message.startsWith("Duplicate entry name:"))
             ) {
                 return false;
             }
