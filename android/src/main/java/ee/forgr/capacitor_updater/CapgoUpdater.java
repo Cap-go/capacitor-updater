@@ -56,11 +56,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -295,8 +295,30 @@ public class CapgoUpdater {
     private final List<QueuedStatsEvent> statsInFlight = new ArrayList<>();
     private static final Object pendingStatsPersistLock = new Object();
     private final Object statsSchedulerLock = new Object();
-    private final ScheduledExecutorService statsScheduler = Executors.newSingleThreadScheduledExecutor();
+    private final ScheduledExecutorService statsScheduler = createStatsScheduler();
     private ScheduledFuture<?> statsFlushTask = null;
+
+    private static ScheduledExecutorService createStatsScheduler() {
+        final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
+    }
+
+    private static final class CachedContextValue<T> {
+
+        final Context context;
+        final T value;
+
+        CachedContextValue(final Context context, final T value) {
+            this.context = context;
+            this.value = value;
+        }
+    }
+
+    private final Object runtimeEnvCacheLock = new Object();
+    private volatile Boolean cachedIsEmulator;
+    private volatile CachedContextValue<Boolean> cachedIsProd;
+    private volatile CachedContextValue<String> cachedInstallSource;
     private final AtomicBoolean statsFlushInFlight = new AtomicBoolean(false);
     private final AtomicBoolean statsStopped = new AtomicBoolean(false);
     private static final long STATS_FLUSH_INTERVAL_MS = 1000;
@@ -417,14 +439,29 @@ public class CapgoUpdater {
     }
 
     private boolean isProd() {
-        try {
-            final Context context = this.context();
-            if (context == null) {
-                return true; // Default to production if no context
+        final Context context = this.context();
+        if (context == null) {
+            return true; // Default to production if no context
+        }
+        final Context appCtx = context.getApplicationContext();
+        final Context cacheKey = appCtx != null ? appCtx : context;
+        final CachedContextValue<Boolean> cached = this.cachedIsProd;
+        if (cached != null && cached.context == cacheKey) {
+            return cached.value;
+        }
+        synchronized (this.runtimeEnvCacheLock) {
+            final CachedContextValue<Boolean> doubleChecked = this.cachedIsProd;
+            if (doubleChecked != null && doubleChecked.context == cacheKey) {
+                return doubleChecked.value;
             }
-            return (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0;
-        } catch (Exception e) {
-            return true; // Default to production if we can't determine
+            boolean resolved;
+            try {
+                resolved = (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0;
+            } catch (Exception e) {
+                resolved = true; // Default to production if we can't determine
+            }
+            this.cachedIsProd = new CachedContextValue<>(cacheKey, resolved);
+            return resolved;
         }
     }
 
@@ -454,27 +491,45 @@ public class CapgoUpdater {
         if (context == null) {
             return "";
         }
-
-        try {
-            PackageManager packageManager = context.getPackageManager();
-            String packageName = context.getPackageName();
-            String installerPackageName;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                android.content.pm.InstallSourceInfo installSourceInfo = packageManager.getInstallSourceInfo(packageName);
-                installerPackageName = installSourceInfo.getInstallingPackageName();
-                if (installerPackageName == null || installerPackageName.trim().isEmpty()) {
-                    installerPackageName = installSourceInfo.getInitiatingPackageName();
-                }
-            } else {
-                installerPackageName = packageManager.getInstallerPackageName(packageName);
+        final Context appCtx = context.getApplicationContext();
+        final Context cacheKey = appCtx != null ? appCtx : context;
+        final CachedContextValue<String> cached = this.cachedInstallSource;
+        if (cached != null && cached.context == cacheKey) {
+            return cached.value;
+        }
+        synchronized (this.runtimeEnvCacheLock) {
+            final CachedContextValue<String> doubleChecked = this.cachedInstallSource;
+            if (doubleChecked != null && doubleChecked.context == cacheKey) {
+                return doubleChecked.value;
             }
-            return installSourceForInstallerPackage(installerPackageName);
-        } catch (Exception e) {
-            return "";
+            String resolved;
+            try {
+                PackageManager packageManager = context.getPackageManager();
+                String packageName = context.getPackageName();
+                String installerPackageName;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    android.content.pm.InstallSourceInfo installSourceInfo = packageManager.getInstallSourceInfo(packageName);
+                    installerPackageName = installSourceInfo.getInstallingPackageName();
+                    if (installerPackageName == null || installerPackageName.trim().isEmpty()) {
+                        installerPackageName = installSourceInfo.getInitiatingPackageName();
+                    }
+                } else {
+                    installerPackageName = packageManager.getInstallerPackageName(packageName);
+                }
+                resolved = installSourceForInstallerPackage(installerPackageName);
+            } catch (Exception e) {
+                resolved = "";
+            }
+            this.cachedInstallSource = new CachedContextValue<>(cacheKey, resolved);
+            return resolved;
         }
     }
 
     private boolean isEmulator() {
+        final Boolean cached = this.cachedIsEmulator;
+        if (cached != null) {
+            return cached;
+        }
         final String brand = String.valueOf(Build.BRAND);
         final String device = String.valueOf(Build.DEVICE);
         final String fingerprint = String.valueOf(Build.FINGERPRINT);
@@ -483,7 +538,7 @@ public class CapgoUpdater {
         final String manufacturer = String.valueOf(Build.MANUFACTURER);
         final String product = String.valueOf(Build.PRODUCT);
 
-        return (
+        final boolean result =
             (brand.startsWith("generic") && device.startsWith("generic")) ||
             fingerprint.startsWith("generic") ||
             fingerprint.startsWith("unknown") ||
@@ -500,8 +555,9 @@ public class CapgoUpdater {
             product.contains("sdk_gphone64_arm64") ||
             product.contains("vbox86p") ||
             product.contains("emulator") ||
-            product.contains("simulator")
-        );
+            product.contains("simulator");
+        this.cachedIsEmulator = result;
+        return result;
     }
 
     private int calcTotalPercent(final int percent, final int min, final int max) {
@@ -1177,7 +1233,12 @@ public class CapgoUpdater {
                 }
                 reports.put(id, version);
             }
-            if (reports.isEmpty()) return;
+            if (reports.isEmpty()) {
+                if (recoveredReportsWaiting) {
+                    ensureStatsTimerStarted();
+                }
+                return;
+            }
             JSONArray saved = persistStatsQueue(false);
             if (saved == null) return;
             SharedPreferences.Editor acknowledged = prefs.edit();
@@ -6108,10 +6169,14 @@ public class CapgoUpdater {
     }
 
     private JSONObject createInfoObject() throws JSONException {
-        return this.createInfoObject(null);
+        return this.createInfoObject(null, null);
     }
 
     private JSONObject createInfoObject(final String appIdOverride) throws JSONException {
+        return this.createInfoObject(appIdOverride, null);
+    }
+
+    JSONObject createInfoObject(final String appIdOverride, final String versionNameOverride) throws JSONException {
         JSONObject json = new JSONObject();
         json.put("platform", "android");
         json.put("device_id", this.deviceID);
@@ -6120,7 +6185,7 @@ public class CapgoUpdater {
         json.put("version_build", this.versionBuild);
         json.put("version_code", this.versionCode);
         json.put("version_os", this.versionOs);
-        json.put("version_name", this.getCurrentBundle().getVersionName());
+        json.put("version_name", versionNameOverride != null ? versionNameOverride : this.getCurrentBundle().getVersionName());
         json.put("plugin_version", this.pluginVersion);
         json.put("is_emulator", this.isEmulator());
         json.put("is_prod", this.isProd());
@@ -7084,8 +7149,10 @@ public class CapgoUpdater {
 
         JSONObject json;
         try {
-            json = this.createInfoObject();
-            json.put("version_name", versionName);
+            json = this.createInfoObject(null, versionName != null ? versionName : "");
+            if (versionName == null) {
+                json.remove("version_name");
+            }
             json.put("old_version_name", oldVersionName);
             json.put("action", action);
             json.put("timestamp", System.currentTimeMillis());
@@ -7227,6 +7294,7 @@ public class CapgoUpdater {
             collectHandoverEvents(statsQueue, events, owner);
             statsQueue.clear();
         }
+        stopStatsTimerIfIdle();
         if (events.isEmpty()) {
             return;
         }
@@ -7590,9 +7658,44 @@ public class CapgoUpdater {
         }
     }
 
+    /** Caller must hold {@code synchronized (statsQueue)}. */
+    private boolean hasPendingStatsWorkLocked() {
+        return !statsQueue.isEmpty() || !statsInFlight.isEmpty() || recoveredReportsWaiting;
+    }
+
+    /** Cancels the repeating stats flush task when no queued, in-flight, or recovered work remains. */
+    private void stopStatsTimerIfIdle() {
+        synchronized (statsSchedulerLock) {
+            if (statsFlushTask == null) {
+                return;
+            }
+            final boolean hasWork;
+            synchronized (statsQueue) {
+                hasWork = hasPendingStatsWorkLocked();
+            }
+            if (!hasWork) {
+                statsFlushTask.cancel(false);
+                statsFlushTask = null;
+            }
+        }
+    }
+
+    boolean isStatsFlushTimerActiveForTests() {
+        synchronized (statsSchedulerLock) {
+            return statsFlushTask != null && !statsFlushTask.isCancelled() && !statsFlushTask.isDone();
+        }
+    }
+
     private void ensureStatsTimerStarted() {
         synchronized (statsSchedulerLock) {
             if (statsStopped.get() || statsFlushSchedulingDisabledForTests || statsScheduler.isShutdown()) {
+                return;
+            }
+            final boolean hasWork;
+            synchronized (statsQueue) {
+                hasWork = hasPendingStatsWorkLocked();
+            }
+            if (!hasWork) {
                 return;
             }
             final long intervalMs = statsFlushIntervalOverrideMs != null ? statsFlushIntervalOverrideMs : STATS_FLUSH_INTERVAL_MS;
@@ -7642,7 +7745,10 @@ public class CapgoUpdater {
         if (statsStopped.get() || restoredStatsGeneration != statsOwnershipGeneration) {
             return;
         }
-        if (statsQueue.isEmpty() && !recoveredReportsWaiting) return;
+        if (statsQueue.isEmpty() && !recoveredReportsWaiting) {
+            stopStatsTimerIfIdle();
+            return;
+        }
 
         // While Retry-After is active, keep stats queued and skip the network call.
         if (isRemoteBlocked()) {
@@ -7657,6 +7763,7 @@ public class CapgoUpdater {
                 statsInFlight.clear();
             }
             persistStatsQueue();
+            stopStatsTimerIfIdle();
             return;
         }
 
@@ -7858,6 +7965,7 @@ public class CapgoUpdater {
                             }
                         } finally {
                             statsFlushInFlight.set(false);
+                            stopStatsTimerIfIdle();
                         }
                     }
                 }

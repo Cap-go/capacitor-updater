@@ -1444,15 +1444,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             )
         }
 
-        if !osVersionChanged || !nativeVersionChanged {
-            if !osVersionChanged {
+        let shouldPersistOs = !osVersionChanged && previousVersionOs != normalizedVersionOs
+        let shouldPersistNative = !nativeVersionChanged &&
+            (previousVersionBuild != normalizedVersionBuild || previousVersionCode != normalizedVersionCode)
+        if shouldPersistOs || shouldPersistNative {
+            if shouldPersistOs {
                 userDefaults.set(normalizedVersionOs, forKey: self.lastVersionOsDefaultsKey)
             }
-            if !nativeVersionChanged {
+            if shouldPersistNative {
                 userDefaults.set(normalizedVersionBuild, forKey: self.lastVersionBuildDefaultsKey)
                 userDefaults.set(normalizedVersionCode, forKey: self.lastVersionCodeDefaultsKey)
             }
-            userDefaults.synchronize()
         }
     }
 
@@ -6265,9 +6267,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                        !existing.isErrorStatus(),
                        !Self.shouldRetryDownloadForExistingBundle(existing),
                        !self.shouldRetryDownloadForExistingBundle(
-                           existing,
-                           latestVersionName: latestVersionName,
-                           current: current
+                        existing,
+                        latestVersionName: latestVersionName,
+                        current: current
                        ),
                        let requestedManifestEntries {
                         let recorded = self.recordedDownloadFingerprint(bundleId: existing.getId())

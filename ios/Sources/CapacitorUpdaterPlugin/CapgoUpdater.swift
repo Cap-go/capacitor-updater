@@ -120,6 +120,17 @@ import UIKit
     // Cached key ID calculated once from publicKey
     private var cachedKeyId: String?
 
+    private struct RuntimeEnvironmentInfo {
+        let isEmulator: Bool
+        let isProd: Bool
+        let installSource: String?
+    }
+
+    private let runtimeEnvironmentLock = NSLock()
+    private var cachedRuntimeEnvironment: RuntimeEnvironmentInfo?
+    /// Unit tests only: overrides the runtime environment probe to verify once-per-instance caching.
+    internal var runtimeEnvironmentProbeForTesting: (() -> (isEmulator: Bool, isProd: Bool, installSource: String?))?
+
     // Temporary 429 block until this epoch ms (Retry-After / rateLimitResetAt). No sticky latch.
     // Guarded by rateLimitStateLock so concurrent 429s cannot shorten the window or mix metadata.
     private static let rateLimitStateLock = NSLock()
@@ -143,6 +154,14 @@ import UIKit
     private var statsFlushTimer: Timer?
     private var statsStopped = false
     private static let statsFlushInterval: TimeInterval = 1.0
+    /// Unit tests only: overrides the stats flush timer interval for fast lifecycle verification.
+    internal var statsFlushIntervalOverrideForTesting: TimeInterval?
+    /// Unit tests only: reports whether the periodic stats flush timer is currently scheduled.
+    internal var isStatsFlushTimerActiveForTesting: Bool {
+        statsQueueLock.lock()
+        defer { statsQueueLock.unlock() }
+        return statsFlushTimer?.isValid == true
+    }
     private static let maxPendingStats = 200
     // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
     private static let statsBackoffMax: TimeInterval = 60
@@ -1512,15 +1531,7 @@ import UIKit
         statsFlushTimer = nil
         statsQueueLock.unlock()
 
-        if let timer {
-            if Thread.isMainThread {
-                timer.invalidate()
-            } else {
-                DispatchQueue.main.async {
-                    timer.invalidate()
-                }
-            }
-        }
+        invalidateStatsTimer(timer)
 
         // Write the final shutdown snapshot directly under statsPersistLock on the calling thread.
         // Calling statsPersistQueue.sync here would deadlock if deinit runs on statsPersistQueue;
@@ -1650,24 +1661,66 @@ import UIKit
         #endif
     }
 
+    private func runtimeEnvironment() -> RuntimeEnvironmentInfo {
+        runtimeEnvironmentLock.lock()
+        if let cached = cachedRuntimeEnvironment {
+            runtimeEnvironmentLock.unlock()
+            return cached
+        }
+        let testProbe = runtimeEnvironmentProbeForTesting
+        runtimeEnvironmentLock.unlock()
+
+        let resolved: RuntimeEnvironmentInfo
+        if let testProbe {
+            let result = testProbe()
+            resolved = RuntimeEnvironmentInfo(
+                isEmulator: result.isEmulator,
+                isProd: result.isProd,
+                installSource: result.installSource
+            )
+        } else {
+            resolved = computeRuntimeEnvironment()
+        }
+
+        runtimeEnvironmentLock.lock()
+        if let existing = cachedRuntimeEnvironment {
+            runtimeEnvironmentLock.unlock()
+            return existing
+        }
+        cachedRuntimeEnvironment = resolved
+        runtimeEnvironmentLock.unlock()
+        return resolved
+    }
+
+    private func computeRuntimeEnvironment() -> RuntimeEnvironmentInfo {
+        let emulator = self.isEmulator()
+        let isDev = self.isDevEnvironment
+        if isDev {
+            return RuntimeEnvironmentInfo(isEmulator: emulator, isProd: false, installSource: nil)
+        }
+        let hasProvision = self.hasEmbeddedMobileProvision()
+        if hasProvision {
+            return RuntimeEnvironmentInfo(isEmulator: emulator, isProd: false, installSource: nil)
+        }
+        if emulator {
+            return RuntimeEnvironmentInfo(isEmulator: true, isProd: true, installSource: nil)
+        }
+        guard let receiptURL = Bundle.main.appStoreReceiptURL else {
+            return RuntimeEnvironmentInfo(isEmulator: false, isProd: true, installSource: nil)
+        }
+        if receiptURL.lastPathComponent == "sandboxReceipt" {
+            return RuntimeEnvironmentInfo(isEmulator: false, isProd: false, installSource: "testflight")
+        }
+        let source = FileManager.default.fileExists(atPath: receiptURL.path) ? "app_store" : nil
+        return RuntimeEnvironmentInfo(isEmulator: false, isProd: true, installSource: source)
+    }
+
     private func isProd() -> Bool {
-        return !self.isDevEnvironment && !self.isAppStoreReceiptSandbox() && !self.hasEmbeddedMobileProvision()
+        return self.runtimeEnvironment().isProd
     }
 
     private func installSource() -> String? {
-        if isEmulator() || self.isDevEnvironment || self.hasEmbeddedMobileProvision() {
-            return nil
-        }
-        guard let receiptURL = Bundle.main.appStoreReceiptURL else {
-            return nil
-        }
-        if receiptURL.lastPathComponent == "sandboxReceipt" {
-            return "testflight"
-        }
-        guard FileManager.default.fileExists(atPath: receiptURL.path) else {
-            return nil
-        }
-        return "app_store"
+        return self.runtimeEnvironment().installSource
     }
 
     /**
@@ -1950,21 +2003,6 @@ import UIKit
             return true
         }
         return false
-    }
-
-    private func isAppStoreReceiptSandbox() -> Bool {
-
-        if isEmulator() {
-            return false
-        } else {
-            guard let url: URL = Bundle.main.appStoreReceiptURL else {
-                return false
-            }
-            guard url.lastPathComponent == "sandboxReceipt" else {
-                return false
-            }
-            return true
-        }
     }
 
     private func isEmulator() -> Bool {
@@ -2578,7 +2616,8 @@ import UIKit
         }
     }
 
-    private func createInfoObject(appIdOverride: String? = nil) -> InfoObject {
+    internal func createInfoObject(appIdOverride: String? = nil, versionNameOverride: String? = nil) -> InfoObject {
+        let env = self.runtimeEnvironment()
         return InfoObject(
             platform: "ios",
             device_id: self.deviceID,
@@ -2587,11 +2626,11 @@ import UIKit
             version_build: self.versionBuild,
             version_code: self.versionCode,
             version_os: self.versionOs,
-            version_name: self.getCurrentBundle().getVersionName(),
+            version_name: versionNameOverride ?? self.getCurrentBundle().getVersionName(),
             plugin_version: self.pluginVersion,
-            is_emulator: self.isEmulator(),
-            is_prod: self.isProd(),
-            installSource: self.installSource(),
+            is_emulator: env.isEmulator,
+            is_prod: env.isProd,
+            installSource: env.installSource,
             action: nil,
             channel: nil,
             defaultChannel: self.defaultChannel,
@@ -6596,7 +6635,7 @@ import UIKit
         }
 
         let resolvedVersionName = versionName ?? getCurrentBundle().getVersionName()
-        let info = createInfoObject()
+        let info = createInfoObject(versionNameOverride: resolvedVersionName)
 
         let event = StatsEvent(
             platform: info.platform,
@@ -6729,6 +6768,28 @@ import UIKit
         }
     }
 
+    /// Detaches and returns the active stats timer when no queued or in-flight events remain.
+    /// Caller must hold `statsQueueLock`.
+    private func detachIdleStatsTimerLocked() -> Timer? {
+        guard statsQueue.isEmpty && statsInFlight.isEmpty else {
+            return nil
+        }
+        let timer = statsFlushTimer
+        statsFlushTimer = nil
+        return timer
+    }
+
+    private func invalidateStatsTimer(_ timer: Timer?) {
+        guard let timer else { return }
+        if Thread.isMainThread {
+            timer.invalidate()
+        } else {
+            DispatchQueue.main.async {
+                timer.invalidate()
+            }
+        }
+    }
+
     private func ensureStatsTimerStarted() {
         if isStatsStopped() {
             return
@@ -6736,18 +6797,23 @@ import UIKit
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.statsQueueLock.lock()
-            guard !self.statsStopped else {
+            guard !self.statsStopped, !self.statsQueue.isEmpty || !self.statsInFlight.isEmpty else {
+                let idleTimer = self.detachIdleStatsTimerLocked()
                 self.statsQueueLock.unlock()
+                self.invalidateStatsTimer(idleTimer)
                 return
             }
             if self.statsFlushTimer == nil || !self.statsFlushTimer!.isValid {
                 // Use closure-based timer to avoid strong reference cycle
-                self.statsFlushTimer = Timer.scheduledTimer(
-                    withTimeInterval: CapgoUpdater.statsFlushInterval,
+                let interval = self.statsFlushIntervalOverrideForTesting ?? CapgoUpdater.statsFlushInterval
+                let timer = Timer.scheduledTimer(
+                    withTimeInterval: interval,
                     repeats: true
                 ) { [weak self] _ in
                     self?.flushStatsQueue()
                 }
+                timer.tolerance = min(0.1, interval * 0.1)
+                self.statsFlushTimer = timer
             }
             self.statsQueueLock.unlock()
         }
@@ -6772,14 +6838,26 @@ import UIKit
         if isStatsStopped() {
             return
         }
-        // While Retry-After is active, keep stats queued and skip the network call.
-        if isRemoteBlocked() {
+        // Check remote block outside statsQueueLock, while still stopping an idle timer if nothing is pending.
+        let remoteBlocked = isRemoteBlocked()
+
+        statsQueueLock.lock()
+        guard !statsStopped else {
+            statsQueueLock.unlock()
+            return
+        }
+        if statsQueue.isEmpty {
+            let idleTimer = detachIdleStatsTimerLocked()
+            statsQueueLock.unlock()
+            invalidateStatsTimer(idleTimer)
+            return
+        }
+        if remoteBlocked {
+            statsQueueLock.unlock()
             logger.debug("Deferring stats flush until Retry-After expires.")
             return
         }
-
-        statsQueueLock.lock()
-        guard !statsStopped, statsInFlight.isEmpty, !statsQueue.isEmpty else {
+        guard statsInFlight.isEmpty else {
             statsQueueLock.unlock()
             return
         }
@@ -6926,7 +7004,9 @@ import UIKit
         let stopped = statsStopped
         statsFailedAttempts = 0
         statsInFlight.removeAll()
+        let idleTimer = detachIdleStatsTimerLocked()
         statsQueueLock.unlock()
+        invalidateStatsTimer(idleTimer)
         if !stopped {
             persistStatsQueueAsync()
         }
