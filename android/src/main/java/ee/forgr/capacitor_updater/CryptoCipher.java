@@ -674,7 +674,7 @@ public class CryptoCipher {
         BooleanSupplier shouldStop,
         MessageDigest plaintext
     ) throws IOException, GeneralSecurityException {
-        final int bufSize = ioBufferBytes();
+        final int bufSize = ioBufferBytes(inputLength);
         byte[] inBuf = new byte[bufSize];
         final boolean useAsyncWriter = inputLength > ASYNC_DECRYPT_THRESHOLD_BYTES;
         if (useAsyncWriter) {
@@ -1201,8 +1201,12 @@ public class CryptoCipher {
     }
 
     public static String calcChecksum(InputStream inputStream) {
+        return calcChecksum(inputStream, -1);
+    }
+
+    static String calcChecksum(InputStream inputStream, long sizeHint) {
         try {
-            return calcChecksumOrThrow(inputStream);
+            return calcChecksumOrThrow(inputStream, null, ioBufferBytes(sizeHint));
         } catch (IOException error) {
             final Logger log = logger;
             if (log != null) {

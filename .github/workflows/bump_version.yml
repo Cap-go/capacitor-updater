@@ -51,6 +51,21 @@ jobs:
         run: |
           git config --local user.name "github-actions[bot]"
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
+      # This commit may have waited for the tests of an earlier merge, which was released meanwhile. Without that
+      # release the bump would compute the same version again, find its tag, and release nothing.
+      - name: Continue from the last release
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          released=$(git log --format=%s HEAD..origin/main | sed -nE 's/^chore\(release\): ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sed -n 1p)
+          if [[ -n "$released" ]]; then
+            # Only what the release job committed, never a merge that these tests did not cover.
+            git log --reverse --format=%H --author='^github-actions\[bot\] ' HEAD..origin/main | xargs git cherry-pick --empty=drop
+            # Its tag is on a commit main does not have. Record it, so the next bump counts from there.
+            git merge --strategy=ours --no-edit "refs/tags/$released"
+            echo "RELEASE_BASE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          fi
       - name: Update Doc
         run: bun run docgen
       - name: Add doc to github
@@ -64,6 +79,34 @@ jobs:
       - name: Create version bump development
         if: github.ref == 'refs/heads/development'
         run: bunx capacitor-plugin-standard-version@2.0.19 --prerelease alpha --skip.changelog
+      - name: Block a plugin major that does not follow Capacitor
+        # Our plugin major always equals the @capacitor/core major. Never remove this step.
+        run: |
+          node <<'EOF'
+          const { execSync } = require('node:child_process');
+          const pkg = require('./package.json');
+          const range = ['peerDependencies', 'devDependencies', 'dependencies']
+            .map((field) => (pkg[field] || {})['@capacitor/core'])
+            .find(Boolean);
+          if (!range) {
+            console.log('No @capacitor/core dependency, nothing to check.');
+            process.exit(0);
+          }
+          const capacitorMajor = Number((range.match(/\d+/) || [])[0]);
+          const major = Number(pkg.version.split('.')[0]);
+          let previousMajor = major;
+          try {
+            previousMajor = Number(JSON.parse(execSync('git show HEAD~1:package.json').toString()).version.split('.')[0]);
+          } catch {}
+          if (major > capacitorMajor || (major !== previousMajor && major !== capacitorMajor)) {
+            console.error(
+              `::error::Version ${pkg.version} breaks the rule: the plugin major must follow @capacitor/core (${range} -> ${capacitorMajor}). ` +
+                'Breaking changes ship as a minor until Capacitor itself releases a new major.',
+            );
+            process.exit(1);
+          }
+          console.log(`Version ${pkg.version} follows Capacitor ${capacitorMajor}.`);
+          EOF
       - name: Tag existing version on versioned branches
         if: github.ref == 'refs/heads/v5' || github.ref == 'refs/heads/v6' || github.ref == 'refs/heads/v7' || github.ref == 'refs/heads/v8'
         run: |
@@ -90,7 +133,13 @@ jobs:
           remote_repo="https://${GITHUB_ACTOR}:${{ secrets.PERSONAL_ACCESS_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
           git add -A
           git diff --staged --quiet || git commit -m "chore: commit any remaining changes" || true
-          git pull --rebase "$remote_repo" "$CURRENT_BRANCH"
+          if [[ -n "${RELEASE_BASE:-}" ]]; then
+            # The commits up to there are on main already.
+            git fetch "$remote_repo" "$CURRENT_BRANCH"
+            git rebase --onto FETCH_HEAD "$RELEASE_BASE"
+          else
+            git pull --rebase "$remote_repo" "$CURRENT_BRANCH"
+          fi
           git push "$remote_repo" "HEAD:$CURRENT_BRANCH"
           # GitHub fires no tag push event when more than 3 tags arrive in one push, so push each new tag on its own.
           git tag -l | sort > "$RUNNER_TEMP/tags-after.txt"

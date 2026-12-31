@@ -80,6 +80,10 @@ final class ParallelZip {
                 "Zip archive exceeds maximum entry count (" + maxEntries + ")"
             );
             if (entryCount != directory.totalEntries) return false;
+            final File canonicalRoot = root.getCanonicalFile();
+            final boolean freshRoot =
+                !Files.exists(root.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                !Files.exists(canonicalRoot.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
             Set<File> parents = new HashSet<>();
             Set<File> targets = new HashSet<>();
             ArrayList<ZipEntry> entries = new ArrayList<>(entryCount);
@@ -91,7 +95,7 @@ final class ParallelZip {
                 if (maxEntries > 0 && entries.size() >= maxEntries) {
                     throw new IOException("Zip archive exceeds maximum entry count (" + maxEntries + ")");
                 }
-                File target = updater.resolveZipEntry(root, entry.getName(), true);
+                File target = updater.resolveZipEntry(canonicalRoot, entry.getName(), true, freshRoot);
                 if (entry.getSize() < 0 || entry.getSize() > Long.MAX_VALUE - total || (limit > 0 && entry.getSize() > limit - total)) {
                     throw new IOException("Zip archive exceeds maximum uncompressed size (" + limit + " bytes)");
                 }
@@ -111,13 +115,13 @@ final class ParallelZip {
             // A file that is also an ancestor needs ordered extraction: the first
             // entry determines whether directory creation or file opening fails.
             for (File parent : parents) {
-                for (File dir = parent; dir != null && !dir.equals(root); dir = dir.getParentFile()) {
+                for (File dir = parent; dir != null && !dir.equals(canonicalRoot); dir = dir.getParentFile()) {
                     if (targets.contains(dir)) return false;
                 }
             }
             long[] offsets = new long[entries.size()];
             if (!localRecordsMatch(source, directory, entries, offsets)) return false;
-            if (!root.mkdirs()) {
+            if (!canonicalRoot.mkdirs()) {
                 updater.sendStats("directory_path_fail");
                 throw new IOException("Cannot create extraction directory");
             }

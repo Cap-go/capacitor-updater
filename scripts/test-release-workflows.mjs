@@ -411,3 +411,105 @@ try {
 } finally {
   rmSync(fixture, { recursive: true, force: true });
 }
+
+// Releases that overlap: B is merged while A is tested, C while B is. test.yml lets each finish, so B and C are
+// released from a checkout that is older than the release before them. Runs the real steps against a local remote.
+assert.equal(
+  Bun.YAML.parse(readFileSync(new URL('.github/workflows/test.yml', root), 'utf8')).concurrency['cancel-in-progress'],
+  "${{ github.workflow != 'Bump version' }}",
+  'A merge must not cancel the tests of the release before it',
+);
+assert.equal(bump.name, 'Bump version', 'test.yml recognizes release runs by this name');
+if (process.platform !== 'win32') {
+  const sandbox = mkdtempSync(path.join(os.tmpdir(), 'capgo-release-overlap-'));
+  try {
+    const remote = path.join(sandbox, 'remote.git');
+    const bot = 'github-actions[bot]';
+    const stepRun = (name) => bump.jobs['bump-version'].steps.find((step) => step.name === name).run;
+    const shell = (cwd, script, env = {}) => {
+      const result = spawnSync('/bin/bash', ['-e', '-c', script], {
+        cwd,
+        env: {
+          PATH: '/usr/bin:/bin',
+          HOME: sandbox,
+          GIT_AUTHOR_NAME: 'dev',
+          GIT_COMMITTER_NAME: 'dev',
+          GIT_AUTHOR_EMAIL: 'dev@example.invalid',
+          GIT_COMMITTER_EMAIL: 'dev@example.invalid',
+          ...env,
+        },
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      assert.equal(result.status, 0, `${script}\n${result.stdout}${result.stderr}`);
+      return result.stdout.trim();
+    };
+    const dev = path.join(sandbox, 'dev');
+    shell(
+      sandbox,
+      `git init -q --bare -b main remote.git && git clone -q remote.git dev && cd dev && git checkout -q -B main
+       echo 1.0.0 > version && echo > api.md && git add . && git commit -qm init && git tag 1.0.0 && git push -q origin main 1.0.0`,
+    );
+    const merge = (name) =>
+      shell(
+        dev,
+        `git pull -q --rebase origin main && echo ${name} > ${name} && git add . && git commit -qm 'fix: ${name}' && git push -q origin main && git rev-parse HEAD`,
+      );
+    /** What bump_version.yml does with a tested commit; the version tool is replaced by a patch bump of one file. */
+    const release = (sha) => {
+      const dir = path.join(sandbox, sha);
+      const env = {
+        GIT_AUTHOR_NAME: bot,
+        GIT_COMMITTER_NAME: bot,
+        RUNNER_TEMP: `${dir}-tmp`,
+        GITHUB_ENV: `${dir}-env`,
+        GITHUB_ACTOR: 'actor',
+        GITHUB_REPOSITORY: 'owner/repo',
+      };
+      shell(
+        sandbox,
+        `mkdir ${sha}-tmp && touch ${sha}-env && git clone -q remote.git ${sha} && cd ${sha} && git checkout -q -B main ${sha}
+         git config url.${remote}.insteadOf https://actor:token@github.com/owner/repo.git
+         git tag -l | sort > ../${sha}-tmp/tags-before.txt`,
+      );
+      shell(dir, stepRun('Continue from the last release'), env);
+      const next = shell(
+        dir,
+        `ls [A-Z] > api.md && git commit -qam 'docs: update doc'
+         next=1.0.$(($(cut -d. -f3 version) + 1)) && echo $next > version && git commit -qam "chore(release): $next" && git tag $next && echo $next`,
+        env,
+      );
+      const base = readFileSync(env.GITHUB_ENV, 'utf8').trim().split('=')[1];
+      shell(dir, stepRun('Push to origin').replaceAll('${{ secrets.PERSONAL_ACCESS_TOKEN }}', 'token'), {
+        ...env,
+        ...(base ? { RELEASE_BASE: base } : {}),
+      });
+      // Counting from the previous tag needs it in the history of this one.
+      return [
+        next,
+        shell(remote, String.raw`git ls-tree --name-only ${next} | grep '^[A-Z]$' | tr -d '\n'`),
+        shell(remote, `git describe --tags --abbrev=0 ${next}^`),
+      ];
+    };
+
+    const a = merge('A');
+    const b = merge('B');
+    assert.deepEqual(release(a), ['1.0.1', 'A', '1.0.0']);
+    const c = merge('C');
+    assert.deepEqual(
+      release(b),
+      ['1.0.2', 'AB', '1.0.1'],
+      'must continue from 1.0.1 and leave out C, which was not tested',
+    );
+    assert.deepEqual(release(c), ['1.0.3', 'ABC', '1.0.2']);
+    assert.deepEqual(
+      release(merge('D')),
+      ['1.0.4', 'ABCD', shell(remote, 'git describe --tags --abbrev=0 main~1')],
+      'without overlap nothing changes',
+    );
+    assert.equal(shell(remote, 'git rev-list --merges --count main'), '0', 'main stays linear');
+    assert.equal(shell(remote, 'git show main:version'), '1.0.4');
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+}

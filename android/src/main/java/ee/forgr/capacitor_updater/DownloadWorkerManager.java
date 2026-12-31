@@ -1,6 +1,9 @@
 package ee.forgr.capacitor_updater;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import androidx.work.BackoffPolicy;
 import androidx.work.Configuration;
@@ -55,6 +58,85 @@ public class DownloadWorkerManager {
     // Count outstanding legacy lookups and UUID cancellations under pendingEnqueues.
     private static final HashMap<String, Integer> legacyCancellations = new HashMap<>();
 
+    private static final Constraints CONNECTED = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
+
+    /**
+     * WorkManager's and JobScheduler's CONNECTED also waits for Android to validate the network. Where Android's
+     * connectivity check is slow or blocked, a download would wait for it, even though the server is reachable.
+     * Only when the current network is in that state, ask for the same network without validation. A download still
+     * never starts without a network, also when WorkManager resumes it after process death. Every other case,
+     * including a captive portal waiting for sign-in, keeps CONNECTED. So does the last automatic retry: a portal that
+     * appears later could otherwise use it up and block the version.
+     */
+    static Constraints networkConstraints(Context context, boolean isEmulator, boolean retryRemains) {
+        final Logger log = logger;
+        if (isEmulator) {
+            if (log != null) {
+                log.info("Emulator detected - using lenient network constraints");
+            }
+            // On emulators, use NOT_REQUIRED to avoid background network issues
+            return new Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED).build();
+        }
+        if (retryRemains && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isUnvalidatedInternet(context)) {
+            try {
+                // Like CONNECTED, accept a VPN. Android 13+ also drops NOT_RESTRICTED for CONNECTED.
+                final NetworkRequest request = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                    .build();
+                final Constraints relaxed = new Constraints.Builder().setRequiredNetworkRequest(request, NetworkType.CONNECTED).build();
+                if (log != null) {
+                    log.info("Network is not validated by Android, downloading without waiting for validation");
+                }
+                return relaxed;
+            } catch (LinkageError e) {
+                // The host app forces a work-runtime older than 2.10.
+                if (log != null) {
+                    log.warn("WorkManager is too old to download on a network Android has not validated");
+                }
+            }
+        }
+        return CONNECTED;
+    }
+
+    /**
+     * WorkManager 2.10.0 and 2.10.1, which a host app can force, read a stored request back without VPNs
+     * (b/409716532). Go back to CONNECTED unless the stored request still accepts them.
+     */
+    private static void keepRelaxedOnlyIfStored(WorkManager manager, UUID requestId, OneTimeWorkRequest.Builder work) {
+        var lookup = manager.getWorkInfoById(requestId);
+        lookup.addListener(() -> {
+            try {
+                final Constraints stored = lookup.get().getConstraints();
+                if (
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    !stored.getRequiredNetworkRequest().hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ) return;
+            } catch (Exception unreadable) {
+                // Unknown, or KEEP dropped this request and the update below has no row to change.
+            }
+            manager.updateWork(work.setId(requestId).setConstraints(CONNECTED).build());
+        }, Runnable::run);
+    }
+
+    private static boolean isUnvalidatedInternet(Context context) {
+        try {
+            final ConnectivityManager connectivity = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            final NetworkCapabilities current =
+                connectivity == null ? null : connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+            return (
+                current != null &&
+                current.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !current.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !current.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            );
+        } catch (RuntimeException e) {
+            // WorkManager guards the same call: some devices throw SecurityException (b/163342798).
+            return false;
+        }
+    }
+
     private static boolean cancellationPending(String name) {
         return outstandingCancellations.containsKey(name) || legacyCancellations.containsKey(name);
     }
@@ -74,6 +156,7 @@ public class DownloadWorkerManager {
         final String version;
 
         final boolean observed;
+        boolean relaxed;
 
         PendingEnqueue(String version, boolean observed) {
             this.observed = observed;
@@ -504,7 +587,8 @@ public class DownloadWorkerManager {
             isManifest ? CapgoUpdater.manifestGeneration(context) : 0,
             null,
             () -> onAdmissionFailure.accept(new CancelledBeforeObservation()),
-            onAdmissionFailure
+            onAdmissionFailure,
+            false
         );
     }
 
@@ -535,7 +619,8 @@ public class DownloadWorkerManager {
         long manifestGeneration,
         java.util.function.Consumer<ObservedWork> observe,
         Runnable cancelBeforeObservation,
-        java.util.function.Consumer<Throwable> enqueueFailed
+        java.util.function.Consumer<Throwable> enqueueFailed,
+        boolean retryRemains
     ) {
         // Freeze the caller's payload before any queue lookup can block.
         DataManager data = DataManager.getInstance();
@@ -590,19 +675,7 @@ public class DownloadWorkerManager {
             .putBoolean(DownloadService.HTTP3, Http3.isEnabled())
             .build();
 
-        // Create network constraints - be more lenient on emulators
-        Constraints.Builder constraintsBuilder = new Constraints.Builder();
-        if (isEmulator) {
-            final Logger log = logger;
-            if (log != null) {
-                log.info("Emulator detected - using lenient network constraints");
-            }
-            // On emulators, use NOT_REQUIRED to avoid background network issues
-            constraintsBuilder.setRequiredNetworkType(NetworkType.NOT_REQUIRED);
-        } else {
-            constraintsBuilder.setRequiredNetworkType(NetworkType.CONNECTED);
-        }
-        Constraints constraints = constraintsBuilder.build();
+        Constraints constraints = networkConstraints(context, isEmulator, retryRemains);
 
         // Create work request with tags for tracking
         OneTimeWorkRequest.Builder workRequestBuilder = new OneTimeWorkRequest.Builder(DownloadService.class)
@@ -627,6 +700,7 @@ public class DownloadWorkerManager {
         // KEEP is shared by ZIP and manifest downloads. Reserve the name through
         // commit so neither can insert a different UUID during the other's lookup.
         PendingEnqueue reservation = new PendingEnqueue(version, observe != null);
+        reservation.relaxed = !isEmulator && !CONNECTED.equals(constraints);
         reservation.selection.whenComplete((selected, failure) -> {
             if (failure != null) cancelExecutor.execute(() -> enqueueFailed.accept(failure));
             else if (selected == null) cancelExecutor.execute(cancelBeforeObservation);
@@ -808,6 +882,7 @@ public class DownloadWorkerManager {
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
+                if (reservation.relaxed) keepRelaxedOnlyIfStored(manager, request.getId(), workRequestBuilder);
                 // KEEP success alone cannot tell parked callers which work was admitted.
                 boolean waiting;
                 synchronized (pendingEnqueues) {

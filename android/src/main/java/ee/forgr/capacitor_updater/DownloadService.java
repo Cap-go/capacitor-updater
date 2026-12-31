@@ -15,6 +15,7 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 import com.getcapacitor.CapConfig;
 import com.getcapacitor.PluginConfig;
+import com.google.common.util.concurrent.ListenableFuture;
 import java.io.*;
 import java.io.FileInputStream;
 import java.net.HttpURLConnection;
@@ -607,6 +608,8 @@ public class DownloadService extends Worker {
     }
 
     private int lastProgressPercent = -1;
+    private int sentProgressPercent = -1;
+    private boolean progressWriting;
     private volatile Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
     long manifestShutdownGraceTimeoutMs = 10_000L;
 
@@ -637,6 +640,8 @@ public class DownloadService extends Worker {
     public void onStopped() {
         super.onStopped();
         cancelActiveCalls();
+        // Last: this can wait for a progress write that is being queued.
+        resetProgress(Integer.MAX_VALUE);
     }
 
     private void cancelActiveCalls() {
@@ -776,8 +781,32 @@ public class DownloadService extends Worker {
     private synchronized void setProgress(int percent) {
         if (percent <= lastProgressPercent) return;
         lastProgressPercent = percent;
-        Data progress = new Data.Builder().putInt(PERCENT, percent).build();
-        setProgressAsync(progress);
+        if (!progressWriting) writeProgress();
+    }
+
+    // WorkManager writes progress on the serial queue that also settles the job, one or more fsyncs per row on
+    // low-RAM phones. Keep a single write in flight, so a finished download never waits behind old percentages.
+    private synchronized void writeProgress() {
+        progressWriting = true;
+        sentProgressPercent = lastProgressPercent;
+        final ListenableFuture<Void> write = setProgressAsync(new Data.Builder().putInt(PERCENT, sentProgressPercent).build());
+        if (write == null) {
+            // No future to wait on (a custom or test ProgressUpdater): never block later writes or the download.
+            progressWriting = false;
+            return;
+        }
+        write.addListener(this::onProgressWritten, Runnable::run);
+    }
+
+    // Also runs for failed and cancelled writes, and inline for a write that is already complete.
+    private synchronized void onProgressWritten() {
+        progressWriting = false;
+        if (lastProgressPercent > sentProgressPercent) writeProgress();
+    }
+
+    private synchronized void resetProgress(int percent) {
+        lastProgressPercent = percent;
+        sentProgressPercent = percent;
     }
 
     private Result createFailureResult(String error) {
@@ -872,6 +901,16 @@ public class DownloadService extends Worker {
         return Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean());
     }
 
+    // Only fresh APK assets report their remaining uncompressed length. Zero can also mean unknown.
+    private static long builtinAssetSizeHint(InputStream input) {
+        try {
+            int remaining = input.available();
+            return remaining > 0 ? remaining : -1;
+        } catch (IOException ignored) {
+            return -1;
+        }
+    }
+
     static boolean copyStreamIfChecksumMatches(final InputStream input, final File dest, final String expectedHash) throws IOException {
         return copyStreamIfChecksumMatches(input, dest, expectedHash, null);
     }
@@ -881,6 +920,16 @@ public class DownloadService extends Worker {
         final File dest,
         final String expectedHash,
         final BooleanSupplier shouldStop
+    ) throws IOException {
+        return copyStreamIfChecksumMatches(input, dest, expectedHash, shouldStop, -1);
+    }
+
+    private static boolean copyStreamIfChecksumMatches(
+        final InputStream input,
+        final File dest,
+        final String expectedHash,
+        final BooleanSupplier shouldStop,
+        final long sizeHint
     ) throws IOException {
         if (shouldStopTransfer(shouldStop)) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
@@ -906,7 +955,7 @@ public class DownloadService extends Worker {
         final File tempFile = File.createTempFile("capgo_asset_", ".tmp", parent);
         try {
             try (FileOutputStream outStream = new FileOutputStream(tempFile)) {
-                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes(sizeHint)];
                 int length;
                 while ((length = input.read(buffer)) != -1) {
                     if (shouldStopTransfer(shouldStop)) {
@@ -1291,15 +1340,11 @@ public class DownloadService extends Worker {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
-                // AssetInputStream.available() reports the remaining uncompressed length on a fresh stream.
-                Boolean verdict = null;
-                if (entry != null && expectedHash != null && (entry.size < 0 || (entry.size > 0 && in.available() == entry.size))) {
-                    verdict = entry.hash.equalsIgnoreCase(expectedHash);
-                    if (!verdict) return false;
+                final long sizeHint = entry != null && entry.size < 0 ? -1 : builtinAssetSizeHint(in);
+                if (entry != null && expectedHash != null && (entry.size < 0 || (entry.size > 0 && sizeHint == entry.size))) {
+                    return entry.hash.equalsIgnoreCase(expectedHash) && copyStreamUnchecked(in, dest, shouldStop, entry.size);
                 }
-                return verdict != null
-                    ? copyStreamUnchecked(in, dest, shouldStop, entry.size)
-                    : copyStreamIfChecksumMatches(in, dest, expectedHash, shouldStop);
+                return copyStreamIfChecksumMatches(in, dest, expectedHash, shouldStop, sizeHint);
             }
         } catch (IOException e) {
             return false;
@@ -1317,10 +1362,12 @@ public class DownloadService extends Worker {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
-                if (entry != null && (entry.size < 0 || (entry.size > 0 && in.available() == entry.size))) {
+                // An unreadable length (-1) never trusts a sized table entry: the asset is hashed instead.
+                final long length = builtinAssetSizeHint(in);
+                if (entry != null && (entry.size < 0 || (entry.size > 0 && length == entry.size))) {
                     return entry.hash.equalsIgnoreCase(expectedHash);
                 }
-                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in));
+                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, length));
             }
         } catch (IOException e) {
             return false;
@@ -1369,6 +1416,16 @@ public class DownloadService extends Worker {
     @NonNull
     @Override
     public Result doWork() {
+        resetProgress(-1);
+        try {
+            return runDownload();
+        } finally {
+            // Nothing may be queued behind the result: drop the waiting percentage and ignore late ones.
+            resetProgress(Integer.MAX_VALUE);
+        }
+    }
+
+    private Result runDownload() {
         if (logger == null) {
             setLoggerIfAbsent(new Logger("CapgoUpdater", new Logger.Options(true)));
         }
@@ -1493,7 +1550,7 @@ public class DownloadService extends Worker {
                             version,
                             sessionKey,
                             receipt,
-                            () -> handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, recovered),
+                            () -> handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, recovered, true),
                             this::isStopped
                         );
                     }
@@ -1727,6 +1784,19 @@ public class DownloadService extends Worker {
         String publicKey,
         JSONArray manifest
     ) {
+        handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest, false);
+    }
+
+    private void handleManifestDownload(
+        String id,
+        String documentsDir,
+        String dest,
+        String version,
+        String sessionKey,
+        String publicKey,
+        JSONArray manifest,
+        boolean recoveredFromProcessDeath
+    ) {
         final long started = android.os.SystemClock.elapsedRealtime();
         final AtomicLong completedFiles = new AtomicLong(0);
         final AtomicLong failedFiles = new AtomicLong(0);
@@ -1781,11 +1851,14 @@ public class DownloadService extends Worker {
             if (!freshDest) {
                 cleanupOrphanedAssetTemps(destFolder);
             }
-            if (!cacheFolder.exists() && !cacheFolder.mkdirs()) {
+            final boolean freshCache = !cacheFolder.exists() && cacheFolder.mkdirs();
+            if (!freshCache && !cacheFolder.isDirectory()) {
                 throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
             }
 
-            recoverPlainTransfers(cacheFolder, getId().toString());
+            if (!freshCache && (recoveredFromProcessDeath || workManagerRetry || !freshDest)) {
+                recoverPlainTransfers(cacheFolder, getId().toString());
+            }
             final File canonicalDest = destFolder.getCanonicalFile();
             final boolean hasBuiltinFolder = builtinFolder.isDirectory();
             final File canonicalBuiltin = hasBuiltinFolder ? builtinFolder.getCanonicalFile() : null;
@@ -3269,7 +3342,7 @@ public class DownloadService extends Worker {
         if (!cacheFolder.exists() && !cacheFolder.mkdirs()) {
             throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
         }
-        File partial = manifestPartialFile(cacheFolder, getId().toString(), expectedHash, relativeName);
+        File partial = manifestPartialFileForOwner(cacheFolder, manifestPartialOwner(), expectedHash, relativeName);
         File workFile = null;
         MessageDigest plainDigest = null;
         File fresh = null;
@@ -4204,8 +4277,19 @@ public class DownloadService extends Worker {
     }
 
     // WorkManager retains its UUID across retries. Bundle IDs can be shared across versions.
+    private String partialOwner;
+
+    // Only network transfers need a partial. Concurrent manifest downloads share this WorkRequest ID.
+    private synchronized String manifestPartialOwner() {
+        if (partialOwner == null) partialOwner = CryptoCipher.shortPathKey(getId().toString());
+        return partialOwner;
+    }
+
     static File manifestPartialFile(File cacheDir, String requestId, String hash, String fileName) {
-        String owner = CryptoCipher.shortPathKey(requestId == null ? "" : requestId);
+        return manifestPartialFileForOwner(cacheDir, CryptoCipher.shortPathKey(requestId), hash, fileName);
+    }
+
+    private static File manifestPartialFileForOwner(File cacheDir, String owner, String hash, String fileName) {
         String token = safePartialToken(fileName);
         if (CapgoUpdater.isSafeCacheHash(hash) && hash.length() == 64) {
             return new File(cacheDir, "partial_" + owner + "_" + hash + "_" + token + ".tmp");
