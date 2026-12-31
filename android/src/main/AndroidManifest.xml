@@ -1,4 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Already merged by androidx.work, declared because the plugin reads the network state itself. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application>
     </application>
 </manifest>

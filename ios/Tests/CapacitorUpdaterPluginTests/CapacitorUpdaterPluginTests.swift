@@ -3518,6 +3518,69 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNil(implementation.lastSetNextBundleId, file: file, line: line)
     }
 
+    private func wait(_ seconds: TimeInterval) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    func testSplashTimeoutDoesNotRunInBackground() throws {
+        let (testPlugin, _) = try makeSplashTimeoutPlugin(mode: "always")
+        defer { clearDelayStorage() }
+        testPlugin.triggerHideSplashscreenForTesting() // Closes the launch cycle and its 5 s budget.
+        testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 100)
+
+        testPlugin.appMovedToBackground()
+        wait(0.4)
+
+        XCTAssertTrue(testPlugin.shouldUseDirectUpdateForTesting(consumeAtInstall: false), "background time must not expire the splashscreen")
+        XCTAssertFalse(testPlugin.hasSplashscreenTimeoutScheduledForTesting())
+    }
+
+    func testSplashTimeoutStillExpiresInForeground() throws {
+        let (testPlugin, _) = try makeSplashTimeoutPlugin(mode: "always")
+        defer { clearDelayStorage() }
+        testPlugin.triggerHideSplashscreenForTesting() // Closes the launch cycle and its 5 s budget.
+        testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 100)
+        testPlugin.appMovedToBackground()
+        testPlugin.markForegroundForTesting()
+
+        testPlugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting()
+        XCTAssertTrue(testPlugin.hasSplashscreenTimeoutScheduledForTesting())
+        wait(0.4)
+
+        XCTAssertFalse(testPlugin.hasSplashscreenTimeoutScheduledForTesting())
+        XCTAssertFalse(testPlugin.shouldUseDirectUpdateForTesting(consumeAtInstall: false))
+    }
+
+    func testPausedSplashTimeoutResumesWithTheTimeLeft() throws {
+        let (testPlugin, _) = try makeSplashTimeoutPlugin(mode: "onLaunch")
+        defer { clearDelayStorage() }
+        // The launch splashscreen is up and its direct update is spent, so background shows no new one.
+        testPlugin.configureDirectUpdateModeForTesting("onLaunch", onLaunchDirectUpdateUsed: true)
+        wait(0.2)
+
+        testPlugin.appMovedToBackground()
+        let remaining = try XCTUnwrap(testPlugin.splashscreenTimeoutRemainingForTesting)
+        wait(0.2)
+
+        XCTAssertLessThanOrEqual(remaining, 4.8)
+        XCTAssertEqual(testPlugin.splashscreenTimeoutRemainingForTesting, remaining, "background time is free")
+        testPlugin.markForegroundForTesting()
+        testPlugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting()
+        XCTAssertTrue(testPlugin.hasSplashscreenTimeoutScheduledForTesting(), "a visible splashscreen always keeps a timeout")
+        XCTAssertEqual(testPlugin.splashscreenTimeoutRemainingForTesting, remaining)
+    }
+
+    func testPausedSplashTimeoutResumesWhenAutoUpdateWasDisabledMeanwhile() throws {
+        let (testPlugin, _) = try makeSplashTimeoutPlugin(mode: "always")
+        defer { clearDelayStorage() }
+        testPlugin.appMovedToBackground()
+        testPlugin.setUpdateUrlForTesting("")
+
+        testPlugin.appMovedToForeground()
+
+        XCTAssertTrue(testPlugin.hasSplashscreenTimeoutScheduledForTesting())
+    }
+
     func testExpiredLaunchDownloadStaysDeferredAfterBackgroundAndForeground() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         defer { implementation.onDownloadStart = nil; clearDelayStorage() }

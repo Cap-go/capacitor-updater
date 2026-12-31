@@ -473,6 +473,10 @@ public class ManifestRetriesTest {
         assertTrue(DownloadService.isNetworkDrop(new java.io.IOException("unexpected end of stream", new java.io.EOFException())));
         assertTrue(DownloadService.isNetworkDrop(new java.net.ProtocolException("unexpected end of stream")));
         assertTrue(DownloadService.isNetworkDrop(new javax.net.ssl.SSLException("abort", new java.net.SocketException("reset"))));
+        assertTrue(DownloadService.isNetworkDrop(new java.io.InterruptedIOException("timeout")));
+        assertFalse(
+            DownloadService.isNetworkDrop(new okhttp3.internal.http2.StreamResetException(okhttp3.internal.http2.ErrorCode.REFUSED_STREAM))
+        );
         assertFalse(DownloadService.isNetworkDrop(new javax.net.ssl.SSLHandshakeException("bad certificate")));
         assertFalse(DownloadService.isNetworkDrop(new java.net.ProtocolException("Too many follow-up requests")));
         assertFalse(DownloadService.isNetworkDrop(new DownloadService.DownloadRetryException("Unexpected response code: 503")));
@@ -486,9 +490,14 @@ public class ManifestRetriesTest {
 
     @Test
     public void rejectedResumeAfterTheQuickTriesGetsOneCleanRetry() throws Exception {
-        assertTrue(DownloadService.isResumeRejection(new DownloadService.DownloadRetryException("resumed_partial_failed_verification")));
-        assertTrue(DownloadService.isResumeRejection(new DownloadService.DownloadRetryException("invalid_content_range")));
-        assertFalse(DownloadService.isResumeRejection(new DownloadService.DownloadRetryException("Unexpected response code: 503")));
+        assertTrue(
+            DownloadService.isResumedManifestRejection(
+                new DownloadService.DownloadRetryException("resumed_partial_failed_verification", null, true)
+            )
+        );
+        assertFalse(
+            DownloadService.isResumedManifestRejection(new DownloadService.DownloadRetryException("Unexpected response code: 503"))
+        );
         ManifestRetries retries = new ManifestRetries(
             true,
             () -> false,
@@ -669,7 +678,7 @@ public class ManifestRetriesTest {
             .isStopped();
         doAnswer((call) -> {
             progress.release();
-            return null;
+            return DownloadProgressTest.ProgressWrite.done();
         })
             .when(worker)
             .setProgressAsync(any());
