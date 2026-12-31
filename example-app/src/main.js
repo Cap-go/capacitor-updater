@@ -3436,7 +3436,12 @@ async function runE2ECommandLoop() {
   if (!e2eChannelEnabled || !commandUrl) {
     return;
   }
-  for (;;) {
+  // Stop polling once this page is going away, so a reloading WebView never keeps a stale poll open.
+  let pageActive = true;
+  window.addEventListener('pagehide', () => {
+    pageActive = false;
+  });
+  while (pageActive) {
     let command = null;
     try {
       const response = await fetch(commandUrl, { cache: 'no-store' });
