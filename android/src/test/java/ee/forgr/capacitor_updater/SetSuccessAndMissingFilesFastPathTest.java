@@ -6,7 +6,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
@@ -351,7 +351,16 @@ public class SetSuccessAndMissingFilesFastPathTest {
                 .commit();
             final CapgoUpdater failingDeleteSpy = spy(updater);
             ioField.set(failingDeleteSpy, mock(ExecutorService.class));
-            doReturn(false).when(failingDeleteSpy).saveBundleInfo(eq("oldBundle3"), any(BundleInfo.class));
+            doAnswer((invocation) -> {
+                final BundleInfo previous = invocation.getArgument(1);
+                assertEquals(BundleStatus.DELETING, previous.getStatus());
+                // A restart here must see the new success even though the fallback has not switched yet.
+                assertEquals(BundleStatus.SUCCESS, BundleInfo.fromJSON(countingPrefs.getString("newBundle4_info", null)).getStatus());
+                assertEquals("oldBundle3", countingPrefs.getString("pastVersion", null));
+                return false;
+            })
+                .when(failingDeleteSpy)
+                .saveBundleInfo(eq("oldBundle3"), any(BundleInfo.class));
 
             failingDeleteSpy.setSuccess(cur4, true);
 

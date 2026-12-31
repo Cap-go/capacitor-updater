@@ -6619,6 +6619,10 @@ public class CapgoUpdater {
             !fallbackIsPreviewFallback &&
             !previousIsNext;
         if (shouldDeletePrevious) {
+            // A restart after DELETING must already see SUCCESS for the replacement.
+            if (persistBundleInfo) {
+                this.setBundleStatus(bundleId, BundleStatus.SUCCESS);
+            }
             // Persist DELETING (or durable retry queue) BEFORE switching fallback so a crash never orphans previousFallbackId.
             if (!this.saveBundleInfo(previousFallbackId, fallback.setStatus(BundleStatus.DELETING))) {
                 logger.error("Failed to persist DELETING for previous bundle; queueing durable retry");
