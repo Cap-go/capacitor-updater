@@ -41,7 +41,7 @@ private final class LoopbackHTTPServer {
 
     private let listenSocket: Int32
     private let port: UInt16
-    private let acceptQueue = DispatchQueue(label: "capgo.loopback-http.accept")
+    private let acceptQueue = DispatchQueue(label: "capgo.loopback-http.accept", qos: .userInitiated)
     private let acceptSource: DispatchSourceRead
     private let lock = NSLock()
     private var handler: (RecordedRequest) -> Response = { _ in Response(status: 200, body: Data()) }
@@ -244,7 +244,7 @@ private final class LoopbackHTTPServer {
 private final class LoopbackConnection {
     private let socketFD: Int32
     private let server: LoopbackHTTPServer
-    private let queue = DispatchQueue(label: "capgo.loopback-http.connection")
+    private let queue = DispatchQueue(label: "capgo.loopback-http.connection", qos: .userInitiated)
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     private var answered = false
@@ -1059,14 +1059,21 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(emptyOk.error?.localizedDescription, "Response could not be serialized, input data was nil or zero length.")
     }
 
-    func testPerformRequestWrapsTransportErrors() throws {
+    func testPerformRequestWrapsTransportErrors() async throws {
         // A refused connection can time out in CFNetwork before it delivers the socket error.
         // Drop an accepted request before sending any headers to exercise a real non-timeout failure.
         server.respond { _ in .init(status: 200, body: Data(), dropConnection: true) }
         // Use a non-idempotent request so URLSession cannot transparently retry a dropped GET.
         let droppedRequest = request("dropped", method: "POST")
         let expectedPath = try XCTUnwrap(droppedRequest.url).path
-        let result = makeUpdater().performRequest(droppedRequest, label: "test")
+        let updater = makeUpdater()
+        // Keep XCTest's main run loop available while the synchronous wrapper
+        // waits for URLSession to deliver the connection loss.
+        let result = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: updater.performRequest(droppedRequest, label: "test"))
+            }
+        }
 
         XCTAssertEqual(server.requests.first?.path, expectedPath)
         XCTAssertFalse(result.timedOut)

@@ -58,7 +58,6 @@ case "$platform" in
       bunx cap add ios
     fi
     bunx cap sync ios
-    rm -rf "$HOME/Library/Caches/org.swift.swiftpm/artifacts"/https___github_com_ionic_team_capacitor_swift_pm_releases_download_*
     if [[ -d ios/App/App.xcworkspace ]]; then
       xcodebuild \
         -workspace ios/App/App.xcworkspace \

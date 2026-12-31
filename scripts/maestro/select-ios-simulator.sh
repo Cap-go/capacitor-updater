@@ -42,20 +42,36 @@ find_existing_device() {
 }
 
 find_first_iphone() {
-  local line=""
-  local name=""
-  local simulator_id=""
-
+  local preferred_runtime="${1:-}"
+  local line name runtime="" selected="" selected_name="" rank best=100
   while IFS= read -r line; do
-    if [[ "$line" =~ $device_line_regex ]]; then
+    if [[ "$line" =~ ^--[[:space:]](.*)[[:space:]]--$ ]]; then
+      [[ -z "$selected" ]] || break
+      runtime="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ $device_line_regex ]]; then
       name="${BASH_REMATCH[1]}"
-      simulator_id="${BASH_REMATCH[2]}"
-      if [[ "$name" == iPhone* ]]; then
-        printf '%s\n' "$simulator_id"
-        return 0
+      [[ -z "$preferred_runtime" || "$runtime" == "iOS $preferred_runtime" ]] || continue
+      [[ "$name" == iPhone* ]] || continue
+      # Reduce framebuffer work on
+      # hosted first boot when a smaller stock phone is already installed.
+      case "$name" in
+        "iPhone SE (3rd generation)"|"iPhone SE (2nd generation)") rank=1 ;;
+        "iPhone 16e"|"iPhone 17e"|"iPhone 13 mini"|"iPhone 12 mini") rank=2 ;;
+        "iPhone 16"|"iPhone 15"|"iPhone 14"|"iPhone 13"|"iPhone 12") rank=3 ;;
+        *) rank=4 ;;
+      esac
+      if (( rank < best )); then
+        selected="${BASH_REMATCH[2]}"
+        selected_name="$name"
+        best=$rank
       fi
+      [[ "${CAPGO_MAESTRO_IOS_FIRST_IPHONE:-0}" == 1 ]] || break
     fi
   done <<<"$available_devices"
+  if [[ -n "$selected" ]]; then
+    echo "Reusing existing simulator $selected_name ($runtime)" >&2
+    printf '%s\n' "$selected"
+  fi
 }
 
 latest_ios_runtime() {
@@ -76,7 +92,7 @@ device_type_identifier_for_name() {
     line="${line#"${line%%[![:space:]]*}"}"
     identifier="${line##* (}"
     identifier="${identifier%)}"
-    name="${line% ($identifier)}"
+    name="${line% ("$identifier")}"
     if [[ "$name" == "$device_name" && "$identifier" == com.apple.CoreSimulator.SimDeviceType.* ]]; then
       printf '%s\n' "$identifier"
       return 0
@@ -120,6 +136,22 @@ create_lightweight_device() {
   rm -f "$create_error_log"
   return 1
 }
+
+# Prefer the build SDK runtime when present. Search the same inventory for a fallback.
+# Never create a different device between bootstrap and the smoke flow.
+if [[ "${CAPGO_MAESTRO_IOS_FIRST_IPHONE:-0}" == 1 ]]; then
+  simulator_id="$(find_first_iphone "${CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME:-}")"
+  if [[ -z "$simulator_id" && -n "${CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME:-}" ]]; then
+    echo "Preferred iOS runtime has no iPhone, using the first available iPhone runtime." >&2
+    simulator_id="$(find_first_iphone)"
+  fi
+  if [[ -z "$simulator_id" ]]; then
+    echo "No preinstalled iPhone simulator available for hosted Maestro." >&2
+    exit 1
+  fi
+  printf '%s\n' "$simulator_id"
+  exit 0
+fi
 
 for preferred_name in "${preferred_names[@]}"; do
   simulator_id="$(find_existing_device "$preferred_name")"

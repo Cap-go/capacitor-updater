@@ -1,3 +1,4 @@
+#if CAPGO_UPDATER_AUTO_SPLASHSCREEN
 import Foundation
 import WebKit
 
@@ -19,3 +20,4 @@ extension WKWebView {
         )
     }
 }
+#endif

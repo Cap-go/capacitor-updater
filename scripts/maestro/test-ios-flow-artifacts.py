@@ -1,11 +1,19 @@
+from concurrent.futures import ThreadPoolExecutor
+import errno
+import http.server
 import io
+import threading
 import os
 import zipfile
 import pathlib
+import runpy
 import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 RUNNER = pathlib.Path(__file__).with_name('run-ios-live-update.sh').read_text()
 ENV_SCRIPT = pathlib.Path(__file__).with_name('ios-maestro-env.sh').read_text()
@@ -71,10 +79,21 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.artifacts.mkdir()
 
     def run_smoke_helper(self, command):
-        smoke = (pathlib.Path(__file__).parent.parent / 'test-maestro-ios.sh').read_text()
-        start = smoke.index('run_with_timeout() {')
-        helper = smoke[start:smoke.index('\n}', start) + 2]
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
         return self.run_shell(helper + '\nrun_with_timeout ' + command)
+
+    def test_signalled_child_cannot_leave_a_nested_launch(self):
+        result = self.run_smoke_helper("""5 bash -c '(sleep 1; echo late-launch) & echo starting; kill -KILL "$$"'""")
+        self.assertEqual(result.returncode, 128 + signal.SIGKILL, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'starting')
+        self.assertNotIn('Timed out', result.stderr)
+
+    def test_child_signal_exit_status(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
+            with self.subTest(signal=sig):
+                result = self.run_smoke_helper(f"""5 bash -c 'kill -{sig.name[3:]} "$$"'""")
+                self.assertEqual(result.returncode, 128 + sig, result.stderr)
+        self.assertEqual(self.run_smoke_helper("5 bash -c 'exit 7'").returncode, 7)
 
     def test_smoke_interrupt_stops_nested_launch(self):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -92,6 +111,139 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertEqual(result.stdout.strip(), 'starting')
 
+    def test_relative_smoke_results_use_checkout_before_cleanup(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        reset = smoke[smoke.index('RESULTS_DIR='):smoke.index('SKIP_BUILD=')]
+        result = self.run_shell("""
+ROOT_DIR="$RESULTS_DIR"
+cd "$ARTIFACT_DIR"
+CAPGO_MAESTRO_RESULTS_DIR=reports
+mkdir reports "$ROOT_DIR/reports"
+echo unrelated > reports/junit.xml
+echo stale > "$ROOT_DIR/reports/junit.xml"
+""" + reset)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.artifacts / 'reports/junit.xml').read_text().strip(), 'unrelated')
+        self.assertFalse((self.results / 'reports/junit.xml').exists())
+
+    def test_smoke_install_consumes_remaining_budget(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        install = smoke[smoke.index('install_example_app() {'):smoke.index('\n}', smoke.index('install_example_app() {')) + 2]
+        setup = smoke[smoke.index('# On hosted smoke runs'):smoke.index('\nattempt=1', smoke.index('# On hosted smoke runs'))]
+        result = self.run_shell(FLOW_FIXTURE + install + """
+CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER=1
+CAPGO_MAESTRO_SMOKE_DRIVER_DIR=/prepared
+ROOT_DIR=/fake
+IOS_MAESTRO_BIN_DIR=/private
+APP_PATH=/example.app
+ASSUME_CLEAN_INSTALL=1
+await_ios_bootstrap_driver() { :; }
+run_ios_driver_startup() { SECONDS=$((SECONDS + 3)); }
+run_ios_cancellable() {
+  (( $1 > 0 && $1 <= 7 )) || exit 19
+  shift
+  [[ "$*" == "startup xcrun simctl install fake-device /example.app" ]] || exit 20
+  SECONDS=$((SECONDS + 7))
+}
+""" + setup + '\necho unexpected-prelaunch')
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertNotIn('unexpected-prelaunch', result.stdout)
+
+    def test_smoke_cleanup_shares_install_deadline(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        start = smoke.index('install_example_app() {')
+        install = smoke[start:smoke.index('\n}', start) + 2]
+        for budget, expected in [(1, ['terminate 1']), (14, ['terminate 10', 'uninstall 4'])]:
+            result = self.run_shell(FLOW_FIXTURE + install + """
+# Unsetting Bash SECONDS turns it into a deterministic fixture clock.
+unset SECONDS
+SECONDS=0
+ASSUME_CLEAN_INSTALL=0
+APP_PATH=/example.app
+run_cleanup_command() {
+  echo "$4 $1"
+  SECONDS=$((SECONDS + $1))
+}
+run_ios_cancellable() { exit 19; }
+install_example_app "$((SECONDS + TEST_END))"
+""", ending=str(budget))
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_smoke_install_order(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        reset = smoke[smoke.index('# Fixed-path collectors'):smoke.index('SKIP_BUILD=')]
+        start = smoke.index('# On hosted smoke runs')
+        setup = smoke[start:smoke.index('\ndone', start) + len('\ndone')]
+        for mode, expected in [('0', ['install', 'bootstrap']), ('1', ['bootstrap', 'driver', 'install', 'launch'])]:
+            previous = set(self.results.glob('attempt-1.*'))
+            result = self.run_shell(FLOW_FIXTURE + """
+ROOT_DIR=/fake
+IOS_MAESTRO_BIN_DIR=/private
+CAPGO_MAESTRO_SMOKE_DRIVER_DIR="$RESULTS_DIR/debug/driver"
+HOST_SERVER_URL=http://localhost
+SCENARIO_ID=manual-zip
+FLOW_PATH=fake-flow
+MAESTRO_TEST_RETRIES=1
+CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER=$TEST_END
+CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1
+mkdir -p "$RESULTS_DIR/artifacts/App.app" "$CAPGO_MAESTRO_SMOKE_DRIVER_DIR"
+echo stale > "$RESULTS_DIR/junit.xml"
+touch "$RESULTS_DIR/runner-metadata.txt"
+""" + reset + """
+[[ ! -e "$RESULTS_DIR/junit.xml" ]] || exit 9
+install_example_app() { test -d "$RESULTS_DIR/artifacts/App.app" && echo install; }
+await_ios_bootstrap_driver() { echo bootstrap; }
+run_ios_driver_startup() { test -d "$CAPGO_MAESTRO_SMOKE_DRIVER_DIR" && echo driver; }
+run_ios_cancellable() {
+  [[ "$2" == startup ]] || exit 14
+  local limit=$1
+  shift 2
+  run_with_timeout "$limit" "$@"
+}
+run_with_timeout() {
+  if [[ "$2" == bash ]]; then
+    [[ "$5" == smoke-launch && "$6" == fake-device && "$7" == fake-app ]] || exit 10
+    mkdir -p "$RESULTS_DIR/tools"
+    touch "$RESULTS_DIR/Info.plist"
+    cat > "$RESULTS_DIR/tools/xcrun" <<'STUB'
+#!/bin/sh
+case "$*" in
+  'simctl get_app_container fake-device fake-app app') echo "$RESULTS_DIR" ;;
+  'simctl launch fake-device fake-app -isE2E true') echo launch ;;
+  *) exit 13 ;;
+esac
+STUB
+    chmod +x "$RESULTS_DIR/tools/xcrun"
+    shift
+    PATH="$RESULTS_DIR/tools:$PATH" "$@"
+    return
+  fi
+  if [[ "$TEST_END" == 1 ]]; then
+    [[ "$*" =~ PRELAUNCH_MS=[1-9][0-9]{12} ]] || exit 11
+  else
+    [[ "$*" == *" PRELAUNCH_MS=0 "* ]] || exit 12
+  fi
+  while (( $# )); do
+    case "$1" in
+      --output) echo current > "$2" ;;
+      --debug-output|--test-output-dir) mkdir "$2" ;;
+    esac
+    shift
+  done
+}
+""" + setup, ending=mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[:len(expected)], expected)
+            self.assertTrue((self.results / 'debug/driver').is_dir())
+            self.assertTrue((self.results / 'artifacts/App.app').is_dir())
+            self.assertTrue((self.results / 'runner-metadata.txt').is_file())
+            self.assertEqual((self.results / 'junit.xml').read_text().strip(), 'current')
+            attempts = set(self.results.glob('attempt-1.*')) - previous
+            self.assertEqual(len(attempts), 1)
+            for attempt in attempts:
+                self.assertEqual(sorted(f.name for f in attempt.iterdir()), ['artifacts', 'debug'])
+
     def test_prebuilt_smoke_driver(self):
         runner = 'maestro-driver-iosUITests-Runner'
         lib = self.root / '.maestro/lib'
@@ -103,14 +255,110 @@ class IOSFlowArtifactTests(unittest.TestCase):
             jar.writestr(f'driver-iPhoneSimulator/Debug-iphonesimulator/{runner}.zip', archive.getvalue())
         for name, body in {
             'nc': 'exit "$FREE"',
-            'curl': 'echo "$*" >> "$HOME/calls"',
-            'xcrun': '''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
-if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
+            'curl': 'echo "$*" >> "$HOME/calls"; test -f "$HOME/started"',
+            'xcrun': r'''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
+case "$2" in
+  install) test -f "$4/Info.plist" && touch "$HOME/installed" ;;
+  get_app_container)
+    if [ ! -f "$HOME/registered" ]; then
+      touch "$HOME/registered"
+      if [ "$LAUNCH" = slow-lookup ]; then
+        sleep 8 &
+        echo "$!" > "$HOME/lookup-child"
+        wait
+        touch "$HOME/late-lookup"
+        exit 2
+      fi
+      exit 2
+    fi
+    if [ "$LAUNCH" = slow-lookup ]; then
+      kill -0 "$(cat "$HOME/lookup-child")" || exit 8
+    fi
+    echo "$HOME/prepared/maestro-driver-iosUITests-Runner.app" ;;
+  launch)
+    case "$LAUNCH" in
+      fresh|fresh-smoke|fresh-delayed|fresh-error) test -f "$HOME/installed" || exit 8 ;;
+      *) test -f "$HOME/registered" || exit 8 ;;
+    esac
+    case "$LAUNCH" in
+      handoff-status-failure)
+        echo "$$" > "$HOME/failing-client"
+        until [ -f "$HOME/probed" ]; do sleep 0.02; done
+        exit 7 ;;
+      handoff|handoff-failure|handoff-unready|handoff-truncated)
+        until [ -f "$HOME/probed" ]; do sleep 0.02; done
+        if [ "$LAUNCH" = handoff-failure ]; then exit 7; fi
+        if [ "$LAUNCH" = handoff-unready ] || [ "$LAUNCH" = handoff-truncated ]; then exit 0; fi ;;
+      unavailable)
+        until [ -f "$HOME/probed" ]; do sleep 0.05; done
+        exit 7 ;;
+      blocked)
+        (sleep 2; echo leaked-launch-child) &
+        echo "$$" > "$HOME/client-pid"
+        echo "$4: 123" >> "$HOME/started"
+        exec sleep 30 ;;
+      fresh|fresh-smoke|slow-lookup) : ;;
+      fresh-error) exit 7 ;;
+      delayed|fresh-delayed|wrong)
+        if [ ! -f "$HOME/denied" ]; then
+          touch "$HOME/denied"
+          bundle="$4"
+          if [ "$LAUNCH" = wrong ]; then bundle=other; fi
+          echo "The request was denied by service delegate (SBMainWorkspace) for reason: NotFound (\"Application \"$bundle\" is unknown to FrontBoard\")." >&2
+          exit 1
+        fi ;;
+      *) if [ "$LAUNCH" != 0 ]; then exit "$LAUNCH"; fi ;;
+    esac
+    echo "$4: 123" >> "$HOME/started" ;;
+  *) exit 9 ;;
+esac''',
         }.items():
             tool = self.root / name
             tool.write_text('#!/bin/sh\n' + body + '\n')
             tool.chmod(0o755)
-        script = pathlib.Path(__file__).with_name('start-ios-smoke-driver.sh')
+        root = self.root
+        # The isolated PATH otherwise launches the macOS /usr/bin/python3
+        # developer tool shim inside the five-second startup check. Use the
+        # interpreter already running this suite for both supervisor and probe.
+        (root / 'python3').symlink_to(sys.executable)
+
+        class Driver(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                started = (root / 'started').exists()
+                (root / 'probed').write_text(self.path)
+                if (root / 'truncate').exists():
+                    self.send_response_only(200)
+                    self.send_header('Content-Length', '2')
+                    self.end_headers()
+                    self.wfile.write(b'x')
+                    return
+                failing = root / 'failing-client'
+                if failing.exists():
+                    # The probe holds the parent in getresponse(). Wait until
+                    # the launch client has exited but has not been reaped.
+                    pid = int(failing.read_text())
+                    deadline = time.monotonic() + 0.8
+                    while time.monotonic() < deadline:
+                        state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)],
+                                               capture_output=True, text=True, timeout=0.5)
+                        if state.stdout.strip().startswith('Z'):
+                            (root / 'responded-after-exit').touch()
+                            started = True
+                            break
+                        time.sleep(0.01)
+                self.send_response_only(200 if started else 503)
+                self.end_headers()
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Driver)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        source = pathlib.Path(__file__).with_name('start-ios-smoke-driver.sh')
+        script = root / source.name
+        script.write_text(source.read_text().replace('port=7001', f'port={port}'))
         calls = self.root / 'calls'
         prepared = self.root / 'prepared'
         prepared.mkdir()
@@ -120,22 +368,83 @@ if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
         self.assertFalse(calls.exists())
         # Launch must use the already extracted app.
         (lib / 'maestro-ios-driver.jar').unlink()
-        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0)]:
+        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
+                                       ('1', 'fresh', 0), ('1', 'fresh-smoke', 0), ('1', 'fresh-delayed', 0), ('1', 'fresh-error', 7),
+                                       ('1', 'handoff', 0), ('1', 'handoff-failure', 7), ('1', 'handoff-unready', 124),
+                                       ('1', 'handoff-truncated', 124), ('1', 'handoff-status-failure', 7),
+                                       ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
+            # Simulate the polling deadline elapsing while simctl is pending.
+            limit = 0 if launch.startswith('handoff') else 90
+            fixture = source.read_text()
+            if launch == 'slow-lookup':
+                # Leave room for install and launch within the four-second supervisor.
+                self.assertIn('alarm 3;', fixture)
+                fixture = fixture.replace('alarm 3;', 'alarm 1;')
+            script.write_text(fixture.replace('port=7001', f'port={port}').replace(
+                'time.monotonic() + 90 - int(elapsed)', f'time.monotonic() + {limit} - int(elapsed)'))
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
-            result = subprocess.run(['bash', str(script), 'selected', str(work), str(prepared)],
+            for marker in ('truncate', 'installed', 'registered', 'denied', 'started', 'probed', 'failing-client', 'responded-after-exit'):
+                (self.root / marker).unlink(missing_ok=True)
+            if launch == 'handoff-truncated':
+                (root / 'truncate').touch()
+            supervisor = source.with_name('ios-driver-timeout.sh')
+            command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=4000; run_ios_driver_startup 4 bash "$2" selected "$3" "$4"'
+            driver_dir = 'CAPGO_MAESTRO_SMOKE_DRIVER_DIR' if launch == 'fresh-smoke' else 'CAPGO_MAESTRO_LIVE_DRIVER_DIR'
+            result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
-                                         'FREE': free, 'LAUNCH': launch},
+                                         'GITHUB_ACTIONS': 'true',
+                                         'CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL': '1' if launch.startswith('fresh') else '0',
+                                         driver_dir: str(prepared),
+                                         'FREE': free, 'LAUNCH': launch, 'CAPGO_DRIVER_LOG_DIR': str(work)},
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, expected, result.stderr)
+            startup_log = next(work.glob('driver-startup.*')).read_text()
+            self.assertEqual(result.stdout, startup_log)
             log = calls.read_text()
             if free == '0':
+                self.assertIn('Refusing to attach', startup_log)
                 self.assertEqual(log, '')
                 continue
             self.assertIn(f'simctl install selected {prepared}/{runner}.app', log)
-            self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'), 1)
-            self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
+            lookup = 'simctl get_app_container selected dev.mobile.maestro-driver-iosUITests.xctrunner app'
+            if launch.startswith('fresh'):
+                self.assertLess(log.index('simctl install'), log.index('simctl launch'))
+                if launch == 'fresh-delayed':
+                    self.assertEqual(log.count(lookup), 2)
+                    self.assertLess(log.index('simctl launch'), log.index(lookup))
+                    self.assertLess(log.rindex(lookup), log.rindex('simctl launch'))
+                else:
+                    self.assertNotIn(lookup, log)
+            else:
+                self.assertEqual(log.count(lookup), 2)
+                self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
+            self.assertFalse((self.root / "late-lookup").exists())
+            self.assertEqual(log.count(f'simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port={port}'),
+                             2 if launch in ('delayed', 'fresh-delayed') else 1)
+            if launch == 'blocked':
+                self.assertIn('Maestro responded before simctl launch returned', result.stdout)
+                self.assertNotIn('leaked-launch-child', result.stdout)
+                self.assertEqual((root / 'probed').read_text(), '/status')
+                client_pid = int((self.root / 'client-pid').read_text())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(client_pid, 0)
+            started = self.root / 'started'
+            self.assertEqual(len(started.read_text().splitlines()) if started.exists() else 0, int(expected == 0))
+            if launch == 'handoff-status-failure':
+                self.assertTrue((root / 'responded-after-exit').exists())
+                self.assertNotIn('ready on selected', startup_log)
+            if launch == 'handoff-truncated':
+                self.assertIn('Maestro XCTest runner did not become ready', startup_log)
+                self.assertNotIn('ready on selected', startup_log)
+            if launch in ('unavailable', 'handoff-status-failure', 'handoff-truncated'):
+                self.assertIn('simctl launch pending', result.stdout)
+                self.assertEqual((root / 'probed').read_text(), '/status')
+            self.assertNotIn(f'http://127.0.0.1:{port}/status', log)
+            if expected == 0:
+                self.assertEqual((root / 'probed').read_text(), '/status')
+                self.assertIn('ready on selected', startup_log)
 
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
@@ -145,9 +454,277 @@ if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
             capture_output=True, text=True, timeout=10,
         )
 
+    def test_summary_escapes_all_fields_in_one_interpreter(self):
+        result = self.run_shell(runner_function('edge_summary_pattern') + '''
+python3() { echo interpreter >&2; command python3 "$@"; }
+edge_summary_pattern 'Build label: a+b' 'Scenario: [edge]' 'Notify app ready: ok (1.2)'
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), ['interpreter'])
+        self.assertEqual(result.stdout.strip(),
+                         r'.*Harness: ready.*Build\ label:\ a\+b.*Scenario:\ \[edge\].*Notify\ app\ ready:\ ok\ \(1\.2\).*')
+
+    def test_driver_startup_uses_shorter_deadline(self):
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        result = self.run_shell(helper + r'''
+exec_ios_supervisor() { echo "$1"; }
+MAESTRO_DRIVER_STARTUP_TIMEOUT=90000
+run_ios_driver_startup 10 bash
+run_ios_driver_startup 420 bash
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['10', '90'])
+
+    def test_driver_startup_bounds_decimal_milliseconds(self):
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        for value, status, expected in [('0001080', 0, '1 1080'), ('9' * 30, 0, '600 600000'),
+                                        ('600001', 0, '600 600000'), ('000', 2, ''), ('1+2', 2, '')]:
+            result = self.run_shell(helper + r'''
+exec_ios_supervisor() { bash -c 'echo "$1 $MAESTRO_DRIVER_STARTUP_TIMEOUT"' child "$1"; }
+MAESTRO_DRIVER_STARTUP_TIMEOUT="$TEST_END"
+run_ios_driver_startup 600 bash || exit $?
+[[ "$MAESTRO_DRIVER_STARTUP_TIMEOUT" == "$TEST_END" ]]
+''', ending=value)
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_parent_cancellation_stops_smoke_registration(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        start = smoke.index('    run_ios_cancellable "$launch_limit"')
+        launch = smoke[start:smoke.index('    flow_seconds=', start)]
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        fake = self.root / 'xcrun'
+        fake.write_text("""#!/bin/sh
+if [ "$2" = get_app_container ]; then
+  kill -TERM "$RUNNER_PID"
+  sleep 1
+  echo "$RESULTS_DIR"
+else
+  echo late-launch
+fi
+""")
+        fake.chmod(0o755)
+        (self.results / 'Info.plist').touch()
+        result = self.run_shell(helper + """
+export PATH="$(dirname "$RESULTS_DIR"):$PATH"
+export RUNNER_PID=$$
+SIMULATOR_ID=fake-device
+APP_ID=fake-app
+launch_limit=5
+trap 'echo cleanup' EXIT
+""" + launch)
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['cleanup'])
+
+    def test_parent_only_cancellation_stops_startup_before_cleanup(self):
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        for command in ('run_ios_driver_startup 5', 'run_ios_cancellable 5 recovery'):
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(signal=sig, command=command):
+                    result = self.run_shell(helper + r'''
+    MAESTRO_DRIVER_STARTUP_TIMEOUT=5000
+    trap 'echo cleanup' EXIT
+    COMMAND bash -c 'echo installing; kill -"$1" "$2"; sleep 1; echo late-launch' _ SIGNAL "$$"
+    echo unexpected
+    '''.replace('SIGNAL', sig.name[3:]).replace('COMMAND', command))
+                    self.assertEqual(result.returncode, 128 + sig, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), ['installing', 'cleanup'])
+
+    def test_live_driver_exhausting_flow_budget_cannot_start_a_second_attempt(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
+            + r"""
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+MAESTRO_DRIVER_STARTUP_TIMEOUT=9000
+run_ios_driver_startup() {
+  echo "$1 $2 $4 $5 $6"
+  SECONDS=$((SECONDS + MAESTRO_TIMEOUT_SECONDS))
+}
+run_flow live fake-flow
+"""
+        )
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(result.stdout.strip(), '10 bash fake-device /private-bin /prepared')
+        self.assertEqual(list(self.results.rglob('attempt-*')), [])
+
+    def test_fresh_live_install_follows_driver_and_consumes_budget(self):
+        fixture = (FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver')
+                   + runner_function('start_live_driver') + runner_function('reinstall_example_app')
+                   + runner_function('run_flow')
+                   + RUNNER[RUNNER.index('run_scenario() {'):RUNNER.index('run_selected_scenarios() {')] + r"""
+unset SECONDS
+SECONDS=0
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+APP_PATH="$RESULTS_DIR"
+ASSUME_CLEAN_INSTALL=1
+SKIP_BUILD=1
+ASSERT_AUTO_UPDATE_ENABLED=yes
+ASSERT_AUTO_UPDATE_AVAILABLE=yes
+ASSERT_SOURCE_DOWNLOADED=yes
+is_supported_scenario() { return 0; }
+is_edge_case() { return 1; }
+load_scenario_config() { echo fixture; }
+control_server() { :; }
+build_and_install_scenario() { exit 21; }
+run_core_assert() { run_flow "$1" fake-flow; }
+run_ios_driver_startup() { echo driver; SECONDS=2; }
+run_ios_cancellable() {
+  if [[ "$3" == env ]]; then
+    echo "check $*"
+    SECONDS=$((SECONDS + 2))
+    return 0
+  fi
+  echo "install $*"
+  SECONDS=$((SECONDS + TEST_END))
+  if [[ "$TEST_END" == 4 ]]; then return 19; fi
+  return 0
+}
+launch_example_app() { echo "launch $1"; SECONDS=$((SECONDS + 1)); }
+run_with_timeout() { echo "cli $1"; }
+run_scenario legacy-true
+""")
+        for runner, launch_budget in [('self-hosted', 5), ('github-hosted', 3)]:
+            for elapsed, status in [(3, 0), (4, 19), (8, 124)]:
+                with self.subTest(runner=runner, elapsed=elapsed):
+                    result = self.run_shell(f'RUNNER_ENVIRONMENT={runner}\n' + fixture, ending=str(elapsed))
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(f'driver\nInstalling iOS app without pre-uninstall on clean simulator.\ninstall 8 startup xcrun simctl install fake-device {self.results}', result.stdout)
+                    if status:
+                        self.assertNotIn('check ', result.stdout)
+                        self.assertNotIn('launch ', result.stdout)
+                        self.assertNotIn('cli ', result.stdout)
+                    else:
+                        self.assertEqual(result.stdout.count('check 5 startup env '), int(runner == 'github-hosted'))
+                        self.assertIn(f'\nlaunch {launch_budget}\n', result.stdout)
+                        self.assertIn(f'cli {launch_budget - 1}', result.stdout)
+
+    def test_post_install_check_is_charged_before_launch(self):
+        fixture = FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow') + r"""
+unset SECONDS
+SECONDS=0
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_LIVE_DRIVER_READY=1
+RUNNER_ENVIRONMENT=github-hosted
+install_after_driver=1
+reinstall_example_app() { echo install; SECONDS=2; }
+run_ios_cancellable() {
+  echo "$*"
+  SECONDS=5
+  return "$TEST_END"
+}
+launch_example_app() { echo "launch $1"; SECONDS=6; }
+run_with_timeout() { echo "cli $1"; }
+run_flow legacy-true-first-release fake-flow
+"""
+        for status in (0, 124):
+            result = self.run_shell(fixture, ending=str(status))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertIn('install\n8 startup env CAPGO_IOS_RUNNER_ENVIRONMENT=github-hosted python3 -u '
+                          '/fixture/scripts/maestro/ios-simulator-ready.py --before-launch fake-device', result.stdout)
+            if status:
+                self.assertNotIn('launch 5', result.stdout)
+                self.assertNotIn('cli ', result.stdout)
+            else:
+                self.assertIn('launch 5', result.stdout)
+                self.assertIn('cli 4', result.stdout)
+
+    def test_direct_launch_shares_driver_and_cli_budget(self):
+        fixture = (FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver')
+                   + runner_function('start_live_driver') + runner_function('run_flow') + r"""
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+unset SECONDS
+SECONDS=0
+run_ios_driver_startup() { echo driver; SECONDS=2; }
+launch_example_app() { echo "launch $1"; SECONDS=5; return "$launch_status"; }
+run_with_timeout() { echo "cli $*"; }
+run_flow on-launch-first-release fake-flow
+""")
+        result = self.run_shell('RUNNER_ENVIRONMENT=github-hosted\nlaunch_status=0\n' + fixture)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith('driver\nlaunch 8\n'), result.stdout)
+        self.assertRegex(result.stdout, r'cli 5 .* -e PRELAUNCH_MS=[1-9][0-9]{12} ')
+        policy = '/usr/sbin/taskpolicy -b' if os.access('/usr/sbin/taskpolicy', os.X_OK) else 'nice -n 10'
+        self.assertIn(f'USE_XCODE_TEST_RUNNER=1 {policy} maestro test', result.stdout)
+        fallback = self.run_shell('RUNNER_ENVIRONMENT=github-hosted\nlaunch_status=0\n'
+                                  + fixture.replace('-x /usr/sbin/taskpolicy', '-x /missing/taskpolicy'))
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn('USE_XCODE_TEST_RUNNER=1 nice -n 10 maestro test', fallback.stdout)
+        hosted = self.run_shell('RUNNER_ENVIRONMENT=github-hosted\nlaunch_status=0\n'
+                                + 'wait_for_direct_webview() { echo "hint $*"; SECONDS=12; }\n'
+                                + fixture.replace('MAESTRO_TIMEOUT_SECONDS=10', 'MAESTRO_TIMEOUT_SECONDS=40'))
+        self.assertEqual(hosted.returncode, 0, hosted.stderr)
+        self.assertRegex(hosted.stdout, r'hint on-launch ([0-9]{13})\nRunning .*\ncli 28 .* -e PRELAUNCH_MS=\1 ')
+        local = self.run_shell('RUNNER_ENVIRONMENT=self-hosted\nlaunch_status=0\n' + fixture)
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assertIn('USE_XCODE_TEST_RUNNER=1 maestro test', local.stdout)
+        result = self.run_shell('launch_status=42\n' + fixture)
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertNotIn('cli ', result.stdout)
+
+    def test_direct_webview_hint_requires_current_launch_and_release(self):
+        fixture = runner_function('wait_for_direct_webview') + r"""
+HOST_SERVER_URL=http://fixture
+curl() {
+  echo "$*" >&2
+  case "$TEST_END" in
+    missing) return 7 ;;
+    stale) stamp=100 ;;
+    ready|wrong) stamp=101 ;;
+  esac
+  printf '{"debug":{"readyLaunchMs":%s,"lastReadyVersion":"v1"},"activeRelease":"%s"}' "$stamp" "$release"
+}
+release=v1
+if [[ "$TEST_END" == wrong ]]; then release=v2; fi
+wait_for_direct_webview always 100
+echo continue
+"""
+        for mode, count in [('missing', 1), ('stale', 4), ('wrong', 4), ('ready', 1)]:
+            result = self.run_shell(fixture, ending=mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr.count('scenario=always&waitForAppliedBundle=1&readyAfterMs=100'), count)
+            self.assertEqual(result.stdout.strip(), 'continue')
+
+    def test_driver_reuse_and_reset_preserve_each_flow_budget(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
+            + runner_function('reset_ios_maestro_driver')
+            + r"""
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+MAESTRO_DRIVER_STARTUP_TIMEOUT=9000
+unset SECONDS
+SECONDS=0
+terminate_maestro_xcodebuild() { :; }
+run_ios_driver_startup() {
+  echo starting
+  SECONDS=$((SECONDS + 3))
+}
+run_with_timeout() {
+  echo "budget $1 $3"
+  [[ "$attempt" == 2 ]]
+}
+run_flow live fake-flow
+run_flow live fake-flow
+echo "original $MAESTRO_TIMEOUT_SECONDS ${#IOS_MAESTRO_ENV[@]}"
+"""
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('starting\n'), 3)
+        self.assertEqual(result.stdout.count('budget 10 USE_XCODE_TEST_RUNNER=1'), 1)
+        self.assertEqual(result.stdout.count('budget 7 USE_XCODE_TEST_RUNNER=1'), 3)
+        self.assertIn('original 10 1', result.stdout)
+
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
-            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -197,10 +774,154 @@ sleep() { :; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.results / 'fake-capgo-server-ios.log').read_text(), 'server event\n')
 
+    def test_edge_launch_waits_for_bootstrap_and_propagates_timeout(self):
+        for boot, expected in [(1, 1), (0, 124)]:
+            result = self.run_shell(
+                FLOW_FIXTURE + runner_function('launch_example_app') + r'''
+await_ios_bootstrap_driver() { return "$TEST_END"; }
+xcrun() { echo unbounded >&2; }
+run_ios_cancellable() { echo "$1 $2 $3 ${@: -2}" >&2; return 124; }
+launch_example_app
+''', ending=str(boot))
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(result.stderr.strip(), '' if boot else '90 startup bash fake-device fake-app')
+
+    def test_edge_install_propagates_simctl_failure(self):
+        result = self.run_shell(FLOW_FIXTURE + runner_function('reinstall_example_app') + r'''
+APP_PATH="$RESULTS_DIR"
+ASSUME_CLEAN_INSTALL=1
+xcrun() { return 19; }
+reinstall_example_app || exit $?
+echo unexpected
+''')
+        self.assertEqual(result.returncode, 19, result.stdout)
+        self.assertNotIn('Installed iOS app', result.stdout)
+
+    def test_edge_install_failure_stops_before_launch(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('reinstall_example_app') + runner_function('run_edge_case_once') + r'''
+APP_PATH="$RESULTS_DIR"
+ASSUME_CLEAN_INSTALL=1
+edge_case_app_scenario() { echo edge-deferred; }
+load_scenario_config() { printf 'builtin\t1\t2\n'; }
+control_server() { :; }
+apply_edge_case_fault() { :; }
+xcrun() { echo "$*" >> "$RESULTS_DIR/calls"; return 19; }
+launch_example_app() { echo launch >> "$RESULTS_DIR/calls"; return 1; }
+run_edge_case_once edge-network-drop || exit $?
+''')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((self.results / 'calls').read_text().splitlines(),
+                         [f'simctl install fake-device {self.results}'])
+        self.assertNotIn('Installed iOS app', result.stdout)
+
+    def test_edge_launch_requires_registration_and_never_relaunches(self):
+        tool = self.root / 'xcrun'
+        tool.write_text('''#!/bin/sh
+echo "$*" >> "$RESULTS_DIR/calls"
+case "$2" in
+  get_app_container)
+    if [ ! -f "$RESULTS_DIR/lookup" ]; then touch "$RESULTS_DIR/lookup"; exit 1; fi
+    echo "$RESULTS_DIR" ;;
+  launch) exit "$TEST_END" ;;
+  *) exit 20 ;;
+esac
+''')
+        tool.chmod(0o755)
+        (self.results / 'Info.plist').touch()
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        for status in (0, 7):
+            (self.results / 'calls').write_text('')
+            (self.results / 'lookup').unlink(missing_ok=True)
+            result = self.run_shell(FLOW_FIXTURE + helper + runner_function('launch_example_app') + r'''
+export PATH="$(dirname "$RESULTS_DIR"):$PATH"
+await_ios_bootstrap_driver() { :; }
+launch_example_app || exit $?
+''', ending=str(status))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual((self.results / 'calls').read_text().splitlines(), [
+                'simctl get_app_container fake-device fake-app app',
+                'simctl get_app_container fake-device fake-app app',
+                'simctl launch fake-device fake-app',
+            ])
+
+    def test_hosted_edge_starts_driver_once_before_app_and_charges_recovery(self):
+        script = (
+            FLOW_FIXTURE + runner_function('reset_ios_maestro_driver')
+            + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
+            + runner_function('run_edge_case_once') + r'''
+ROOT_DIR=/fake
+HOST_SERVER_URL=http://localhost
+ASSERT_SOURCE_BUILTIN=builtin
+ASSERT_SOURCE_DOWNLOADED=downloaded
+CAPGO_MAESTRO_SUMMARY_WAIT_MS=100
+IOS_DRIVER_USED_BY_FLOW=0
+edge_case_app_scenario() { echo edge-direct; }
+load_scenario_config() { printf 'builtin\t1\t2\n'; }
+control_server() { :; }
+apply_edge_case_fault() { :; }
+launch_example_app() { echo launch; }
+wait_for_edge_case_fault_hit() { :; }
+assert_edge_case_failure_contained() { :; }
+assert_edge_case_recovered() { :; }
+edge_summary_pattern() { echo summary; }
+regex_escape_for_maestro() { echo pattern; }
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+IOS_LIVE_DRIVER_READY=0
+terminate_maestro_xcodebuild() { echo reset; }
+unset SECONDS
+SECONDS=0
+run_ios_driver_startup() {
+  [[ "$PATH" == /private-bin:* ]] || return 8
+  echo "driver $1"
+  if [[ "$TEST_END" == fail || "$TEST_END" == kill-driver-fail ]]; then return 7; fi
+  if [[ "$TEST_END" == expire ]]; then SECONDS=10; else SECONDS=$((SECONDS + 3)); fi
+}
+run_with_timeout() { echo "recovery $1"; }
+if [[ "$TEST_END" == fresh* ]]; then
+  ASSUME_CLEAN_INSTALL=1
+  reinstall_example_app() {
+    echo "install $1"
+    if [[ "$TEST_END" == fresh-fail ]]; then return 19; fi
+    if [[ "$TEST_END" == fresh-expire ]]; then SECONDS=10; else SECONDS=5; fi
+  }
+  run_edge_case_once edge-direct-network-drop || exit $?
+  exit 0
+fi
+if [[ "$TEST_END" == kill* ]]; then
+  edge_case_app_scenario() { echo edge-deferred; }
+  wait_for_edge_case_fault_hit() { echo stalled; }
+  kill_example_app() { echo killed; }
+  wait_for_server_condition() { echo disconnect; [[ "$TEST_END" != kill-fail ]]; }
+  set_server_fault() { echo "fault $3"; }
+  run_edge_case_once edge-kill-download || exit $?
+  exit 0
+fi
+run_edge_case_once edge-direct-network-drop || exit $?
+run_edge_case_once edge-direct-network-drop || exit $?
+echo "original $MAESTRO_TIMEOUT_SECONDS"
+''')
+        interrupted = ['driver 10', 'launch', 'stalled', 'killed', 'disconnect']
+        for ending, status, expected in [('kill-fail', 1, interrupted),
+                                         ('fresh', 0, ['driver 10', 'install 7', 'launch', 'recovery 5']),
+                                         ('fresh-fail', 19, ['driver 10', 'install 7']),
+                                         ('fresh-expire', 124, ['driver 10', 'install 7']),
+                                         ('kill', 0, interrupted + ['fault none', 'recovery 7']),
+                                         ('kill-driver-fail', 7, ['driver 10']),
+                                         ('pass', 0, ['driver 10', 'launch', 'recovery 7',
+                                                     'reset', 'driver 10', 'launch', 'recovery 7', 'original 10']),
+                                         ('fail', 7, ['driver 10']), ('expire', 124, ['driver 10'])]:
+            result = self.run_shell(script, ending=ending)
+            self.assertEqual(result.returncode, status, result.stderr)
+            events = [line for line in result.stdout.splitlines()
+                      if line.startswith(('reset', 'driver ', 'install ', 'launch', 'recovery ', 'original ', 'stalled', 'killed', 'disconnect', 'fault '))]
+            self.assertEqual(events, expected)
+
     def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):
         result = self.run_shell(
             FLOW_FIXTURE + runner_function('reset_ios_maestro_driver')
-            + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
             + runner_function('run_edge_case_once') + r'''
 ROOT_DIR=/fake
 HOST_SERVER_URL=http://localhost
@@ -227,19 +948,1014 @@ run_edge_case_once edge-direct-network-drop
         events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
         self.assertEqual(events, ['recovery', 'reset', 'recovery'])
 
+    def test_hosted_selection_overlaps_setup_but_boot_requires_assets(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='stage-assets')
+
+    def test_asset_deadline_prevents_boot_when_setup_is_incomplete(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='missing-assets')
+
+    def test_live_boot_excludes_jobs_before_waiting(self):
+        self.run_bootstrap(prewarm=False, trim=True)
+
+    def test_live_boot_waits_for_already_booted_device(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='selected')
+
+    def test_live_boot_waits_for_selected_booting_device(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='booting')
+
+    def test_live_boot_rejects_selected_shutdown_device(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='shutdown')
+
+    def test_live_boot_rejects_failure_with_only_another_device_booted(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='other')
+
+    def test_boot_rejects_unresponsive_ui_before_driver_start(self):
+        self.run_bootstrap(prewarm=False, boot_state='ui-failure')
+
+    def test_fast_ui_does_not_mask_slow_process_startup(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-spawn')
+
+    def test_failed_preference_read_stops_boot(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='read-failure')
+
+    def test_slow_valid_ui_response_requires_a_responsive_sample(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-ui')
+
+    def test_boot_rejects_unknown_appearance_before_driver_start(self):
+        self.run_bootstrap(prewarm=False, boot_state='ui-unknown')
+
+    def test_live_boot_blocks_unresponsive_preferences(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='preferences-failure')
+
+    def test_stalled_preference_write_fails_once(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-write')
+        self.assertEqual((self.root / 'calls').read_text().count('defaults write'), 1)
+
+    def test_boot_and_readiness_probes_share_one_deadline(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='shared-deadline')
+
+    def test_readiness_rejects_invalid_device_before_running_xcrun(self):
+        tool = self.root / 'xcrun'
+        tool.write_text('#!/bin/sh\ntouch "$HOME/called"\nexit 17\n')
+        tool.chmod(0o755)
+        script = pathlib.Path(__file__).with_name('ios-simulator-ready.py')
+        valid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        for args in ([], ['--help'], ['-' * 36], [valid + '\n'], [valid, '--help'], [valid.replace('-', '')]):
+            with self.subTest(args=args):
+                result = subprocess.run(['python3', str(script), *args], capture_output=True, text=True,
+                                        env={**os.environ, 'HOME': str(self.root),
+                                             'PATH': f'{self.root}:{os.environ["PATH"]}'}, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / 'called').exists())
+                self.assertIn('expected one simulator UUID', result.stderr)
+
+    def test_stalled_ui_probe_cannot_consume_the_boot_budget(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='stalled-ui')
+        child = int((self.root / 'probe-child').read_text())
+        try:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child, 0)
+        finally:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def test_hosted_readiness_reuses_installed_simctl_after_boot(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        command = module['probe_command']
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(os, 'access') as access, \
+                mock.patch.object(subprocess, 'check_output', return_value='/selected/Xcode\n') as select:
+            self.assertEqual(command(), ('xcrun', 'simctl'))
+            os.environ['GITHUB_ACTIONS'] = 'true'
+            access.return_value = False
+            self.assertEqual(command(), ('xcrun', 'simctl'))
+            select.assert_not_called()
+            access.return_value = True
+            self.assertEqual(command(), (module['CORE_SIMCTL'],))
+            self.assertEqual(os.environ['DEVELOPER_DIR'], '/selected/Xcode')
+            os.environ['DEVELOPER_DIR'] = '/custom/Xcode'
+            self.assertEqual(command(), (module['CORE_SIMCTL'],))
+            self.assertEqual(os.environ['DEVELOPER_DIR'], '/custom/Xcode')
+            select.assert_called_once()
+            del os.environ['DEVELOPER_DIR']
+            select.side_effect = subprocess.TimeoutExpired('xcode-select', 3)
+            self.assertEqual(command(), ('xcrun', 'simctl'))
+            self.assertNotIn('DEVELOPER_DIR', os.environ)
+
+    def test_hosted_write_requires_consecutive_responsive_samples(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        events = []
+        samples = iter([True, False, True, False, True, True])
+
+        def preflight(*_):
+            events.append(next(samples))
+            return events[-1]
+
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true', CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), mock.patch.dict(
+            wait.__globals__, drain_boot_surge=lambda _: events.append('drain'),
+            time=mock.Mock(monotonic=lambda: 0, sleep=lambda delay: events.append(f'pause {delay:g}')),
+            deprioritize_simulator_background_services=lambda: events.append('priority'),
+            ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
+            responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
+        ):
+            wait('device')
+        self.assertEqual(events, [True, False, 'drain', 'priority', True, 'pause 2', False, 'pause 1', True, 'pause 2', True, 'write', 'pause 1'])
+
+    def test_extraction_background_policy_preserves_nice(self):
+        lower = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['lower_service_priority']
+        with mock.patch.object(os, 'PRIO_DARWIN_PROCESS', 4, create=True), mock.patch.object(
+            os, 'PRIO_DARWIN_BG', 4096, create=True
+        ), mock.patch.object(os, 'setpriority') as priority:
+            with mock.patch('builtins.print') as log:
+                lower(14, 'STExtractionServ')
+            log.assert_any_call('[bootstrap] requested simulator STExtractionServ background scheduling')
+            expected = [mock.call(os.PRIO_PROCESS, 14, 19), mock.call(4, 14, 4096)]
+            self.assertEqual(priority.call_args_list, expected)
+            priority.reset_mock()
+            priority.side_effect = [None, PermissionError()]
+            with mock.patch('builtins.print') as log:
+                lower(14, 'STExtractionServ')
+            log.assert_any_call('[bootstrap] skipped simulator STExtractionServ background scheduling')
+            log.assert_any_call('[bootstrap] lowered simulator STExtractionServ priority')
+            self.assertEqual(priority.call_args_list, expected)
+
+    def test_boot_scans_share_one_bootstatus_and_preserve_failure(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_boot']
+        for runner, waits, scans in [('self-hosted', [0], 0), ('github-hosted', [0], 0),
+                                     ('github-hosted', [subprocess.TimeoutExpired('bootstatus', 15)] * 2 + [17], 2)]:
+            with self.subTest(runner=runner, scans=scans), mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner), \
+                    mock.patch.object(subprocess, 'Popen') as launch, mock.patch.dict(
+                        wait.__globals__, deprioritize_simulator_background_services=mock.Mock()):
+                child = launch.return_value.__enter__.return_value
+                child.wait.side_effect = waits
+                self.assertEqual(wait('device'), waits[-1])
+                launch.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'device'],
+                                               stdout=None if runner == 'github-hosted' else subprocess.DEVNULL)
+                self.assertEqual(wait.__globals__['deprioritize_simulator_background_services'].call_count, scans)
+                self.assertEqual(child.wait.call_args_list, [mock.call(timeout=15 if runner == 'github-hosted' else None)] * len(waits))
+
+    def test_hosted_driver_followup_scans_only_target_late_background_services(self):
+        scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_during_driver_startup']
+        events = mock.Mock()
+        with mock.patch.dict(scan.__globals__, deprioritize_simulator_background_services=events.adjust), \
+                mock.patch.object(time, 'sleep', events.sleep), \
+                mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
+            scan()
+            self.assertEqual(events.mock_calls, [])
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            scan()
+            late_services = scan.__globals__['DRIVER_BACKGROUND_SERVICES']
+            services = scan.__globals__['BACKGROUND_SERVICES']
+            self.assertEqual(events.mock_calls, [mock.call.sleep(15), mock.call.adjust(services | late_services)]
+                             + [mock.call.sleep(15), mock.call.adjust(late_services)] * 4)
+
+    def test_health_priority_only_targets_simulator_children_in_both_stages(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = '1 0 launchd\n2 1 launchd_sim\n3 1 healthd\n4 1 healthappd\n5 2 healthd\n6 2 healthappd\n7 2 Health'
+        for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
+            background = mock.Mock(return_value=True)
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (5, 6)])
+                self.assertEqual(background.call_args_list, [mock.call(5), mock.call(6)])
+
+    def test_late_widgets_are_scoped_to_simulator_children_through_driver_startup(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 HealthMedication\n4 2 HealthMedication\n'
+                    '5 1 HealthMentalHeal\n6 2 HealthMentalHeal\n7 1 ShortcutsWidgetE\n8 2 ShortcutsWidgetE\n'
+                    '9 2 Health\n10 2 Shortcuts\n11 2 chronod\n12 2 HealthMedicationX')
+        for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=mock.Mock()) as scope, \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8)])
+                self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8)])
+
+    def test_boot_and_driver_scans_ignore_host_services_and_simulator_ui(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 Unity2025Poster\n4 2 Unity2025Poster\n'
+                    '5 2 SpringBoard\n6 2 PosterBoard\n7 2 MercuryPosterExt\n8 2 OtherPoster\n9 2 diagnosticd\n'
+                    '10 1 assistantd\n11 1 assistant_servic\n12 2 assistantd\n13 2 assistant_servic\n'
+                    '14 2 assistant_other\n15 2 MTLCompilerServi\n16 1 MercuryPosterExt')
+        lower = mock.Mock()
+        with mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
+                mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            adjust(module['BACKGROUND_SERVICES'])
+            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
+                                                mock.call(9, 'diagnosticd'), mock.call(12, 'assistantd')])
+            lower.reset_mock()
+            adjust(module['DRIVER_BACKGROUND_SERVICES'])
+            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
+                                                mock.call(12, 'assistantd'), mock.call(13, 'assistant_servic')])
+
+    def test_background_priority_is_limited_to_hosted_simulator_children(self):
+        adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
+        snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
+                    '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd\n8 1 diagnosticd\n'
+                    '9 1 mobileassetd\n10 3 mobileassetd\n11 3 mobileassetd2\n'
+                    '12 3 MobileCal\n13 3 PeopleWidget_iOS\n14 3 STExtractionServ\n'
+                    '15 1 MobileCal\n16 1 PeopleWidget_iOS\n17 1 STExtractionServ\n18 3 MobileCalendar\n'
+                    '19 3 NewsTag\n20 3 CalendarWidgetEx\n21 3 BatteriesAvocado\n'
+                    '22 1 NewsTag\n23 1 CalendarWidgetEx\n24 1 BatteriesAvocado\n'
+                    '25 3 SpringBoard\n26 3 PosterBoard\n27 3 chronod\n28 3 extensionkitserv\n'
+                    '29 3 AMDEngagementExt\n30 1 AMDEngagementExt\n31 3 AMDEngagementEx\n32 1 WeatherWidget\n'
+                    '33 3 SleepWidgetExten\n34 1 SleepWidgetExten\n35 3 SleepWidget\n'
+                    '36 3 com.apple.MapKit\n37 1 com.apple.MapKit\n38 3 NewsToday2\n39 1 NewsToday2\n'
+                    '40 3 ScreenTimeWidget\n41 1 ScreenTimeWidget\n42 3 ScreenTime\n'
+                    '43 3 GeneralMapsWidge\n44 1 GeneralMapsWidge\n45 3 HealthBalanceWid\n46 1 HealthBalanceWid\n'
+                    '47 3 FitnessWidget\n48 1 FitnessWidget\n49 3 Fitness\n50 3 HealthBalance\n'
+                    '51 3 HealthMentalHeal\n52 1 HealthMentalHeal\n'
+                    '53 3 assetsd\n54 1 assetsd\n55 3 triald\n56 1 triald\n'
+                    '57 3 AegirPoster\n58 1 AegirPoster\n59 3 nanotimekitcompa\n60 1 nanotimekitcompa\n'
+                    '61 3 WatchEnrollmentS\n62 1 WatchEnrollmentS\n63 3 WatchEnrollment\n'
+                    '64 3 searchd\n65 1 searchd\n66 3 searchd_helper')
+        # macOS ps pads the final ucomm column, including launchd_sim.
+        snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
+                           for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
+        background = mock.Mock(return_value=False)
+        with mock.patch.dict(adjust.__globals__, request_background_scheduling=background), mock.patch.object(
+            subprocess, 'check_output', return_value=snapshot
+        ) as ps, mock.patch.object(
+            os, 'setpriority'
+        ) as priority, mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
+            adjust()
+            ps.assert_not_called()
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            adjust()
+            ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
+            # Exclude host engagement, diagnostics and asset services (2, 8, 9).
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 14, 20, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)])
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)]
+            self.assertEqual(priority.call_args_list, expected)
+            priority.reset_mock()
+            priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
+            adjust()
+            self.assertEqual(priority.call_args_list, expected)
+            ps.side_effect = subprocess.TimeoutExpired('ps', 3)
+            adjust()
+            self.assertEqual(priority.call_count, len(expected))
+
+    def test_boot_surge_ends_on_stable_load_or_first_window(self):
+        drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']
+        for loads, elapsed, pauses in [([250, 300, 290], 0, 2), ([400, 400], 0, 1),
+                                       ([200, 300], 50, 1), ([200], 59, 0), ([OSError()], 0, 0)]:
+            clock = mock.Mock()
+            clock.monotonic.side_effect = lambda: elapsed + 6 * clock.sleep.call_count
+            values = [(load, 0, 0) if isinstance(load, int) else load for load in loads]
+            with self.subTest(loads=loads), mock.patch.dict(drain.__globals__, time=clock), mock.patch.object(
+                os, 'getloadavg', side_effect=values
+            ):
+                drain(0)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
+
+    def test_long_boot_reserves_time_for_probes_and_confirmation(self):
+        drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']
+        for remaining, pauses in [(17, 0), (60, 0), (72, 0), (90, 0), (102, 1), (120, 4), (150, 9)]:
+            clock = mock.Mock()
+            clock.monotonic.side_effect = lambda: 2.41 + 6 * clock.sleep.call_count
+            with self.subTest(remaining=remaining), mock.patch.dict(drain.__globals__, time=clock), mock.patch.dict(
+                os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS=str(remaining), CAPGO_IOS_SELECTION_SECONDS='0'
+            ), mock.patch.object(os, 'getloadavg', side_effect=[(i, 0, 0) for i in range(10)]):
+                drain(0)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
+
+    def test_slow_selection_reclaims_only_optional_surge_time(self):
+        drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']
+        for selection, pauses in [(10, 8), (60, 8), (90, 3), (120, 0), (150, 0)]:
+            clock = mock.Mock()
+            clock.monotonic.side_effect = lambda: 6 + 6 * clock.sleep.call_count
+            with self.subTest(selection=selection), mock.patch.dict(drain.__globals__, time=clock), mock.patch.dict(
+                os.environ, CAPGO_IOS_SELECTION_SECONDS=str(selection)
+            ), mock.patch.object(os, 'getloadavg', side_effect=[(i, 0, 0) for i in range(10)]):
+                drain(0)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
+
+    def test_hosted_readback_stalls_yield_without_repeating_the_write(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        events = mock.Mock()
+        events.read.side_effect = [False, True, False, True, True]
+        events.ui.side_effect = [False, True, True, True, True]
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0'), mock.patch.dict(
+            wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=lambda _: events.write(),
+            responsive_appearance=lambda _: events.ui(), responsive_preferences=lambda *_: events.read(),
+            time=mock.Mock(sleep=events.pause, monotonic=lambda: 0)
+        ):
+            wait('device')
+        self.assertEqual(events.mock_calls, [
+            mock.call.write(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.pause(1),
+            mock.call.ui(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.read(), mock.call.pause(1),
+            mock.call.ui(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.read(),
+        ])
+
+    def test_hosted_readback_checks_guest_first_and_charges_ui_to_round(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        events = []
+        reads = iter([False, False, True, True, True, True, True])
+        appearances = iter([(0, True), (3, True), (0, False), (0, True), (0, True)])
+
+        def read(*_):
+            events.append('read')
+            return next(reads)
+
+        def appearance(_):
+            events.append('ui')
+            duration, ready = next(appearances)
+            clock.monotonic.return_value += duration
+            return ready
+
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                             GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=lambda _: events.append('write'),
+            time=clock, responsive_appearance=appearance, responsive_preferences=read,
+            deprioritize_simulator_background_services=mock.Mock(),
+        ):
+            wait('device')
+        self.assertEqual(events, ['write', 'read', 'read'] + ['read', 'ui'] * 5)
+
+    def test_before_launch_rechecks_without_writing(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        wait = module['wait_before_launch']
+        check = mock.Mock(side_effect=[True, False, True, True])
+        write = mock.Mock()
+        with mock.patch.dict(wait.__globals__, confirm_readback=check, enable_reduce_motion=write,
+                             time=mock.Mock(monotonic=lambda: 0), deprioritize_simulator_background_services=mock.Mock()):
+            wait('device')
+        write.assert_not_called()
+        self.assertEqual(check.call_args_list, [mock.call('device', True)] * 4)
+
+    def test_stalled_readbacks_scan_without_rewriting_or_delaying_confirmation(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        write = mock.Mock()
+        scans = []
+        replies = iter([(0, False), (14, False), (15, False), (31, True), (33, True)])
+
+        def read(*_):
+            now, ready = next(replies)
+            clock.monotonic.return_value = now
+            return ready
+
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=write, time=clock,
+            responsive_appearance=lambda _: True, responsive_preferences=read,
+            deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
+        ):
+            wait('device')
+        write.assert_called_once_with('device')
+        self.assertEqual(scans, [0, 15])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
+
+    def test_fast_ui_cannot_mask_slow_hosted_readback(self):
+        check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
+        for hosted, duration, expected in [(True, 1.28, False), (True, 1, False), (True, 0.85, True), (False, 1.28, True)]:
+            clock = mock.Mock(monotonic=mock.Mock(side_effect=[0.25, 0.25 + duration]))
+            with self.subTest(hosted=hosted, duration=duration), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'
+            ), mock.patch.dict(
+                check.__globals__, time=clock, sample=lambda *_: '1'
+            ):
+                self.assertEqual(check('device', 0, hosted), expected)
+
+    def test_github_hosted_readback_requires_preflight_headroom(self):
+        check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
+        for duration, expected in [(0.96, False), (0.81, False), (0.5, False), (0.49, True)]:
+            clock = mock.Mock(monotonic=mock.Mock(side_effect=[0, duration]))
+            with self.subTest(duration=duration), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'
+            ), mock.patch.dict(check.__globals__, time=clock, sample=lambda *_: '1'):
+                self.assertEqual(check('device', 0, True), expected)
+
+    def test_hosted_preflight_gives_both_clients_the_full_pair_window(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        caller = threading.current_thread()
+        started = threading.Barrier(2, timeout=1)
+        threads = {}
+
+        def probe(name, result):
+            threads[name] = threading.current_thread()
+            started.wait()
+            return result
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            ready.__globals__, responsive_appearance=lambda _: probe('ui', True),
+            sample=lambda *_: probe('preferences', 'ok'), time=mock.Mock(monotonic=lambda: 0.48)
+        ), ThreadPoolExecutor(max_workers=1) as worker:
+            self.assertTrue(ready('device', 0, worker))
+        self.assertIs(threads['preferences'], caller)
+        self.assertIsNot(threads['ui'], caller)
+
+    def test_preflight_reserves_time_for_write_and_readback(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=lambda *_: 'ok',
+                             time=mock.Mock(monotonic=mock.Mock(return_value=10))), ThreadPoolExecutor(max_workers=1) as worker:
+            self.assertFalse(ready('device', 8.61, worker))
+            self.assertFalse(ready('device', 9, worker))
+            with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
+                self.assertTrue(ready('device', 9.09, worker))
+            with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                self.assertFalse(ready('device', 9.34, worker))
+                self.assertFalse(ready('device', 9.50, worker))
+                self.assertTrue(ready('device', 9.51, worker))
+
+    def test_disabled_motion_setting_fails_boot_after_one_write(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='wrong-readback')
+        self.assertEqual((self.root / 'calls').read_text().count('defaults write'), 1)
+
+    def test_preflight_signals_only_double_stalls_for_recovery(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        for ui, prefs in ((False, None), (False, 'ok'), (True, None), (True, 'ok')):
+            with self.subTest(ui=ui, prefs=prefs), mock.patch.dict(
+                ready.__globals__, responsive_appearance=mock.Mock(return_value=ui), sample=mock.Mock(return_value=prefs)
+            ), mock.patch.object(time, 'sleep') as pause, ThreadPoolExecutor(max_workers=1) as worker:
+                result = ready('device', time.monotonic(), worker)
+                if not ui and prefs is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result, ui and prefs is not None)
+                pause.assert_not_called()
+
+    def test_double_stall_suspends_spawns_until_ui_recovery(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        probes = mock.Mock()
+        probes.pair.side_effect = [True, None, True, True, False, True, True, True]
+        probes.ui.side_effect = [False, False, True]
+        with mock.patch.dict(wait.__globals__, ready_to_write=lambda *_: probes.pair(),
+                             responsive_appearance=lambda _: probes.ui(), drain_boot_surge=lambda *args, **kwargs: None), mock.patch.object(time, 'monotonic', return_value=0), \
+                mock.patch.object(time, 'sleep') as pause:
+            wait('device', 2)
+        self.assertEqual(probes.mock_calls, [
+            mock.call.pair(), mock.call.pair(), mock.call.ui(), mock.call.ui(), mock.call.ui(),
+            mock.call.pair(), mock.call.pair(), mock.call.pair(),
+            mock.call.pair(), mock.call.pair(), mock.call.pair(),
+        ])
+        self.assertEqual(pause.call_args_list, [
+            mock.call(3), mock.call(1), mock.call(1), mock.call(2), mock.call(2), mock.call(1), mock.call(2), mock.call(2),
+        ])
+
+    def test_fast_recovery_pairs_keep_two_seconds_between_starts(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 10
+        starts = []
+        durations = iter([None, 0.75, 0.5, 0.25])
+
+        def pair(_, started, worker):
+            starts.append(started)
+            duration = next(durations)
+            if duration is None:
+                return None
+            clock.monotonic.return_value += duration
+            return True
+
+        def advance(delay):
+            clock.monotonic.return_value += delay
+
+        clock.sleep.side_effect = advance
+        with mock.patch.dict(wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), time=clock):
+            self.assertEqual(wait('device', 2), 14)
+        self.assertEqual(starts, [10, 10, 12, 14])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1.25), mock.call(1.5)])
+
+    def test_hosted_near_misses_keep_recovery_cadence_without_counting_as_ready(self):
+        pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
+        clock = mock.Mock()
+        with mock.patch.dict(pace.__globals__, time=clock), mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            for elapsed, pause in [(0.5, 1.5), (0.65, 1.35), (1, 2), (1.25, 1.75)]:
+                with self.subTest(elapsed=elapsed):
+                    clock.monotonic.return_value = elapsed
+                    self.assertEqual(pace(False, 2, True, 2, 0), 3)
+                    clock.sleep.assert_called_once_with(pause)
+                    clock.sleep.reset_mock()
+
+    def test_long_boot_trims_only_optional_backoff_for_hosted_near_misses(self):
+        pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_recovery_sample']
+        clock = mock.Mock()
+        with mock.patch.dict(pace.__globals__, time=clock), mock.patch.dict(
+            os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='65'
+        ):
+            clock.monotonic.return_value = 0.625
+            pace(0, 3, slow_pairs=3)
+            clock.monotonic.return_value = 1.25
+            pace(0, 3, slow_pairs=3)
+            clock.monotonic.return_value = 0.375
+            pace(0, 2)
+            os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '90'
+            clock.monotonic.return_value = 0.625
+            pace(0, 3, slow_pairs=3)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1.75, 1.625, 1.375)])
+
+    def test_slow_hosted_pairs_suspend_ui_until_preferences_recover(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        events = []
+        pairs = iter([False] * 3 + [True] * 3)
+        reads = iter([(3, None), (0.75, 'ok'), (0.5, 'ok'), (0.4, 'ok')])
+
+        def pair(*_):
+            events.append('pair')
+            return next(pairs)
+
+        def read(*args):
+            self.assertEqual(args, ('spawn', 'device', 'defaults', 'read', '-g'))
+            events.append('read')
+            elapsed, result = next(reads)
+            clock.monotonic.return_value += elapsed
+            return result
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, recover_preflight=lambda *_: 3, sample=read, time=clock,
+            scan_background_services=lambda: events.append('scan') or 18
+        ):
+            wait('device', 2)
+        self.assertEqual(events, ['pair'] * 3 + ['read', 'scan', 'read', 'read', 'read'] + ['pair'] * 3)
+
+    def test_short_boot_window_limits_only_subsecond_isolated_backoff(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        # A slow selection can leave less foreground time than the boot supervisor reports.
+        for remaining, selection, pauses in [
+            ('70', '0', (1, 1, 1, 2, 1, 1)), ('90', '60', (1, 1, 2.25, 2, 2.5, 1)),
+            ('92', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 1, 1)),
+        ]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            durations = iter([0.75, 0.75, 0.75, 1, 0.5, 0.375])
+
+            def read(*_):
+                clock.monotonic.return_value += next(durations)
+                return 'ok'
+
+            with self.subTest(remaining=remaining, selection=selection), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining,
+                CAPGO_IOS_SELECTION_SECONDS=selection
+            ), mock.patch.dict(recover.__globals__, time=clock, sample=read):
+                recover('device', None)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in pauses])
+
+    def test_short_window_restores_spacing_during_persistent_guest_stalls(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([0.625] * 5 + [0.875, 0.75, 0.375])
+
+        def read(*_):
+            clock.monotonic.return_value += next(durations)
+            return 'ok'
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='60', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(recover.__globals__, time=clock, sample=read):
+            recover('device', None)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 1, 1, 1, 2.125, 2.25, 1)])
+
+    def test_isolated_reads_back_off_under_sustained_load_and_charge_scan_time(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        starts = []
+        durations = iter([0.75, 0.5, 0.625, 3, 0.375])
+
+        def advance(seconds):
+            clock.monotonic.return_value += seconds
+
+        def read(*_):
+            starts.append(clock.monotonic())
+            elapsed = next(durations)
+            advance(elapsed)
+            return None if elapsed == 3 else 'ok'
+
+        def scan():
+            advance(0.25)
+            return 20
+
+        clock.sleep.side_effect = advance
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='90'), mock.patch.dict(
+            recover.__globals__, time=clock, sample=read, scan_background_services=scan
+        ):
+            self.assertEqual(recover('device', 3), 20)
+        self.assertEqual(starts, [0, 1.75, 3.25, 6.25, 10.25])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2.125, 1, 1)])
+
+    def test_hosted_recovery_repeats_until_a_fast_pair_resets_the_counter(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        pairs = mock.Mock(side_effect=[False] * 7 + [True, False, False, True, True, True])
+        isolated = []
+
+        def recover(device, next_scan):
+            isolated.append(pairs.call_count)
+            return next_scan
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+            wait_for_preference_recovery=recover, pace_recovery_sample=mock.Mock()
+        ):
+            wait('device', 2)
+        self.assertEqual(isolated, [3, 6])
+        self.assertEqual(pairs.call_count, 13)
+
+    def test_missed_final_pair_isolates_guest_before_restarting_full_streak(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        for runner, miss, expected in [('github-hosted', False, [5]), ('github-hosted', None, []),
+                                       ('self-hosted', False, [])]:
+            with self.subTest(runner=runner, miss=miss):
+                pairs = mock.Mock(side_effect=[False, False, True, True, miss, True, True, True])
+                isolated = []
+
+                def recover(device, next_scan):
+                    isolated.append(pairs.call_count)
+                    return next_scan
+
+                with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner), mock.patch.dict(
+                    wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+                    wait_for_preference_recovery=recover, pace_recovery_sample=mock.Mock()
+                ):
+                    wait('device', 2)
+                self.assertEqual(isolated, expected)
+                self.assertEqual(pairs.call_count, 8)
+
+    def test_sustained_hosted_misses_keep_quiet_stage_and_reset_before_confirmation(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        # A long run of marginal replies must still require three fast pairs.
+        durations = iter([0.75] * 5 + [1.25, 0.25, 0.75, 0.75, 0.25, 0.25, 0.25])
+
+        def pair(*_):
+            elapsed = next(durations)
+            clock.monotonic.return_value += elapsed
+            return elapsed < 0.5
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), time=clock,
+            wait_for_preference_recovery=mock.Mock()
+        ):
+            wait('device', 2)
+        self.assertEqual(list(durations), [])
+        self.assertEqual(clock.sleep.call_args_list, [
+            mock.call(n) for n in (1.25, 1.25, 1, 1, 1.75, 1.75, 1, 1.25, 1.75, 1.75)
+        ])
+
+    def test_slow_pairs_credit_probe_time_but_preserve_a_quiet_stage(self):
+        pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
+        clock = mock.Mock()
+        with mock.patch.dict(pace.__globals__, time=clock):
+            for elapsed, pause in [(1.25, 1.75), (2.99, 1), (3.5, 1)]:
+                with self.subTest(elapsed=elapsed):
+                    clock.monotonic.return_value = 10 + elapsed
+                    self.assertEqual(pace(False, 2, True, 2, 10), 3)
+                    clock.sleep.assert_called_once_with(pause)
+                    clock.sleep.reset_mock()
+
+    def test_repeated_slow_pairs_require_confirmation_before_write(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        for misses, required in [(1, 2), (2, 3), (3, 3)]:
+            with self.subTest(misses=misses):
+                pairs = mock.Mock(side_effect=[False] * misses + [True] * required)
+                write = mock.Mock()
+                with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0'), mock.patch.dict(
+                    wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+                    time=mock.Mock(monotonic=lambda: 0), enable_reduce_motion=write,
+                    responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True,
+                ):
+                    wait('device')
+                self.assertEqual(pairs.call_count, misses + required)
+                write.assert_called_once_with('device')
+
+    def test_slow_pairs_back_off_and_reset_after_fast_sample(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        pairs = mock.Mock(side_effect=[None, False, False, False, False, True, False, True, True, True])
+        clock = mock.Mock(monotonic=lambda: 0)
+        with mock.patch.dict(wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(), time=clock):
+            wait('device', 2)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 2, 3, 3, 2, 1, 2, 2)])
+        self.assertEqual(pairs.call_count, 10)
+        workers = [call.args[2] for call in pairs.call_args_list]
+        self.assertTrue(all(worker is workers[0] for worker in workers))
+        with self.assertRaises(RuntimeError):
+            workers[0].submit(lambda: None)  # Closed before the preference write.
+
+    def test_double_stall_surge_uses_original_window_after_ui_recovers(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
+        for loads, elapsed, pauses in [
+            ([(282, 100), (267, 101), (220, 103), (208, 104)], 12, 3),
+            ([(282, 100), (267, 101)], 50, 1),
+            ([(8, 1)], 3, 0), ([(100, 83)], 3, 0), ([OSError()], 3, 0),
+        ]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 3
+            def recover_ui(*_):
+                clock.monotonic.side_effect = lambda: elapsed + 6 * clock.sleep.call_count
+                return 18
+
+            values = [(*load, 34) if isinstance(load, tuple) else load for load in loads]
+            with self.subTest(loads=loads, elapsed=elapsed), mock.patch.dict(
+                os.environ, GITHUB_ACTIONS='true', CAPGO_IOS_SELECTION_SECONDS='24'
+            ), mock.patch.dict(
+                recover.__globals__, wait_for_ui_recovery=recover_ui, scan_background_services=lambda: 18, time=clock,
+            ), mock.patch.object(os, 'cpu_count', return_value=4), mock.patch.object(os, 'getloadavg', side_effect=values):
+                self.assertEqual(recover('device', 0, True), 18)
+            self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
+
+    def test_double_stalls_gate_on_ui_without_serial_load_wait(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        events = mock.Mock()
+        events.pair.side_effect = [None, None, True, True, True]
+        events.ui.side_effect = [False, True, True]
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, ready_to_write=lambda *_: events.pair(), responsive_appearance=lambda _: events.ui(),
+            drain_boot_surge=lambda *args, **kwargs: events.drain(*args, **kwargs),
+            deprioritize_simulator_background_services=events.priority,
+            time=mock.Mock(sleep=events.pause, monotonic=lambda: 0),
+        ):
+            wait('device', 2)
+        self.assertEqual(events.mock_calls, [
+            mock.call.pair(), mock.call.priority(), mock.call.pause(3), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
+            mock.call.drain(0, after_ui_recovery=True), mock.call.pair(), mock.call.priority(), mock.call.pause(3), mock.call.ui(),
+            mock.call.pair(), mock.call.pause(2), mock.call.pair(), mock.call.pause(2), mock.call.pair(),
+        ])
+
+    def test_late_engagement_activation_during_slow_pairs(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        scans = []
+        samples = iter([(0, None), (6, False), (14, False), (15, False), (17, True), (19, True), (21, True)])
+
+        def pair(*_):
+            now, ready = next(samples)
+            clock.monotonic.return_value = now
+            return ready
+
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, responsive_appearance=lambda _: True, time=clock,
+            drain_boot_surge=mock.Mock(),
+            deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
+        ):
+            wait('device', 2)
+        self.assertEqual(scans, [0, 15])
+
+    def test_hosted_scans_continue_during_ui_stalls_and_consume_pause(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        scans = []
+        replies = iter([(14, False), (15, False), (30, False), (31, False), (33, True)])
+
+        def ui(_):
+            now, ready = next(replies)
+            clock.monotonic.return_value = now
+            return ready
+
+        def scan():
+            scans.append(clock.monotonic())
+            clock.monotonic.return_value += {0: 0, 15: 0.5, 31: 2}[scans[-1]]
+
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            recover.__globals__, time=clock, responsive_appearance=ui, deprioritize_simulator_background_services=scan,
+        ):
+            self.assertEqual(recover('device', None, True), 48)
+        self.assertEqual(scans, [0, 15, 31])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(3), mock.call(1), mock.call(0.5), mock.call(1)])
+
+    def test_host_scan_counts_toward_simulator_quiet_interval(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
+        for duration in (0, 1.25, 3, 3.5):
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            with self.subTest(duration=duration), mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+                recover.__globals__, time=clock, responsive_appearance=lambda _: True,
+                deprioritize_simulator_background_services=lambda: setattr(clock.monotonic, 'return_value', duration),
+            ):
+                self.assertEqual(recover('device', None, True), duration + 15)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(3 - duration)] if duration < 3 else [])
+
+    def test_hosted_ui_recovery_must_fit_the_paired_preference_budget(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([0.82, 0.65, 0.5, 0.49])
+
+        def ui(_):
+            clock.monotonic.return_value += next(durations)
+            return True
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            recover.__globals__, time=clock, responsive_appearance=ui
+        ):
+            self.assertEqual(recover('device', 0, 15), 15)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 3)
+
+    def test_slow_ui_reply_does_not_resume_spawns_after_double_stall(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
+        clock = mock.Mock()
+        clock.monotonic.side_effect = [0, 3, 3, 3, 5.30, 6, 8.91, 9, 11.47, 12, 13, 14, 14.99]
+        ui = mock.Mock(return_value=True)
+        adjust = mock.Mock()
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            recover.__globals__, responsive_appearance=ui, time=clock, deprioritize_simulator_background_services=adjust,
+        ):
+            next_scan = recover('device', None, True)
+        adjust.assert_called_once_with()
+        self.assertEqual(next_scan, 18)
+        self.assertEqual(ui.call_count, 5)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
+
+    def test_hosted_preflight_overlaps_only_read_only_probes(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')
+
+    def test_fast_probe_launch_requires_hosted_backend_and_no_inherited_descriptors(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        options = module['probe_launch_options']
+        command = (module['CORE_SIMCTL'],)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), \
+                mock.patch.object(os, 'listdir', return_value=['0', '1', '2', '3', '4']) as listing, \
+                mock.patch.object(os, 'get_inheritable') as inherited:
+            self.assertEqual(options(command), {})
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            self.assertEqual(options(module['XCRUN_SIMCTL']), {})
+            listing.assert_not_called()
+            inherited.side_effect = [OSError(errno.EBADF, 'closed'), True]
+            self.assertEqual(options(command), {})
+            inherited.side_effect = OSError(errno.EPERM, 'denied')
+            self.assertEqual(options(command), {})
+            inherited.side_effect = [False, OSError(errno.EBADF, 'closed')]
+            self.assertEqual(options(command), {'close_fds': False})
+            listing.side_effect = OSError()
+            self.assertEqual(options(command), {})
+
+    def test_probe_logging_controls_are_local_to_hosted_readers(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        sample = module['sample']
+        with mock.patch.dict(os.environ, {'PATH': '/bin'}, clear=True), mock.patch.dict(
+            sample.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'run', return_value=mock.Mock(stdout='light')) as run:
+            sample('ui', 'device', 'appearance')
+            self.assertIsNone(run.call_args.kwargs['env'])
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            original = os.environ.copy()
+            sample('ui', 'device', 'appearance')
+            self.assertEqual(run.call_args.kwargs['env'], {**original, 'OS_ACTIVITY_MODE': 'disable'})
+            run.return_value.stdout = b'{}'
+            sample('spawn', 'device', 'defaults', 'read', '-g')
+            self.assertEqual(run.call_args.kwargs['env'], {
+                **original, 'OS_ACTIVITY_MODE': 'disable', 'SIMCTL_CHILD_OS_ACTIVITY_MODE': 'disable'
+            })
+            module['enable_reduce_motion']('device')
+            self.assertNotIn('env', run.call_args.kwargs)
+            self.assertEqual(os.environ.copy(), original)
+            os.environ['OS_ACTIVITY_MODE'] = 'debug'
+            self.assertEqual(module['probe_environment']('ui')['OS_ACTIVITY_MODE'], 'debug')
+
+    def test_hosted_preference_probe_narrows_only_after_observing_device_locale(self):
+        sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
+        args = ('spawn', 'device', 'defaults', 'read', '-g')
+        other = ('spawn', 'other', 'defaults', 'read', '-g')
+        domain = b'{\n    AppleLocale = "en_US";\n}'
+        error = subprocess.CalledProcessError(1, 'simctl')
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            sample.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'run', side_effect=[
+            mock.Mock(stdout=b'{\n    AppleLocaleOther = 1;\n}'), mock.Mock(stdout=domain),
+            mock.Mock(stdout=b'en_US'), mock.Mock(stdout=b'{}'), error
+        ]) as run:
+            for request in (args, args, args, other):
+                self.assertEqual(sample(*request), '')
+            with self.assertRaises(subprocess.CalledProcessError):
+                sample(*args)
+        full = ['simctl', *args]
+        narrow = [*full, 'AppleLocale']
+        self.assertEqual([call.args[0] for call in run.call_args_list], [full, full, narrow, ['simctl', *other], narrow])
+        self.assertTrue(all(call.kwargs['check'] for call in run.call_args_list))
+
+    def test_global_probe_waits_for_eof_without_decoding_preferences(self):
+        sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
+        with mock.patch.dict(sample.__globals__, SIMCTL=('simctl',)), mock.patch.object(
+            subprocess, 'run', side_effect=[mock.Mock(stdout=bytes([255])), mock.Mock(stdout='1\n')]
+        ) as run:
+            self.assertEqual(sample('spawn', 'device', 'defaults', 'read', '-g'), '')
+            self.assertEqual(sample('spawn', 'device', 'defaults', 'read', 'com.apple.Accessibility', 'ReduceMotionEnabled'), '1')
+            self.assertEqual([call.kwargs['stdout'] for call in run.call_args_list], [subprocess.PIPE] * 2)
+            self.assertEqual([call.kwargs['text'] for call in run.call_args_list], [False, True])
+
+    def test_fast_ui_cannot_authorize_write_after_preference_timeout(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        run = mock.Mock(side_effect=subprocess.TimeoutExpired('xcrun', 3))
+        with mock.patch.dict(ready.__globals__, SIMCTL=('xcrun', 'simctl'), responsive_appearance=lambda _: True), \
+                mock.patch.object(subprocess, 'run', run), ThreadPoolExecutor(max_workers=1) as worker:
+            self.assertIs(ready('device', time.monotonic(), worker), False)
+        run.assert_called_once_with(['xcrun', 'simctl', 'spawn', 'device', 'defaults', 'read', '-g'],
+                                    check=True, stdout=subprocess.PIPE, text=False, timeout=3, env=mock.ANY)
+
+    def test_fast_ui_waits_for_guest_preferences_before_write(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-preflight')
+
+    def test_hosted_boot_defers_write_after_marginal_ui_response(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='marginal-ui')
+
+    def test_hosted_boot_requires_consecutive_responsive_samples(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='second-slow')
+
+    def test_hosted_boot_rejects_slow_pair_of_individually_fast_probes(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-pair')
+
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
     def test_bootstrap_prewarms_only_the_selected_simulator(self):
         self.run_bootstrap(prewarm=True)
 
-    def run_bootstrap(self, prewarm):
+    def run_bootstrap(self, prewarm, trim=False, boot_state='cold'):
         simulator = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        booted_id = simulator if boot_state != 'other' else '11111111-2222-3333-4444-555555555555'
+        state_name = {'booting': 'Booting', 'shutdown': 'Shutdown'}.get(boot_state, 'Booted')
         tools = self.root / '.maestro' / 'bin'
         tools.mkdir(parents=True)
+        # Exercise macOS system Bash even when Homebrew Bash is first on PATH.
+        if boot_state == 'other':
+            (tools / 'bash').symlink_to('/bin/bash')
         xcrun = tools / 'xcrun'
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
+case "$BOOT_STATE:$2" in
+  ui-failure:ui) exit 17 ;;
+  preferences-failure:spawn) if [ "$5" = write ]; then exit 17; fi ;;
+  shared-deadline:bootstatus) sleep 0.7 ;;
+  shared-deadline:ui) sleep 1.5; touch "$HOME/ui-complete"; echo light ;;
+  read-failure:spawn) if [ "$5" = read ] && [ "$6" != -g ]; then exit 17; fi ;;
+  slow-write:spawn) if [ "$5" = write ]; then sleep 6; fi ;;
+  paired-preflight:ui)
+    touch "$HOME/ui-start"
+    until [ -f "$HOME/read-start" ]; do sleep 0.02; done
+    touch "$HOME/ui-ready"
+    echo light ;;
+  paired-preflight:spawn)
+    if [ "$6" = -g ]; then
+      touch "$HOME/read-start"
+      until [ -f "$HOME/ui-start" ]; do sleep 0.02; done
+      touch "$HOME/read-ready"
+    elif [ "$5" = write ]; then
+      test -f "$HOME/ui-ready" && test -f "$HOME/read-ready" || exit 17
+    fi ;;
+  slow-preflight:spawn)
+    if [ "$6" = -g ] && [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      # Miss the one-second paired gate without consuming the entire
+      # three-second probe budget inside the ten-second shell fixture.
+      sleep 1.25
+    fi ;;
+  slow-spawn:spawn)
+    if [ "$5" = read ] && [ "$6" != -g ] && [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 3.1
+    fi ;;
+  slow-pair:ui|slow-pair:spawn)
+    if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 3 ]; then sleep 1.6; fi
+    if [ "$2" = ui ]; then echo light; fi ;;
+  marginal-ui:ui)
+    if [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 1.7
+    fi
+    echo light ;;
+  second-slow:ui)
+    if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 3 ]; then sleep 3.1; fi
+    echo light ;;
+  stalled-ui:ui)
+    if [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 30 &
+      echo "$!" > "$HOME/probe-child"
+      wait
+    fi
+    echo dark ;;
+  slow-ui:ui)
+    if [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 3.1
+    fi
+    echo light ;;
+  ui-unknown:ui) echo unknown ;;
+  selected:ui) echo dark ;;
+  *:ui) echo light ;;
+esac
+if [ "$5" = read ] && [ "$7" = ReduceMotionEnabled ]; then
+  if [ "$BOOT_STATE" = wrong-readback ]; then echo 0; else echo 1; fi
+fi
+case "$BOOT_STATE:$2" in selected:boot|booting:boot|other:boot|shutdown:boot) exit 19 ;; esac
+if [ "$*" = "simctl list devices -j" ]; then
+  echo '{{"devices":{{"iOS":[{{"udid":"{booted_id}","state":"{state_name}"}}]}}}}'
+fi
 if [ "$*" = "simctl list devices available" ]; then
   echo "-- iOS 18.5 --"
   echo "    iPhone SE (3rd generation) ({simulator}) (Shutdown)"
@@ -247,6 +1963,12 @@ if [ "$*" = "simctl list devices available" ]; then
   echo "    iPhone 16e (11111111-2222-3333-4444-555555555555) (Shutdown)"
 fi
 """)
+        iostat = tools / 'iostat'
+        iostat.write_text("""#!/bin/sh
+echo iostat >> "$HOME/calls"
+exit 17
+""")
+        iostat.chmod(0o755)
         sysctl = tools / 'sysctl'
         sysctl.write_text('''#!/bin/sh
 cat "$HOME/capgo-maestro-ios-bootstrap/stage" > "$HOME/diagnostic-stage"
@@ -270,13 +1992,71 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
         env = {'PATH': f'{tools}:{self.root}/sdk/emulator:{os.environ["PATH"]}',
                'HOME': str(self.root), 'TMPDIR': str(self.root), 'ANDROID_HOME': str(self.root / 'sdk'),
+               'GITHUB_PATH': str(self.root / 'github-path'),
+               'BOOT_STATE': boot_state,
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root),
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS': '5'}
+        if trim:
+            env['CAPGO_MAESTRO_IOS_KEEP_DAEMONS'] = '0'
         if not prewarm:
+            env['CAPGO_MAESTRO_IOS_CHECK_UI'] = '1'
             env['CAPGO_MAESTRO_IOS_PREWARM_DRIVER'] = '0'
+        if boot_state == 'shared-deadline':
+            env['CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS'] = '2'
+        if boot_state == 'stalled-ui':
+            env['CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS'] = '7'
+        if boot_state in ('stage-assets', 'missing-assets'):
+            env['CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS'] = '1'
+        if boot_state == 'missing-assets':
+            env['CAPGO_MAESTRO_IOS_BOOTSTRAP_ASSET_SECONDS'] = '1'
         for command in ('start', 'maestro-ready', 'wait'):
+            if command == 'maestro-ready' and boot_state == 'missing-assets':
+                continue
+            if command == 'maestro-ready' and boot_state == 'stage-assets':
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    if (state / 'stage').exists() and (state / 'stage').read_text().strip() == 'asset preparation':
+                        break
+                    time.sleep(0.03)
+                self.assertEqual((state / 'simulator-id').read_text().strip(), simulator)
+                self.assertEqual((state / 'stage').read_text().strip(), 'asset preparation')
+                self.assertNotIn('simctl boot', (self.root / 'calls').read_text())
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
+            if command == 'start':
+                self.assertFalse((self.root / 'github-path').exists())
+            if command == 'wait' and boot_state == 'missing-assets':
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((state / 'status').read_text().strip(), 'failed:asset preparation')
+                self.assertIn('within 1s', result.stdout)
+                self.assertNotIn('simctl boot', (self.root / 'calls').read_text())
+                return
+            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline', 'slow-write', 'wrong-readback'):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
+                calls = (self.root / 'calls').read_text().splitlines()
+                if boot_state in ('ui-failure', 'ui-unknown'):
+                    self.assertFalse(any('defaults write' in line for line in calls))
+                if boot_state == 'wrong-readback':
+                    self.assertIn('Reduce Motion readback did not confirm the write', result.stdout)
+                if boot_state == 'read-failure':
+                    self.assertTrue(any('defaults read com.apple.Accessibility' in line for line in calls))
+                if boot_state == 'preferences-failure':
+                    self.assertIn(f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true', calls)
+                    self.assertFalse(any('defaults read com.apple.Accessibility' in line for line in calls))
+                if boot_state == 'shared-deadline':
+                    self.assertIn(f'simctl ui {simulator} appearance', calls)
+                    self.assertIn('Timed out after 2s: bash', result.stdout)
+                    self.assertFalse((self.root / 'ui-complete').exists())
+                self.assertFalse((self.root / 'diagnostic-stage').exists())
+                return
+            if command == 'wait' and boot_state in ('other', 'shutdown'):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
+                calls = (self.root / 'calls').read_text()
+                self.assertIn('simctl list devices -j', calls)
+                self.assertNotIn('simctl bootstatus', calls)
+                return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((state / 'sentinel').read_text(), 'keep')
         self.assertEqual((state / 'status').read_text().strip(), 'ok')
@@ -287,9 +2067,59 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertFalse((self.root / 'driver').exists())
             self.assertIn('deferring Maestro startup', result.stdout)
         calls = (self.root / 'calls').read_text()
+        probe = f'simctl ui {simulator} appearance'
+        self.assertNotIn('simctl launch ', calls)
+        self.assertNotIn('simctl terminate ', calls)
+        if prewarm:
+            self.assertNotIn(probe, calls)
+        else:
+            read = f'simctl spawn {simulator} defaults read com.apple.Accessibility ReduceMotionEnabled'
+            samples = 2 if trim else 1
+            expected = [probe, read] * samples
+            if boot_state == 'slow-spawn':
+                expected = [probe, read] + expected
+            if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui', 'slow-preflight'):
+                expected = [probe] + expected
+            if boot_state == 'slow-pair':
+                expected = [probe, read] * 4
+            if boot_state == 'second-slow':
+                expected = [probe, read, probe] + [probe, read] * 2
+            if trim:
+                expected.insert(0, probe)  # First fast sample alone cannot authorize the write.
+            self.assertEqual([line for line in calls.splitlines() if line in (read, probe)], expected)
+            self.assertNotIn('iostat', calls)
+            preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
+            self.assertNotIn('defaults domains', calls)
+            preflight = f'simctl spawn {simulator} defaults read -g'
+            expected_reads = calls[:calls.index(preferences)].count(probe) if trim else 0
+            self.assertEqual(calls.count(preflight), expected_reads)
+            if trim:
+                self.assertLess(calls.rindex(preflight), calls.index(preferences))
+            self.assertEqual(calls.count(preferences), 1)
+            self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
+            self.assertLess(calls.index(probe), calls.index(preferences))
+            self.assertLess(calls.index(preferences), calls.index(read))
+            if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui', 'slow-preflight'):
+                self.assertEqual(calls[:calls.index(preferences)].count(probe), 3)
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
-        self.assertEqual(calls.count(f'simctl bootstatus {simulator} -b'), 1)
-        self.assertNotIn('simctl boot ', calls)
+        if trim:
+            boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]
+            self.assertTrue(boot.startswith(f'simctl boot {simulator} '))
+            expected_jobs = (
+                'photoanalysisd', 'mediaanalysisd',
+                'spotlightknowledged', 'spotlightknowledged.updater',
+                'searchd', 'corespotlightd', 'parsecd', 'tipsd', 'icloudmailagent', 'amsengagementd',
+            )
+            self.assertCountEqual(boot.split()[3:], [f'--disabledJob=com.apple.{job}' for job in expected_jobs])
+            for service in (
+                'chronod', 'healthd', 'healthappd', 'suggestd', 'knowledgeconstructiond', 'siriknowledged',
+                'apsd', 'installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard',
+            ):
+                self.assertNotIn(service, boot)
+            self.assertEqual(ready, f'simctl bootstatus {simulator}')
+        else:
+            self.assertEqual(calls.count(f'simctl bootstatus {simulator} -b'), 1)
+            self.assertNotIn('simctl boot ', calls)
         self.assertNotIn('list devicetypes', calls)
         self.assertNotIn('devicectl', calls)
         self.assertNotIn('bootout', calls)
@@ -301,6 +2131,31 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode == 0, bool(expected), result.stderr)
             self.assertEqual(result.stdout.strip(), expected)
+
+    def test_bootstrap_polls_without_external_stage_or_pid_reads(self):
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
+        state = self.root / 'capgo-maestro-ios-bootstrap'
+        state.mkdir()
+        (state / 'bootstrap.log').touch()
+        (state / 'stage').write_text('simulator boot\n')
+        (self.root / 'cat').write_text("""#!/bin/bash
+case "$1" in
+  */pid|*/stage) touch "$CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR/external-read"; exit 1 ;;
+esac
+exec /bin/cat "$@"
+""")
+        (self.root / 'cat').chmod(0o755)
+        env = dict(os.environ, CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR=str(self.root),
+                   PATH=f"{self.root}:{os.environ['PATH']}")
+        for mode in ('wait', 'wait-boot'):
+            for pid, message in [(str(os.getpid()), 'within 0s'), ('999999999', 'exited without a status')]:
+                with self.subTest(mode=mode, pid=pid):
+                    (state / 'pid').write_text(pid + '\n')
+                    result = subprocess.run(['bash', str(script), mode, '0'], env=env,
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse((self.root / 'external-read').exists())
 
     def test_server_precedes_boot_wait_and_failed_boot_blocks_scenario(self):
         helper = self.root / 'scripts/maestro/ios-ci-bootstrap.sh'
@@ -338,6 +2193,79 @@ run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDIN
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('selection failed', result.stderr)
                 self.assertFalse(list(self.root.glob('capgo-*')))
+
+    def test_hosted_selection_prefers_compact_phone_on_first_iphone_runtime(self):
+        xcrun = self.root / 'xcrun'
+        first = '11111111-2222-3333-4444-555555555555'
+        small = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        xcrun.write_text(f"""#!/bin/sh
+[ "$*" = "simctl list devices available" ] || exit 17
+echo "-- iOS 26.2 --"
+echo "    iPad Pro (22222222-2222-3333-4444-555555555555) (Shutdown)"
+echo "    iPhone 17 Pro ({first}) (Shutdown)"
+echo "    iPhone 16e ({small}) (Shutdown)"
+echo "-- iOS 26.3 --"
+echo "    iPhone SE (3rd generation) (33333333-2222-3333-4444-555555555555) (Shutdown)"
+""")
+        xcrun.chmod(0o755)
+        for hosted, expected in [('0', '33333333-2222-3333-4444-555555555555'), ('1', small)]:
+            result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                    env={'PATH': f'{self.root}:/usr/bin:/bin', 'CAPGO_MAESTRO_IOS_FIRST_IPHONE': hosted},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_hosted_runtime_preference_uses_compact_phone_or_original_fallback(self):
+        xcrun = self.root / 'xcrun'
+        first = '11111111-2222-3333-4444-555555555555'
+        small = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        xcrun.write_text(f"""#!/bin/sh
+[ "$*" = "simctl list devices available" ] || exit 17
+echo "-- iOS 26.2 --"
+echo "    iPhone 16e ({first}) (Shutdown)"
+echo "-- iOS 26.5 --"
+echo "    iPhone 17 Pro (22222222-2222-3333-4444-555555555555) (Shutdown)"
+echo "    iPhone 17e ({small}) (Shutdown)"
+echo "-- iOS 26.6 --"
+echo "    iPad Pro (33333333-2222-3333-4444-555555555555) (Shutdown)"
+""")
+        xcrun.chmod(0o755)
+        for runtime, expected in [('26.5', small), ('26.6', first), ('26.1', first)]:
+            result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                    env={'PATH': f'{self.root}:/usr/bin:/bin', 'CAPGO_MAESTRO_IOS_FIRST_IPHONE': '1',
+                                         'CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME': runtime},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_hosted_selection_falls_back_to_first_phone_without_creating_one(self):
+        xcrun = self.root / 'xcrun'
+        first = '11111111-2222-3333-4444-555555555555'
+        xcrun.write_text(f"""#!/bin/sh
+[ "$*" = "simctl list devices available" ] || exit 17
+echo "-- iOS 26.2 --"
+echo "    iPhone 17 Pro ({first}) (Shutdown)"
+echo "-- iOS 26.3 --"
+echo "    iPhone 16e (AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE) (Shutdown)"
+""")
+        xcrun.chmod(0o755)
+        result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                env={'PATH': f'{self.root}:/usr/bin:/bin', 'CAPGO_MAESTRO_IOS_FIRST_IPHONE': '1'},
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), first)
+
+    def test_hosted_selection_fails_without_preinstalled_iphone(self):
+        xcrun = self.root / 'xcrun'
+        xcrun.write_text('#!/bin/sh\necho "$*" >> "$HOME/calls"\n')
+        xcrun.chmod(0o755)
+        result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
+                                     'CAPGO_MAESTRO_IOS_FIRST_IPHONE': '1'},
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('No preinstalled iPhone', result.stderr)
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['simctl list devices available'])
 
     def test_creation_queries_device_types_only_once(self):
         xcrun = self.root / 'xcrun'
@@ -425,6 +2353,92 @@ grep -q 'exec /usr/bin/xcrun "$@"' "{self.root}/xcrun"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '{"result":{"devices":[]}}\n')
 
+    def test_bootstrap_exports_selected_xcode_once_and_allows_fallback(self):
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
+        start = script.index('cache_bootstrap_developer_dir() {')
+        result = self.run_shell(script[start:script.index('\n}', start) + 2] + r'''
+run_with_timeout() {
+  echo "$*" >&2
+  echo "/selected Xcode"
+  return "$status"
+}
+unset DEVELOPER_DIR
+status=124
+cache_bootstrap_developer_dir
+test -z "${DEVELOPER_DIR:-}" || exit 1
+status=0
+cache_bootstrap_developer_dir
+cache_bootstrap_developer_dir
+bash -c 'echo "$DEVELOPER_DIR"'
+export DEVELOPER_DIR=/custom
+cache_bootstrap_developer_dir
+echo "$DEVELOPER_DIR"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['/selected Xcode', '/custom'])
+        self.assertEqual(result.stderr.splitlines(), ['3 /usr/bin/xcode-select -p'] * 2)
+
+    def test_compiled_shard_scopes_direct_discovery_to_simulator_selection(self):
+        scripts = self.root / 'scripts'
+        (scripts / 'maestro').mkdir(parents=True, exist_ok=True)
+        runner = scripts / 'test-ios.sh'
+        source = pathlib.Path(__file__).resolve().parents[1] / 'test-ios.sh'
+        runner.write_text(source.read_text().replace('/usr/bin/xcrun', str(self.root / 'xcrun')))
+        selector = pathlib.Path(__file__).with_name('select-ios-simulator.sh')
+        (scripts / 'maestro/select-ios-simulator.sh').write_text(selector.read_text())
+        devices = '''-- iOS 26.2 --
+    iPhone 17 Pro (AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA) (Shutdown)
+    iPhone 16e (BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB) (Shutdown)
+-- iOS 26.3 --
+    iPhone SE (3rd generation) (CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC) (Shutdown)'''
+        wrapper = self.root / 'wrapper'
+        wrapper.mkdir()
+        (scripts / 'maestro/ios-maestro-env.sh').write_text(f'IOS_MAESTRO_BIN_DIR="{wrapper}"\n')
+        for tool, command in [(self.root / 'xcrun', 'exit 9'),
+                              (wrapper / 'xcrun', f'echo "{devices}"'),
+                              (self.root / 'xcodebuild', 'echo "$*"; command -v xcrun; exit 7')]:
+            tool.write_text('#!/bin/sh\n' + command + '\n')
+            tool.chmod(0o755)
+        env = dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin', GITHUB_ACTIONS='true',
+                   CAPGO_IOS_STRIPPED='0', CAPGO_IOS_TEST_ACTION='test-without-building',
+                   CAPGO_IOS_XCTESTRUN=str(runner))
+        result = subprocess.run(['bash', str(runner)], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn('-destination id=BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB', result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-1], str(self.root / 'xcrun'))
+        self.assertFalse(wrapper.exists())
+
+    def test_hosted_maestro_simctl_dispatch(self):
+        backend = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['CORE_SIMCTL']
+        wrapper = runner_function('write_ios_maestro_xcrun')
+        self.assertIn(backend, wrapper)
+        for command, body in [('simctl', 'echo "$DEVELOPER_DIR:$#:$1:$2"; exit 7'),
+                              ('xcrun-real', 'echo "fallback $*"'),
+                              ('select', 'echo /selected; exit "${SELECT_STATUS:-0}"')]:
+            path = self.root / command
+            path.write_text('#!/bin/sh\n' + body + '\n')
+            path.chmod(0o755)
+        wrapper = wrapper.replace(backend, str(self.root / 'simctl')).replace(
+            '/usr/bin/xcode-select', str(self.root / 'select')).replace('/usr/bin/xcrun', str(self.root / 'xcrun-real'))
+        result = self.run_shell(wrapper + f'''
+write_ios_maestro_xcrun "{self.root}"
+export GITHUB_ACTIONS=true
+unset DEVELOPER_DIR
+tool="{self.root}/xcrun"
+"$tool" simctl list -j && exit 10 || test $? = 7
+"$tool" simctl boot UUID --disabledJob=com.apple.searchd && exit 10 || test $? = 7
+"$tool" simctl bootstatus UUID && exit 10 || test $? = 7
+DEVELOPER_DIR=/custom "$tool" simctl launch "two words" && exit 10 || test $? = 7
+SELECT_STATUS=1 "$tool" simctl list
+"$tool" other
+rm "{self.root}/simctl"
+"$tool" simctl list -j
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['/selected:2:list:-j', '/selected:3:boot:UUID',
+                                                     '/selected:2:bootstatus:UUID', '/custom:2:launch:two words',
+                                                     'fallback simctl list', 'fallback other', 'fallback simctl list -j'])
+
     def test_maestro_xcrun_forwards_other_commands(self):
         fake_bin = self.root / 'fake-usr-bin'
         result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''
@@ -433,7 +2447,7 @@ sed 's#/usr/bin/xcrun#{fake_bin}/xcrun#' "{self.root}/xcrun" > "{self.root}/xcru
 mkdir -p "{fake_bin}"
 printf '#!/bin/sh\necho "real xcrun $*"\n' > "{fake_bin}/xcrun"
 chmod +x "{fake_bin}/xcrun" "{self.root}/xcrun-test"
-"{self.root}/xcrun-test" simctl list -j
+GITHUB_ACTIONS=false "{self.root}/xcrun-test" simctl list -j
 "{self.root}/xcrun-test" devicectl device uninstall app --device x y
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
