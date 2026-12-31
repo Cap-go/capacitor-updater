@@ -151,6 +151,11 @@ import UIKit
     private var statsRetryAt: TimeInterval = 0
     /// Monotonic clock for the retry backoff, so wall clock changes cannot stretch it. Replaced in unit tests only.
     internal var statsBackoffClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    // Replaced in unit tests only.
+    internal var manifestRetryClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    internal var manifestRetryPause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    /// Set once by the plugin; see `ManifestRetries`. Read from download threads.
+    internal var isLaunchWaitingForUpdate: () -> Bool = { false }
     // Guarded by statsQueueLock. True when the queue may hold events that the last file write did not include.
     private var statsUnsaved = false
     private let pendingStatsFileName = "capgo_pending_stats.json"
@@ -3442,6 +3447,12 @@ import UIKit
         let builtinIndex = builtinHashes()
         let currentBundle = currentBundleRoot()
         let taskTracker = ActiveDownloadTaskTracker()
+        let retries = ManifestRetries(
+            clock: manifestRetryClock,
+            pause: manifestRetryPause,
+            shouldStop: { [weak self] in hasError.value || (self?.isStatsStopped() ?? true) },
+            launchWaiting: isLaunchWaitingForUpdate
+        )
 
         for task in tasks {
             let operation = BlockOperation { [weak self] in
@@ -3475,9 +3486,9 @@ import UIKit
                     }
                     // Download
                     else {
-                        try self.downloadManifestFile(task, version: version, bundleId: id, decryptionSession: decryptionSession) {
-                            hasError.value
-                        }
+                        try self.downloadManifestFile(
+                            task, version: version, bundleId: id, decryptionSession: decryptionSession, retries: retries
+                        )
                     }
 
                     progressLock.lock()
@@ -3565,10 +3576,9 @@ import UIKit
     /// Used by downloadManifest for concurrent file downloads
     private func downloadManifestFile(
         _ task: ManifestDownloadTask, version: String, bundleId: String, decryptionSession: CryptoCipher.DecryptionSession,
-        shouldStop: () -> Bool
+        retries: ManifestRetries
     ) throws {
         let resume = ManifestResumeState()
-        let maxOrdinaryAttempts = 3
         var attempt = 1
         var usedCleanGetFallback = false
         while true {
@@ -3577,19 +3587,14 @@ import UIKit
                 return
             } catch {
                 let isResumeRejection = Self.manifestFailureCause(error).domain == Self.manifestResumeErrorDomain
-                let canRetryOrdinarily = attempt < maxOrdinaryAttempts && Self.isRetryableManifestError(error)
-                let canUseCleanGetFallback = attempt == maxOrdinaryAttempts && isResumeRejection && !usedCleanGetFallback
-                guard canRetryOrdinarily || canUseCleanGetFallback else {
-                    throw error
-                }
-                if canUseCleanGetFallback {
+                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
+                if useCleanGetFallback {
                     usedCleanGetFallback = true
                     resume.data = nil
                 }
-                // Back off in short steps so a failed or cancelled manifest stops retrying promptly.
-                for _ in 0..<(5 * attempt) {
-                    if shouldStop() { throw error }
-                    Thread.sleep(forTimeInterval: 0.05)
+                guard Self.isRetryableManifestError(error),
+                      retries.wait(afterAttempt: attempt, cleanGetFallback: useCleanGetFallback) else {
+                    throw error
                 }
                 attempt += 1
             }

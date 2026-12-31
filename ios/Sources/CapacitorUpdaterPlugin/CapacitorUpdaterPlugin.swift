@@ -394,6 +394,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let splashscreenTimeoutStateLock = NSLock()
     private var splashscreenTimeoutGeneration = 0
     private var splashscreenTimedOut = false
+    /// True while a shown splash still counts down to its timeout.
+    private var splashscreenTimeoutPending = false
+    /// Splash generation of each running update check that planned a direct update.
+    private var launchCheckGenerations: [Int] = []
     private var autoSplashscreenTimedOut: Bool {
         get {
             splashscreenTimeoutStateLock.lock()
@@ -863,6 +867,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             nativeBuildVersionChanged: nativeBuildVersionChanged
         )
 
+        self.shareLaunchStateWithDownloads()
         // Downloads (including shake-menu / CapgoUpdater entry points) wait on this gate.
         self.implementation.beforeDownload = { [weak self] in
             try self?.waitForCleanupIfNeeded()
@@ -4918,7 +4923,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         splashscreenTimeoutStateLock.lock()
         defer { splashscreenTimeoutStateLock.unlock() }
         splashscreenTimedOut = true
+        splashscreenTimeoutPending = false
         splashscreenTimeoutGeneration += 1
+    }
+
+    private func setSplashscreenTimeoutPending(_ pending: Bool) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        splashscreenTimeoutPending = pending
     }
 
     private func getSplashscreenTimeoutGeneration() -> Int {
@@ -4932,6 +4944,35 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { splashscreenTimeoutStateLock.unlock() }
         // A later lifecycle cycle may clear the flag, but cannot revive an expired download.
         return !splashscreenTimedOut && splashscreenTimeoutGeneration == timeoutGeneration
+    }
+
+    /// Records a check whose direct update holds the launch. Pair with `endLaunchCheck`.
+    private func beginLaunchCheck(timeoutGeneration: Int) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        launchCheckGenerations.append(timeoutGeneration)
+    }
+
+    private func endLaunchCheck(timeoutGeneration: Int) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        if let index = launchCheckGenerations.firstIndex(of: timeoutGeneration) {
+            launchCheckGenerations.remove(at: index)
+        }
+    }
+
+    func shareLaunchStateWithDownloads() {
+        self.implementation.isLaunchWaitingForUpdate = { [weak self] in self?.isLaunchWaitingForUpdate() ?? false }
+    }
+
+    /// True while a splash counts down, or a direct update that may still install waits on an update check, including
+    /// one that joined another download. A splash shown again counts even if the running check started before it.
+    /// Manifest retries read it to keep their waits short; it never changes launch state.
+    func isLaunchWaitingForUpdate() -> Bool {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        return splashscreenTimeoutPending
+            || (!splashscreenTimedOut && launchCheckGenerations.contains(splashscreenTimeoutGeneration))
     }
 
     private func scheduleSplashscreenTimeout() {
@@ -4950,6 +4991,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.hideSplashscreen()
             }
             self.autoSplashscreenTimeoutWorkItem = workItem
+            self.setSplashscreenTimeoutPending(true)
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.autoSplashscreenTimeout), execute: workItem)
         }
 
@@ -4966,6 +5008,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let cancelTimeout = {
             self.autoSplashscreenTimeoutWorkItem?.cancel()
             self.autoSplashscreenTimeoutWorkItem = nil
+            self.setSplashscreenTimeoutPending(false)
         }
 
         if Thread.isMainThread {
@@ -6033,7 +6076,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .unavailable
         }
 
+        if plannedDirectUpdate {
+            self.beginLaunchCheck(timeoutGeneration: timeoutGeneration)
+        }
         self.runBackgroundDownloadWork {
+            defer {
+                if plannedDirectUpdate {
+                    self.endLaunchCheck(timeoutGeneration: timeoutGeneration)
+                }
+            }
             #if CAPGO_UPDATER_PREVIEW
             if self.shouldBlockAutoUpdateForPreviewSession() {
                 self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId)
