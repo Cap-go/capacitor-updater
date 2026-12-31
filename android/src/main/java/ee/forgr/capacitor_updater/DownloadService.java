@@ -1544,7 +1544,7 @@ public class DownloadService extends Worker {
                             version,
                             sessionKey,
                             receipt,
-                            () -> handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, recovered),
+                            () -> handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, recovered, true),
                             this::isStopped
                         );
                     }
@@ -1778,6 +1778,19 @@ public class DownloadService extends Worker {
         String publicKey,
         JSONArray manifest
     ) {
+        handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest, false);
+    }
+
+    private void handleManifestDownload(
+        String id,
+        String documentsDir,
+        String dest,
+        String version,
+        String sessionKey,
+        String publicKey,
+        JSONArray manifest,
+        boolean recoveredFromProcessDeath
+    ) {
         final long started = android.os.SystemClock.elapsedRealtime();
         final AtomicLong completedFiles = new AtomicLong(0);
         final AtomicLong failedFiles = new AtomicLong(0);
@@ -1832,11 +1845,14 @@ public class DownloadService extends Worker {
             if (!freshDest) {
                 cleanupOrphanedAssetTemps(destFolder);
             }
-            if (!cacheFolder.exists() && !cacheFolder.mkdirs()) {
+            final boolean freshCache = !cacheFolder.exists() && cacheFolder.mkdirs();
+            if (!freshCache && !cacheFolder.isDirectory()) {
                 throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
             }
 
-            recoverPlainTransfers(cacheFolder, getId().toString());
+            if (!freshCache && (recoveredFromProcessDeath || workManagerRetry || !freshDest)) {
+                recoverPlainTransfers(cacheFolder, getId().toString());
+            }
             final File canonicalDest = destFolder.getCanonicalFile();
             final boolean hasBuiltinFolder = builtinFolder.isDirectory();
             final File canonicalBuiltin = hasBuiltinFolder ? builtinFolder.getCanonicalFile() : null;

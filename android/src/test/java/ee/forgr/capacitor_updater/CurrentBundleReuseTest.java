@@ -532,6 +532,7 @@ public class CurrentBundleReuseTest {
         DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
         doReturn(context).when(worker).getApplicationContext();
         doReturn(UUID.randomUUID()).when(worker).getId();
+        doReturn(0).when(worker).getRunAttemptCount();
         doReturn(new Data.Builder().putString(DownloadService.VERSION, "2.0.0").putString(DownloadService.ID, id).build())
             .when(worker)
             .getInputData();
