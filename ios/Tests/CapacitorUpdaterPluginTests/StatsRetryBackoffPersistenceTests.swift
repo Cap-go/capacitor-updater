@@ -7,6 +7,26 @@ extension StatsRetryBackoffTests {
         try FileManager.default.attributesOfItem(atPath: statsFile.path)[.systemFileNumber] as? UInt64
     }
 
+    private struct StatStamp: Equatable {
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private func statStamp() throws -> StatStamp {
+        var info = stat()
+        guard stat(statsFile.path, &info) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return StatStamp(
+            inode: UInt64(info.st_ino),
+            size: Int64(info.st_size),
+            mtimeSec: Int(info.st_mtimespec.tv_sec),
+            mtimeNsec: Int(info.st_mtimespec.tv_nsec)
+        )
+    }
+
     func testPersistPendingStatsSkipsRedundantWritesAndRetriesFailures() throws {
         respond(200)
         let updater = makeUpdater()
@@ -96,16 +116,20 @@ extension StatsRetryBackoffTests {
     func testInPlaceEditPreservingSizeAndModificationTimeIsPersisted() throws {
         respond(200)
         try Data("[{\"action\":\"aaa\",\"timestamp\":1}]".utf8).write(to: statsFile)
+        // A whole-second mtime survives the Date round trip exactly, so the stamp still matches after the
+        // edit and only the content comparison can detect it.
+        let savedDate = Date(timeIntervalSince1970: 1_000_000)
+        try FileManager.default.setAttributes([.modificationDate: savedDate], ofItemAtPath: statsFile.path)
         let updater = makeUpdater()
         updater.restorePendingStats()
-        let savedDate = try XCTUnwrap(modificationDate())
+        let before = try statStamp()
 
         // Same inode, size and modification time: only the bytes differ.
         let handle = try FileHandle(forWritingTo: statsFile)
         try handle.write(contentsOf: Data("[{\"action\":\"bbb\",\"timestamp\":1}]".utf8))
         try handle.close()
         try FileManager.default.setAttributes([.modificationDate: savedDate], ofItemAtPath: statsFile.path)
-        XCTAssertEqual(try modificationDate(), savedDate)
+        XCTAssertEqual(try statStamp(), before)
 
         updater.persistPendingStats()
         XCTAssertEqual(try persistedActions(), ["aaa"])
