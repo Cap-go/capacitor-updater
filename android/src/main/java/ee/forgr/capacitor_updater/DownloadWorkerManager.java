@@ -1,6 +1,9 @@
 package ee.forgr.capacitor_updater;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import androidx.work.BackoffPolicy;
 import androidx.work.Configuration;
@@ -50,6 +53,62 @@ public class DownloadWorkerManager {
 
     // Count outstanding legacy lookups and UUID cancellations under pendingEnqueues.
     private static final HashMap<String, Integer> legacyCancellations = new HashMap<>();
+
+    /**
+     * WorkManager's and JobScheduler's CONNECTED also waits for Android to validate the network. Where Android's
+     * connectivity check is slow or blocked, a download would wait for it, even though the server is reachable.
+     * Only when the current network is in that state, ask for the same network without validation. A download still
+     * never starts without a network, also when WorkManager resumes it after process death. Every other case,
+     * including a captive portal waiting for sign-in, keeps CONNECTED.
+     */
+    static Constraints networkConstraints(Context context, boolean isEmulator) {
+        final Logger log = logger;
+        if (isEmulator) {
+            if (log != null) {
+                log.info("Emulator detected - using lenient network constraints");
+            }
+            // On emulators, use NOT_REQUIRED to avoid background network issues
+            return new Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED).build();
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isUnvalidatedInternet(context)) {
+            try {
+                // JobInfo builds the same request for CONNECTED, plus NET_CAPABILITY_VALIDATED.
+                final NetworkRequest request = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                    .build();
+                final Constraints relaxed = new Constraints.Builder().setRequiredNetworkRequest(request, NetworkType.CONNECTED).build();
+                if (log != null) {
+                    log.info("Network is not validated by Android, downloading without waiting for validation");
+                }
+                return relaxed;
+            } catch (LinkageError e) {
+                // The host app forces a work-runtime older than 2.10.
+                if (log != null) {
+                    log.warn("WorkManager is too old to download on a network Android has not validated");
+                }
+            }
+        }
+        return new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
+    }
+
+    private static boolean isUnvalidatedInternet(Context context) {
+        try {
+            final ConnectivityManager connectivity = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            final NetworkCapabilities current =
+                connectivity == null ? null : connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+            return (
+                current != null &&
+                current.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !current.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !current.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            );
+        } catch (RuntimeException e) {
+            // WorkManager guards the same call: some devices throw SecurityException (b/163342798).
+            return false;
+        }
+    }
 
     private static boolean cancellationPending(String name) {
         return outstandingCancellations.containsKey(name) || legacyCancellations.containsKey(name);
@@ -574,19 +633,7 @@ public class DownloadWorkerManager {
             .putBoolean(DownloadService.HTTP3, Http3.isEnabled())
             .build();
 
-        // Create network constraints - be more lenient on emulators
-        Constraints.Builder constraintsBuilder = new Constraints.Builder();
-        if (isEmulator) {
-            final Logger log = logger;
-            if (log != null) {
-                log.info("Emulator detected - using lenient network constraints");
-            }
-            // On emulators, use NOT_REQUIRED to avoid background network issues
-            constraintsBuilder.setRequiredNetworkType(NetworkType.NOT_REQUIRED);
-        } else {
-            constraintsBuilder.setRequiredNetworkType(NetworkType.CONNECTED);
-        }
-        Constraints constraints = constraintsBuilder.build();
+        Constraints constraints = networkConstraints(context, isEmulator);
 
         // Create work request with tags for tracking
         OneTimeWorkRequest.Builder workRequestBuilder = new OneTimeWorkRequest.Builder(DownloadService.class)
