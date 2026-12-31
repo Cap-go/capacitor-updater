@@ -35,10 +35,19 @@ const checksumPlaintext = Buffer.from(
   'hex',
 );
 
+// Current CLIs can sign the SHA-256 of the plaintext followed by the SHA-256 of the ciphertext. Older ones sign only
+// the plaintext SHA-256, and before x.30.0 the result was base64 instead of hex. Updater 8 accepts all of them.
+const ciphertextChecksum = Buffer.from(
+  '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae',
+  'hex',
+);
+const signedPayload = Buffer.concat([checksumPlaintext, ciphertextChecksum]);
+
 const sessionKeyCiphertext = privateEncrypt(sessionKeyPlaintext);
 const checksumCiphertext = privateEncrypt(checksumPlaintext);
+const signedChecksumCiphertext = privateEncrypt(signedPayload);
 
-if (sessionKeyCiphertext.length !== 256 || checksumCiphertext.length !== 256) {
+if (sessionKeyCiphertext.length !== 256 || checksumCiphertext.length !== 256 || signedChecksumCiphertext.length !== 256) {
   throw new Error(`Expected 256-byte RSA ciphertext, got ${sessionKeyCiphertext.length}`);
 }
 
@@ -66,8 +75,23 @@ const fixture = {
   ],
   decryptChecksum: [
     {
-      id: 'hex-encoded-rsa-ciphertext',
+      id: 'signed-plaintext-and-ciphertext-sha256',
+      input: { checksumHex: toHex(signedChecksumCiphertext) },
+      expect: { decryptedHex: toHex(checksumPlaintext), ciphertextHex: toHex(ciphertextChecksum) },
+    },
+    {
+      id: 'base64-encoded-rsa-ciphertext',
+      input: { checksumHex: Buffer.from(signedChecksumCiphertext).toString('base64') },
+      expect: { decryptedHex: toHex(checksumPlaintext), ciphertextHex: toHex(ciphertextChecksum) },
+    },
+    {
+      id: 'plaintext-only-sha256',
       input: { checksumHex: toHex(checksumCiphertext) },
+      expect: { decryptedHex: toHex(checksumPlaintext) },
+    },
+    {
+      id: 'plaintext-only-sha256-base64',
+      input: { checksumHex: Buffer.from(checksumCiphertext).toString('base64') },
       expect: { decryptedHex: toHex(checksumPlaintext) },
     },
   ],
@@ -94,6 +118,12 @@ const fixture = {
     {
       id: 'wrong-size-255-bytes',
       input: { checksumHex: '00'.repeat(255) },
+      expect: { throws: true },
+    },
+    {
+      // One extra digit must not be dropped: a valid ciphertext followed by a stray nibble is rejected.
+      id: 'odd-length-hex-rejected',
+      input: { checksumHex: `${toHex(signedChecksumCiphertext)}0` },
       expect: { throws: true },
     },
   ],

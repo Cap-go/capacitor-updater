@@ -25,9 +25,9 @@ declare module '@capacitor/cli' {
 
       /**
        * Configure the number of seconds the native plugin should wait before considering an HTTP timeout.
-       * Applies to update checks and file downloads. On Android these are idle connect/read/write
-       * timeouts and do not cap total download time; on iOS the request timeout also bounds the
-       * total download duration.
+       * Applies to update checks and file downloads. Android caps each connect, read and write
+       * timeout at 600 seconds. These limits do not cap total download time. On iOS the request
+       * timeout also bounds the total download duration.
        *
        * Only available for Android and iOS.
        *
@@ -395,6 +395,10 @@ declare module '@capacitor/cli' {
        *
        * Future-major default candidate: `true`.
        *
+       * When {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true` the default is `false`: a preview
+       * container app loads other apps' bundles, whose versions have nothing to do with the container's own native
+       * version. Set `builtinMinimum: true` explicitly to keep the floor in such an app.
+       *
        * Only available for Android and iOS.
        *
        * @default false
@@ -539,8 +543,8 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
-       * `cap sync` strips native gestures by default. Set this option to `true` to include them,
-       * or use `keepShakeMenu: true` to enable them only at runtime.
+       * By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true`
+       * to keep it, or use `keepShakeMenu: true` to enable it only at runtime.
        *
        * @default false
        * @since  7.5.0
@@ -548,22 +552,24 @@ declare module '@capacitor/cli' {
       shakeMenu?: boolean;
 
       /**
-       * Strip native gesture code from iOS and Android during `cap sync` by default.
-       * Set to `false` to keep it. Enabling `shakeMenu`, `allowShakeChannelSelector`, `allowPreview`
-       * or `keepShakeMenu` keeps the code even when `stripShakeMenu` is `true`.
-       * Capacitor 5 CLI skips plugin sync hooks, so the checked-in settings keep gesture support.
-       *
-       * @default true
-       */
-      stripShakeMenu?: boolean;
-
-      /**
-       * Keep native gestures compiled without enabling a menu at launch. Set this to `true` before
-       * `cap sync` if you only use `setShakeMenu()` or `setShakeChannelSelector()` at runtime.
+       * Keep the native gesture code on iOS and Android without enabling either menu at startup.
+       * Set this to `true` before running `cap sync` if you use `setShakeMenu` or `setShakeChannelSelector`
+       * to enable a menu at runtime. This takes precedence over `stripShakeMenu: true`.
        *
        * @default false
        */
       keepShakeMenu?: boolean;
+
+      /**
+       * Strip native shake and three-finger pinch gestures during `cap sync`. Set this to `false` to keep
+       * the code, just like `keepShakeMenu: true`. If any of `shakeMenu`, `allowShakeChannelSelector`,
+       * `allowPreview` or `keepShakeMenu` is `true`, the code stays in the build even when this option is `true`.
+       * The Capacitor 5 CLI skips plugin sync hooks, so the `lts-v5` package ships with gesture support
+       * compiled in. These sync options have no effect on Capacitor 5.
+       *
+       * @default true
+       */
+      stripShakeMenu?: boolean;
 
       /**
        * Choose which native gesture opens the preview/channel menu.
@@ -583,8 +589,8 @@ declare module '@capacitor/cli' {
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
        *
-       * `cap sync` strips native gestures by default. Set this option to `true` to include them,
-       * or use `keepShakeMenu: true` to enable them only at runtime.
+       * By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true`
+       * to keep it, or use `keepShakeMenu: true` to enable it only at runtime.
        *
        * Only available for Android and iOS.
        *
@@ -776,6 +782,20 @@ export interface CapacitorUpdaterPlugin {
    *
    * For encrypted bundles, provide the `sessionKey` and `checksum` parameters.
    * For multi-file delta updates, provide the `manifest` array.
+   *
+   * On Android, a rejection with code `DOWNLOAD_UNCONFIRMED` means the plugin
+   * could not confirm the transfer status while waiting. The download may still
+   * finish in the same process if Android loses track of the queued request
+   * by name but continues observing the request by ID. For a timeout or
+   * interruption of a non-preview manifest download, Android tries to cancel
+   * the transfer. It may still finish after restart if the app exits before
+   * cancellation takes effect. A `downloadFailed` event for the same version
+   * may follow the rejection if Android confirms failure.
+   *
+   * Check `list({ raw: true })` before retrying. The default list can omit
+   * an in-progress manifest. A `downloading` row is still unresolved.
+   * A completed manual download still requires
+   * `next()` or `set()` to activate it.
    *
    * **Android Background Runner note:** `@capacitor/background-runner` loads its
    * configured runner script from native APK assets. Live updates cannot replace
@@ -1000,6 +1020,12 @@ export interface CapacitorUpdaterPlugin {
    * - Delete old bundles with {@link delete}
    * - Monitor bundle download status
    *
+   * After `DOWNLOAD_UNCONFIRMED`, use `list({ raw: true })` to include downloads
+   * that have no bundle directory yet. Avoid retrying while the status is
+   * `downloading`. If Android cannot save the failure status to disk,
+   * the current process can show `error` while the saved status is still
+   * `downloading`. Check the raw list again after restart before retrying.
+   *
    * @param options The {@link ListOptions} for customizing the bundle list output.
    * @returns {Promise<BundleListResult>} A promise containing the array of {@link BundleInfo} objects.
    * @throws {Error} If the operation fails.
@@ -1020,6 +1046,22 @@ export interface CapacitorUpdaterPlugin {
    * - Emergency recovery when an update causes critical issues
    * - Testing rollback functionality
    * - Providing users a "reset to factory" option
+   *
+   * Android requests cancellation of pending downloads without waiting for it to finish. A successful
+   * reset does not confirm that all downloads stopped. Once Android starts switching bundles, older
+   * manifest downloads can no longer publish their results. If Android restores the previous bundle
+   * after a failed switch, it also blocks unfinished manifest downloads started during the switch.
+   * Restart any downloads you still need after the rollback.
+   *
+   * On Android, a manifest download that finishes before cancellation but cannot publish its files
+   * can still trigger `downloadFailed` after a successful reset. A download stopped by cancellation
+   * may emit no event. Check that you still want the reported version before retrying it.
+   *
+   * If the reset takes effect but Android cannot save the marker that prevents older manifest downloads
+   * from resuming after a restart, the native plugin logs a warning and rejects the call with
+   * `RESET_CANCELLATION_UNCONFIRMED`. This code reports the failed marker write, not the outcome of cancellation.
+   * The reload may already have destroyed the calling JavaScript context, so do not rely on catching the
+   * rejection. After reload, use `current()` to check the active bundle before retrying.
    *
    * @param options {@link ResetOptions} to control reset behavior.
    * If `toLastSuccessful` is `false` (or omitted), resets to builtin.
@@ -1066,6 +1108,14 @@ export interface CapacitorUpdaterPlugin {
    * - Testing update flows during development
    *
    * If no update is pending (no call to {@link next}), this simply reloads the current bundle.
+   * If `builtinMinimum` rejects a pending bundle below the native version, that rejected pending
+   * update is cleared from the queue if it is still queued, and the promise rejects with code
+   * `VERSION_BELOW_NATIVE` and a message naming both versions. On Android, if committing the
+   * preference removal fails, the rejected bundle may remain queued, `failed to clear pending
+   * bundle from queue` is appended to the rejection message, and a subsequent `reload()` can
+   * reject the same bundle again. Otherwise the current bundle remains unchanged, and a
+   * subsequent `reload()` re-evaluates the queue (reloading the current bundle when no other
+   * bundle is queued, or applying a newly queued bundle).
    *
    * @returns {Promise<void>} A promise that may never resolve because the app will be reloaded.
    * @throws {Error} If the reload operation fails.
@@ -1212,7 +1262,7 @@ export interface CapacitorUpdaterPlugin {
    *
    * Pass the result from {@link getLatest} directly when it includes a `manifest`.
    * The native plugin compares each manifest entry with the files already available
-   * in the builtin bundle and the local delta cache. Entries that can be reused are
+   * in the builtin bundle, the local delta cache, and the current bundle. Entries that can be reused are
    * omitted from the returned `missing` list.
    *
    * For encrypted manifests, pass the `sessionKey` returned by {@link getLatest} so
@@ -1801,10 +1851,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
-   * If native gestures were stripped at sync, this logs a warning and resolves without changing state.
+   * Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+   * warns and leaves the menu disabled. Use {@link isShakeMenuEnabled} to confirm the current state.
+   * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
    *
    * @param options {@link SetShakeMenuOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied or native gestures are unavailable.
+   * @returns {Promise<void>} Resolves when the plugin has handled the request.
    * @throws {Error} If the operation fails.
    * @since 7.5.0
    */
@@ -1815,6 +1867,7 @@ export interface CapacitorUpdaterPlugin {
    *
    * Returns the current state of the shake menu feature that can be toggled via
    * {@link setShakeMenu} or configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
+   * If `cap sync` stripped the gesture code, this call warns and returns `enabled: false` with the gesture.
    *
    * Use this to:
    * - Check if debug features are enabled
@@ -1839,10 +1892,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
-   * If native gestures were stripped at sync, this logs a warning and resolves without changing state.
+   * Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+   * warns and leaves the menu disabled. Use {@link isShakeChannelSelectorEnabled} to confirm the current state.
+   * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
    *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied or native gestures are unavailable.
+   * @returns {Promise<void>} Resolves when the plugin has handled the request.
    * @throws {Error} If the operation fails.
    * @since 8.43.0
    */
@@ -2345,7 +2400,7 @@ export interface GetMissingBundleFilesResult {
    */
   missingCount: number;
   /**
-   * Number of entries that can be reused from builtin files or local cache.
+   * Number of entries that can be reused from builtin files, local cache, or the current bundle.
    *
    * @since 8.47.0
    */

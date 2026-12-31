@@ -26,4 +26,18 @@ if (selected.length === 0) {
 for (const name of selected) {
   console.log(`-only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/${name}`)
 }
+// Whole classes that test.yml does not list, spread over the core shards.
+const classes = [
+  'BundleInfoCacheTests',
+  'CurrentBundleReuseTests',
+  'DeviceIdHelperFastPathTests',
+  'ManifestCacheCleanupTests',
+  'PendingDeleteStoreTests',
+  'StatsRetryBackoffTests',
+  'ZipResumeTests',
+  'ZipResumeFaultTests',
+]
+for (const name of classes.filter((_, index) => index % shards.length === shardIndex)) {
+  console.log(`-only-testing:CapacitorUpdaterPluginTests/${name}`)
+}
 EOF

@@ -10,6 +10,89 @@ import Capacitor
 import UIKit
 
 extension CapacitorUpdaterPlugin {
+    enum DefaultChannelPreviewSnapshot: Equatable {
+        case missing
+        case invalidated
+        case snapshot(String?)
+        case unreadable
+    }
+
+    func defaultChannelPreviewSnapshotFile() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(defaultChannelPreviewSnapshotFilename)
+    }
+
+    func defaultChannelPreviewSnapshot(file: URL) -> DefaultChannelPreviewSnapshot {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        return self.defaultChannelPreviewSnapshotWithoutLock(file: file)
+    }
+
+    private func defaultChannelPreviewSnapshotWithoutLock(file: URL) -> DefaultChannelPreviewSnapshot {
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            return .missing
+        }
+        do {
+            let data = try Data(contentsOf: file)
+            guard let kind = data.first else {
+                return .unreadable
+            }
+            switch kind {
+            case 0 where data.count == 1:
+                return .invalidated
+            case 1 where data.count == 1:
+                return .snapshot(nil)
+            case 2:
+                guard let channel = String(data: Data(data.dropFirst()), encoding: .utf8) else {
+                    return .unreadable
+                }
+                return .snapshot(channel)
+            default:
+                return .unreadable
+            }
+        } catch {
+            logger.warn("Cannot read default channel preview snapshot: \(error.localizedDescription)")
+            return .unreadable
+        }
+    }
+
+    func persistDefaultChannelPreviewSnapshot(channel: String?, file: URL) throws {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        try self.persistDefaultChannelPreviewSnapshotWithoutLock(
+            channel: channel,
+            isValid: true,
+            file: file
+        )
+    }
+
+    func invalidateDefaultChannelPreviewSnapshot(file: URL) throws {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        try self.persistDefaultChannelPreviewSnapshotWithoutLock(
+            channel: nil,
+            isValid: false,
+            file: file
+        )
+    }
+
+    func persistDefaultChannelPreviewSnapshotWithoutLock(
+        channel: String?,
+        isValid: Bool,
+        file: URL
+    ) throws {
+        var data = Data()
+        if !isValid {
+            data.append(0)
+        } else if let channel = channel {
+            data.append(2)
+            data.append(contentsOf: channel.utf8)
+        } else {
+            data.append(1)
+        }
+        try self.persistBackupExcludedFile(file: file, data: data, overwrite: true)
+    }
+
     func persistDefaultChannelPreviewSnapshot(channel: String?) -> Bool {
         guard let file = self.defaultChannelPreviewSnapshotFile() else {
             return false
@@ -123,6 +206,11 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func listPreviewInfos(cleanup: Bool = true) -> [[String: Any]] {
+        guard !self.previewSessions().isEmpty else {
+            return []
+        }
+
+        // Read sessions again after scanning so cleanup includes changes made during the scan.
         let availableBundleIds = Set(self.implementation.list().map { $0.getId() })
         let currentBundleId = self.implementation.getCurrentBundleId()
         var sessions = self.previewSessions()
@@ -236,7 +324,7 @@ extension CapacitorUpdaterPlugin {
 
     private func updateCurrentPreviewSessionMetadata(from preview: [String: Any]) {
         if let appId = self.metadataString(preview, "appId") {
-            self.replaceAppIdentity(appId)
+            self.implementation.appId = appId
             UserDefaults.standard.set(appId, forKey: self.previewAppIdDefaultsKey)
         } else {
             self.restorePreviewPreviousAppId()
@@ -284,8 +372,6 @@ extension CapacitorUpdaterPlugin {
     }
 
     func clearIncomingPreviewTransition() {
-        defaultChannelStateLock.lock()
-        defer { defaultChannelStateLock.unlock() }
         previewStateLock.lock()
         self.backingIsLeavingPreviewForIncomingLink = false
         let keepPreview = self.backingPreviewSessionEnabled
@@ -324,15 +410,6 @@ extension CapacitorUpdaterPlugin {
     }
 
     func preparePreviewFallbackIfNeeded() -> Bool {
-        guard beginPreviewChannelTransition() else { return false }
-        guard savePreviewFallbackIfNeeded() else {
-            finishPreviewChannelTransition()
-            return false
-        }
-        return true
-    }
-
-    private func savePreviewFallbackIfNeeded() -> Bool {
         if self.previewSessionEnabled {
             return true
         }
@@ -345,18 +422,20 @@ extension CapacitorUpdaterPlugin {
 
         let previousDefaultChannel = self.persistedDefaultChannel()
         guard self.persistDefaultChannelPreviewSnapshot(channel: previousDefaultChannel) else {
-            _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
             logger.error("Could not durably save the default channel preview snapshot")
             return false
         }
-        if let previousNext = self.implementation.getNextBundle(),
-           !previousNext.isDeleted(),
-           !previousNext.isErrorStatus() {
-            UserDefaults.standard.set(previousNext.getId(), forKey: self.previewPreviousNextBundleDefaultsKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
-        }
 
+        self.nextBundleLock.lock()
+        if !self.previewSessionEnabled {
+            let previousNextId = self.implementation.captureNextBundleId()
+            if let previousNextId {
+                UserDefaults.standard.set(previousNextId, forKey: self.previewPreviousNextBundleDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
+            }
+        }
+        self.nextBundleLock.unlock()
         UserDefaults.standard.set(self.implementation.appId, forKey: self.previewPreviousAppIdDefaultsKey)
         if let previousDefaultChannel = previousDefaultChannel {
             UserDefaults.standard.set(previousDefaultChannel, forKey: self.previewPreviousDefaultChannelDefaultsKey)
@@ -371,27 +450,27 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
-    func cancelPreviewEntry() {
-        defer { finishPreviewChannelTransition() }
-        // Switching between saved previews reuses the active session's live fallback.
-        guard !previewSessionEnabled else { return }
-        if let file = defaultChannelPreviewSnapshotFile() {
-            do {
-                try invalidateDefaultChannelPreviewSnapshot(file: file)
-            } catch {
-                logger.warn("Could not retire cancelled preview snapshot: \(error.localizedDescription)")
-            }
-        }
-        clearPreviewSessionPreferences()
+    func activatePreviewSessionState() {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        self.activatePreviewSessionStateLocked(recaptureNextBundle: true, stagedPreviousNextBundleId: nil)
     }
 
-    private func activatePreviewSessionState() {
+    private func activatePreviewSessionStateLocked(recaptureNextBundle: Bool, stagedPreviousNextBundleId: String?) {
+        let wasActive = self.previewSessionEnabled
         self.clearIncomingPreviewTransition()
         self.hidePreviewTransitionLoader(reason: "preview-session-started")
+        if !wasActive {
+            let previousNextId = recaptureNextBundle ? self.implementation.captureNextBundleId() : stagedPreviousNextBundleId
+            if let previousNextId {
+                UserDefaults.standard.set(previousNextId, forKey: self.previewPreviousNextBundleDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
+            }
+        }
         self.previewSessionEnabled = true
         self.previewSessionAlertPending = true
         self.implementation.previewSession = true
-        self.finishPreviewChannelTransition()
         self.shakeMenuEnabled = true
         self.syncShakeMenuGestureRecognizer()
         UserDefaults.standard.set(true, forKey: self.previewSessionDefaultsKey)
@@ -423,7 +502,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         if let previewAppId = previewAppId, !previewAppId.isEmpty {
-            self.replaceAppIdentity(previewAppId)
+            self.implementation.appId = previewAppId
             UserDefaults.standard.set(previewAppId, forKey: self.previewAppIdDefaultsKey)
             logger.info("Preview session using appId: \(previewAppId)")
         }
@@ -501,10 +580,11 @@ extension CapacitorUpdaterPlugin {
 
             self.nextBundleLock.lock()
             let previousState = self.implementation.captureResetState()
+            let stagedWhilePreviewActive = self.previewSessionEnabled
+            let stagedPreviousNextId = stagedWhilePreviewActive ? nil : self.implementation.captureNextBundleId()
             let previousBundleStatus = self.implementation.getBundleInfo(id: id).getStatus()
             guard self.implementation.set(id: id) else {
                 self.nextBundleLock.unlock()
-                self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
                 self.rejectCall(call, message: "Preview \(id) cannot be applied")
                 return
@@ -526,7 +606,6 @@ extension CapacitorUpdaterPlugin {
                 if shouldRestore {
                     self.restoreLiveBundleStateAfterFailedReload()
                 }
-                self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
                 self.rejectCall(call, message: "Reload failed after setting preview \(id)")
                 return
@@ -536,7 +615,10 @@ extension CapacitorUpdaterPlugin {
             let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
             if isCurrentGeneration {
                 self.updateCurrentPreviewSessionMetadata(from: preview)
-                self.activatePreviewSessionState()
+                self.activatePreviewSessionStateLocked(
+                    recaptureNextBundle: stagedWhilePreviewActive,
+                    stagedPreviousNextBundleId: stagedPreviousNextId
+                )
                 _ = self.recordPreviewBundle(bundle)
                 self.notifyBundleSet(bundle)
             }
@@ -545,7 +627,6 @@ extension CapacitorUpdaterPlugin {
                 self.showPreviewSessionNoticeIfNeeded()
                 self.resolveCall(call)
             } else {
-                self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-superseded")
                 self.rejectCall(call, message: "Preview activation was superseded by another activation")
             }
@@ -570,10 +651,11 @@ extension CapacitorUpdaterPlugin {
 
         self.nextBundleLock.lock()
         let previousState = self.implementation.captureResetState()
+        let stagedWhilePreviewActive = self.previewSessionEnabled
+        let stagedPreviousNextId = stagedWhilePreviewActive ? nil : self.implementation.captureNextBundleId()
         let previousBundleStatus = self.implementation.getBundleInfo(id: trimmedId).getStatus()
         guard self.implementation.set(id: trimmedId) else {
             self.nextBundleLock.unlock()
-            self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
             return false
         }
@@ -594,7 +676,6 @@ extension CapacitorUpdaterPlugin {
             if shouldRestore {
                 self.restoreLiveBundleStateAfterFailedReload()
             }
-            self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")
             return false
         }
@@ -603,7 +684,10 @@ extension CapacitorUpdaterPlugin {
         let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
         if isCurrentGeneration {
             self.updateCurrentPreviewSessionMetadata(from: preview)
-            self.activatePreviewSessionState()
+            self.activatePreviewSessionStateLocked(
+                recaptureNextBundle: stagedWhilePreviewActive,
+                stagedPreviousNextBundleId: stagedPreviousNextId
+            )
             _ = self.recordPreviewBundle(bundle)
             self.notifyBundleSet(bundle)
         }
@@ -611,7 +695,6 @@ extension CapacitorUpdaterPlugin {
         if isCurrentGeneration {
             self.showPreviewSessionNoticeIfNeeded()
         } else {
-            self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-superseded")
         }
         return isCurrentGeneration
@@ -728,9 +811,6 @@ extension CapacitorUpdaterPlugin {
                     manifestEntries: payload.manifest?.isEmpty == false ? payload.manifest : nil
                 )
 
-                guard self.implementation.canSet(bundle: next) else {
-                    throw self.makePreviewError("Downloaded preview bundle is missing its entry page")
-                }
                 let wasActive = self.previewSessionEnabled && self.implementation.getCurrentBundleId() == id
                 var stagedActiveGeneration: UInt64?
                 if wasActive {
@@ -840,7 +920,11 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func leavePreviewSessionWithoutReload(keepPreviewGuard: Bool = false) -> Bool {
-        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(reason: "preview deeplink launch") else {
+        // Launch-time routing: the startup version floor runs afterwards and reports a below-native fallback.
+        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(
+            reason: "preview deeplink launch",
+            enforceVersionFloor: false
+        ) else {
             return false
         }
         guard self.implementation.stagePreviewFallbackReload(bundle: previewFallbackBundle) else {
@@ -923,11 +1007,11 @@ extension CapacitorUpdaterPlugin {
         return false
     }
 
-    private func resolvePreviewFallbackBundle(reason: String) -> BundleInfo? {
+    private func resolvePreviewFallbackBundle(reason: String, enforceVersionFloor: Bool = true) -> BundleInfo? {
         let fallback = self.implementation.getPreviewFallbackBundle()
         let usable = fallback.map { !$0.isErrorStatus() && self.implementation.canSet(bundle: $0) } ?? false
         // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
-        if let fallback, usable, self.fallbackMeetsVersionFloor(fallback) {
+        if let fallback, usable, !enforceVersionFloor || self.fallbackMeetsVersionFloor(fallback) {
             return fallback
         }
 
@@ -958,7 +1042,6 @@ extension CapacitorUpdaterPlugin {
         let previousShakeChannelSelectorEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey) as? Bool
             ?? self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
         self.restorePreviewPreviousNextBundle()
-        defaultChannelStateLock.lock()
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
@@ -971,7 +1054,6 @@ extension CapacitorUpdaterPlugin {
         } else {
             self.clearIncomingPreviewTransition()
         }
-        defaultChannelStateLock.unlock()
         self.shakeMenuEnabled = previousShakeMenuEnabled
         self.shakeChannelSelectorEnabled = previousShakeChannelSelectorEnabled
         self.syncShakeMenuGestureRecognizer()
@@ -989,7 +1071,6 @@ extension CapacitorUpdaterPlugin {
         }
 
         self.restorePreviewPreviousNextBundle()
-        defaultChannelStateLock.lock()
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
@@ -998,7 +1079,6 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
         self.implementation.previewSession = false
-        defaultChannelStateLock.unlock()
         self.hidePreviewTransitionLoader(reason: "preview-session-disabled")
         self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
         self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
@@ -1025,6 +1105,15 @@ extension CapacitorUpdaterPlugin {
         UserDefaults.standard.removeObject(forKey: self.previewSourceDefaultsKey)
         UserDefaults.standard.removeObject(forKey: self.previewSessionAlertPendingDefaultsKey)
         UserDefaults.standard.synchronize()
+    }
+
+    private func restorePreviewPreviousAppId() {
+        guard let previousAppId = UserDefaults.standard.string(forKey: self.previewPreviousAppIdDefaultsKey),
+              !previousAppId.isEmpty else {
+            return
+        }
+        self.implementation.appId = previousAppId
+        logger.info("Restored appId after preview: \(previousAppId)")
     }
 
     func restorePreviewPreviousDefaultChannel() -> Bool {
@@ -1120,6 +1209,8 @@ extension CapacitorUpdaterPlugin {
             }
         }
         self.applyRestoredDefaultChannelFromPreview(normalizedChannel)
+        self.defaultChannelStateGeneration &+= 1
+        self.latestCommittedDefaultChannelSnapshot = self.captureDefaultChannelStateSnapshotWithoutLock()
         return didPersist
     }
 
@@ -1326,34 +1417,33 @@ extension CapacitorUpdaterPlugin {
         }
     }
 
-    func clearPreviewSessionForNativeBuildChange(resetOnUpdate: Bool) {
-        guard self.previewSessionEnabled || self.implementation.getPreviewFallbackBundle() != nil else {
+    func clearPreviewSessionForNativeBuildChange() {
+        guard self.previewSessionEnabled || self.implementation.getPreviewFallbackBundle() != nil || !self.previewSessions().isEmpty else {
             return
         }
         logger.info("Native build changed; clearing preview session state")
-        defaultChannelStateLock.lock()
         self.previewSessionEnabled = false
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
         self.implementation.previewSession = false
-        self.restorePreviewPreviousAppId()
-        if !self.restorePreviewPreviousDefaultChannel() {
-            logger.warn("Default channel preview restore will retry on next launch")
-        }
-        defaultChannelStateLock.unlock()
         self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
         self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
         self.shakeMenuGesture = Self.normalizedShakeMenuGesture(self.getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
         self.syncShakeMenuGestureRecognizer()
-        _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
-        if resetOnUpdate {
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
-            UserDefaults.standard.removeObject(forKey: self.previewSessionsDefaultsKey)
-        } else {
-            self.restorePreviewPreviousNextBundle()
+        self.restorePreviewPreviousAppId()
+        if !self.restorePreviewPreviousDefaultChannel() {
+            logger.warn("Default channel preview restore will retry on next launch")
         }
+        _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        _ = self.implementation.setNextBundle(next: Optional<String>.none)
         self.clearPreviewSessionPreferences()
+        UserDefaults.standard.removeObject(forKey: self.previewSessionsDefaultsKey)
         UserDefaults.standard.synchronize()
+    }
+
+    private func restorePreviewPreviousNextBundle() {
+        let previousNextBundleId = UserDefaults.standard.string(forKey: self.previewPreviousNextBundleDefaultsKey)
+        self.restoreNextBundleSnapshotWithGeneration(previousNextBundleId: previousNextBundleId)
     }
 
     func showPreviewSessionNoticeIfNeeded() {

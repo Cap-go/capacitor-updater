@@ -92,7 +92,7 @@ final class ThreeFingerPinchGestureRecognizer: UIGestureRecognizer {
     }
 }
 
-extension CapacitorUpdaterPlugin {
+extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
     func syncShakeMenuGestureRecognizer() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -151,6 +151,20 @@ extension CapacitorUpdaterPlugin {
         self.shakeMenuPinchGestureTriggered = true
         self.logger.info("Three finger pinch detected")
         _ = window.showCapacitorUpdaterMenu(plugin: self, bridge: bridge, gestureName: "Three finger pinch")
+    }
+
+    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === self.shakeMenuPinchGestureRecognizer {
+            self.shakeMenuPinchGestureTriggered = false
+        }
+        return true
+    }
+
+    public func gestureRecognizer(
+        _: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
+    ) -> Bool {
+        true
     }
 }
 
@@ -344,7 +358,12 @@ extension UIWindow {
             }
             if !next.isBuiltin() {
                 plugin.logger.info("Resetting to: \(next.toString())")
-                _ = updater.set(bundle: next)
+                // A pending bundle below the native version floor is rejected: never load it, fall back to builtin.
+                guard updater.set(bundle: next) else {
+                    plugin.logger.warn("Cannot activate \(next.toString()), resetting to builtin")
+                    resetBuiltin()
+                    return
+                }
                 guard let destHot = try? updater.getBundleDirectory(id: next.getId()) else {
                     resetBuiltin()
                     return
@@ -633,9 +652,16 @@ extension UIWindow {
         }
     }
 
+    static func commitShakeMenuChannelSelection(
+        name: String,
+        plugin: CapacitorUpdaterPlugin,
+        stateFile: URL? = nil
+    ) -> (result: SetChannel, persisted: Bool) {
+        plugin.setChannelWithLockedPersistence(channel: name, stateFile: stateFile)
+    }
+
     private func selectChannel(name: String, plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
         let updater = plugin.implementation
-        let assignment = plugin.channelAssignment()
 
         // Show progress indicator
         let progressAlert = UIAlertController(title: "Switching to \(name)", message: "Setting channel...", preferredStyle: .alert)
@@ -653,16 +679,8 @@ extension UIWindow {
             if let topVC = self.menuHostViewController {
                 topVC.present(progressAlert, animated: true) {
                     DispatchQueue.global(qos: .userInitiated).async {
-                        // Set the channel - respect plugin's allowSetDefaultChannel config
-                        let setResult = updater.setChannel(
-                            channel: name,
-                            defaultChannelKey: "CapacitorUpdater.defaultChannel",
-                            defaultChannelFromSetChannelKey: CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey,
-                            allowSetDefaultChannel: plugin.allowSetDefaultChannel,
-                            configDefaultChannel: plugin.getConfig().getString("defaultChannel", "") ?? "",
-                            requestAppId: assignment.requestAppId,
-                            persist: assignment.persist
-                        )
+                        // Set the channel and persist atomically under defaultChannelStateLock.
+                        let (setResult, persisted) = Self.commitShakeMenuChannelSelection(name: name, plugin: plugin)
 
                         if !setResult.error.isEmpty {
                             DispatchQueue.main.async {
@@ -672,6 +690,18 @@ extension UIWindow {
                             }
                             return
                         }
+                        guard persisted else {
+                            DispatchQueue.main.async {
+                                progressAlert.dismiss(animated: true) {
+                                    self.showError(
+                                        message: "Failed to persist channel \(name); restored previous local channel.",
+                                        plugin: plugin
+                                    )
+                                }
+                            }
+                            return
+                        }
+
                         // Update progress message
                         DispatchQueue.main.async {
                             progressAlert.message = "Checking for updates..."

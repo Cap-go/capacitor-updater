@@ -14,22 +14,22 @@ import com.google.android.play.core.appupdate.AppUpdateManager;
 import com.google.android.play.core.appupdate.AppUpdateOptions;
 import com.google.android.play.core.install.model.AppUpdateType;
 import com.google.android.play.core.install.model.UpdateAvailability;
-import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 final class NativeUpdatePrompt {
 
     static final String PREF_LAST_NATIVE_VERSION = "CapacitorUpdater.nativeUpdatePromptLastNativeVersion";
     static final String PREF_LAST_SHOWN_MS = "CapacitorUpdater.nativeUpdatePromptLastShownMs";
 
-    private static final Set<String> SESSION_SHOWN_NATIVE_VERSIONS = new HashSet<>();
+    private static final Set<String> SESSION_SHOWN_NATIVE_VERSIONS = ConcurrentHashMap.newKeySet();
 
     static void resetSessionStateForTesting() {
         SESSION_SHOWN_NATIVE_VERSIONS.clear();
     }
 
-    void resetPresentationStateForTesting() {
+    synchronized void resetPresentationStateForTesting() {
         this.promptPresentationActive = false;
         if (this.pendingShowRunnable != null) {
             this.mainHandler.removeCallbacks(this.pendingShowRunnable);
@@ -117,7 +117,7 @@ final class NativeUpdatePrompt {
         this.scheduleShow();
     }
 
-    private void scheduleShow() {
+    private synchronized void scheduleShow() {
         if (!this.matchesCountryFilter()) {
             return;
         }
@@ -139,7 +139,7 @@ final class NativeUpdatePrompt {
         this.mainHandler.postDelayed(this.pendingShowRunnable, 600);
     }
 
-    private void clearPresentationGuard() {
+    private synchronized void clearPresentationGuard() {
         this.promptPresentationActive = false;
         this.pendingShowRunnable = null;
     }
@@ -152,7 +152,7 @@ final class NativeUpdatePrompt {
         final long lastShown = this.prefs.getLong(PREF_LAST_SHOWN_MS, 0L);
         if (nativeVersion.equals(lastVersion) && lastShown > 0L) {
             final long elapsed = System.currentTimeMillis() - lastShown;
-            if (elapsed < this.cooldownMs) {
+            if (elapsed >= 0L && elapsed < this.cooldownMs) {
                 return false;
             }
         }
@@ -177,20 +177,28 @@ final class NativeUpdatePrompt {
         return false;
     }
 
+    static String nonBlankOrDefault(final String value, final String fallback) {
+        if (value == null) {
+            return fallback;
+        }
+        final String trimmed = value.trim();
+        return trimmed.isEmpty() ? fallback : trimmed;
+    }
+
     private void showDialog(final String nativeVersion) {
         final Activity activity = this.host.getActivity();
-        if (activity == null || activity.isFinishing()) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             this.clearPresentationGuard();
             return;
         }
 
-        final String dialogTitle = this.title != null && !this.title.isEmpty() ? this.title : "Update available";
-        final String dialogMessage =
-            this.message != null && !this.message.isEmpty()
-                ? this.message
-                : "A new version of this app is available in the store. Update now to continue receiving live updates.";
-        final String positive = this.updateButton != null && !this.updateButton.isEmpty() ? this.updateButton : "Update";
-        final String negative = this.laterButton != null && !this.laterButton.isEmpty() ? this.laterButton : "Not now";
+        final String dialogTitle = nonBlankOrDefault(this.title, "Update available");
+        final String dialogMessage = nonBlankOrDefault(
+            this.message,
+            "A new version of this app is available in the store. Update now to continue receiving live updates."
+        );
+        final String positive = nonBlankOrDefault(this.updateButton, "Update");
+        final String negative = nonBlankOrDefault(this.laterButton, "Not now");
 
         try {
             final AlertDialog dialog = new AlertDialog.Builder(activity)
@@ -227,41 +235,54 @@ final class NativeUpdatePrompt {
     }
 
     private void onUpdateSelected() {
-        final AppUpdateInfo cached = this.host.getCachedAppUpdateInfo();
-        if (
-            cached != null &&
-            cached.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
-            cached.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)
-        ) {
-            this.startImmediateUpdate(cached);
-            return;
-        }
+        try {
+            final AppUpdateInfo cached = this.host.getCachedAppUpdateInfo();
+            if (
+                cached != null &&
+                cached.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
+                cached.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)
+            ) {
+                this.startImmediateUpdate(cached);
+                return;
+            }
 
-        final AppUpdateManager manager = this.host.getAppUpdateManager();
-        manager
-            .getAppUpdateInfo()
-            .addOnSuccessListener((appUpdateInfo) -> {
-                this.host.setCachedAppUpdateInfo(appUpdateInfo);
-                if (
-                    appUpdateInfo.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
-                    appUpdateInfo.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)
-                ) {
-                    this.startImmediateUpdate(appUpdateInfo);
-                } else {
-                    this.openPlayStore();
-                }
-            })
-            .addOnFailureListener((e) -> this.openPlayStore());
+            final AppUpdateManager manager = this.host.getAppUpdateManager();
+            if (manager == null) {
+                this.openPlayStore();
+                return;
+            }
+            manager
+                .getAppUpdateInfo()
+                .addOnSuccessListener((appUpdateInfo) -> {
+                    this.host.setCachedAppUpdateInfo(appUpdateInfo);
+                    if (
+                        appUpdateInfo.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
+                        appUpdateInfo.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)
+                    ) {
+                        this.startImmediateUpdate(appUpdateInfo);
+                    } else {
+                        this.openPlayStore();
+                    }
+                })
+                .addOnFailureListener((e) -> this.openPlayStore());
+        } catch (final Exception e) {
+            this.logger.warn("Update action from native update prompt failed: " + e.getMessage());
+            this.openPlayStore();
+        }
     }
 
     private void startImmediateUpdate(final AppUpdateInfo appUpdateInfo) {
         final Activity activity = this.host.getActivity();
-        if (activity == null || activity.isFinishing()) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             this.openPlayStore();
             return;
         }
         try {
             final AppUpdateManager manager = this.host.getAppUpdateManager();
+            if (manager == null) {
+                this.openPlayStore();
+                return;
+            }
             final boolean started = manager.startUpdateFlowForResult(
                 appUpdateInfo,
                 activity,
@@ -278,20 +299,22 @@ final class NativeUpdatePrompt {
     }
 
     private void openPlayStore() {
-        final String packageName = this.host.getPackageNameForStore();
+        final String rawPackageName = this.host.getPackageNameForStore();
+        final String packageName = rawPackageName == null ? "" : rawPackageName.trim();
         final Activity activity = this.host.getActivity();
-        if (activity == null) {
+        if (activity == null || activity.isDestroyed() || packageName.isEmpty()) {
             return;
         }
+        final String encodedPackageName = Uri.encode(packageName);
         try {
-            final Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + packageName));
+            final Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + encodedPackageName));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             activity.startActivity(intent);
-        } catch (final android.content.ActivityNotFoundException e) {
+        } catch (final Exception e) {
             try {
                 final Intent intent = new Intent(
                     Intent.ACTION_VIEW,
-                    Uri.parse("https://play.google.com/store/apps/details?id=" + packageName)
+                    Uri.parse("https://play.google.com/store/apps/details?id=" + encodedPackageName)
                 );
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 activity.startActivity(intent);

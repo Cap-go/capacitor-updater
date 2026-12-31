@@ -12,6 +12,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import androidx.annotation.NonNull;
 import androidx.core.content.pm.PackageInfoCompat;
 import androidx.work.Constraints;
@@ -186,6 +188,11 @@ public class HeadlessUpdateWorker extends Worker {
             }
             final BundleInfo current = updater.getCurrentBundle();
             final LatestUpdateTarget target = parseLatestUpdateTarget(latest, current.getVersionName());
+            final Object offeredVersion = latest.get("version");
+            if (BundleInfo.ID_BUILTIN.equals(offeredVersion) || current.getVersionName().equals(offeredVersion)) {
+                // The server moved away from the failed bundle: a later re-promotion may download it again.
+                updater.clearFailedActivation();
+            }
             if (target == null) {
                 return "no_update";
             }
@@ -194,6 +201,10 @@ public class HeadlessUpdateWorker extends Worker {
             final JSONArray manifest = target.manifest;
             final String sessionKey = latest.get("sessionKey") instanceof String ? (String) latest.get("sessionKey") : "";
             final String checksum = latest.get("checksum") instanceof String ? (String) latest.get("checksum") : "";
+            if (updater.isFailedActivationOffer(version, offeredZipChecksum(manifest, checksum, sessionKey, updater.publicKey))) {
+                logger.info("Latest bundle " + version + " already failed to activate, skipping automatic download");
+                return "no_update";
+            }
 
             BundleInfo existing = updater.getBundleInfoByName(version);
             if (existing == null) {
@@ -248,6 +259,37 @@ public class HeadlessUpdateWorker extends Worker {
                     return "skipped";
                 }
                 if (replaceExisting && !(BundleStatus.DOWNLOADING == existing.getStatus() && versionDownloadActive)) {
+                    // WorkManager may have completed while we queried ownership. Never use a stale
+                    // DOWNLOADING observation to reserve a retry or delete a newly published bundle.
+                    if (existing.getStatus() == BundleStatus.DOWNLOADING) {
+                        BundleInfo latestRow = updater.getBundleInfo(existing.getId());
+                        if (
+                            latestRow == null ||
+                            !existing.getId().equals(latestRow.getId()) ||
+                            !version.equals(latestRow.getVersionName()) ||
+                            latestRow.isDeleted() ||
+                            latestRow.isDeleting()
+                        ) {
+                            return "skipped";
+                        }
+                        if (latestRow.isErrorStatus()) {
+                            existing = latestRow;
+                            if (
+                                !CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                                    existing,
+                                    updater.isBundleOnDisk(existing.getId()),
+                                    updater.incompleteDownloadRetryCount(version),
+                                    updater.isIntegrityBlockedVersion(version),
+                                    updater.isInterruptedDownloadBundle(existing.getId()),
+                                    isCurrent,
+                                    isQueuedNext
+                                )
+                            ) return "failed";
+                        } else if (latestRow.getStatus() != BundleStatus.DOWNLOADING) {
+                            String reused = reuseDownloadedBundle(updater, latestRow, version, setNext, logger);
+                            return reused == null ? "skipped" : reused;
+                        }
+                    }
                     // An ordinary deletion tombstone (a retired bundle) carries no retry history: removing it is
                     // cleanup, and the next transfer is a first download. Anything else is a charged retry.
                     final boolean retryHistory =
@@ -330,19 +372,9 @@ public class HeadlessUpdateWorker extends Worker {
                 // The stale DOWNLOADING row's owner has ended: what follows replaces that attempt, so charge it.
                 retryDownloadSlot = true;
             }
-            if (
-                existing != null && existing.isDownloaded() && BundleStatus.DOWNLOADING != existing.getStatus() && updater.canSet(existing)
-            ) {
-                if (builtinMinimumBlocksExistingBundle(updater, version, logger)) {
-                    if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
-                        updater.handOverPendingStats();
-                    }
-                    return "skipped";
-                }
-                if (setNext && updater.setNextBundle(existing.getId())) {
-                    return applyIfNoUi(updater, existing, logger) ? "installed" : "queued";
-                }
-                return "downloaded";
+            final String reused = reuseDownloadedBundle(updater, existing, version, setNext, logger);
+            if (reused != null) {
+                return reused;
             }
 
             if (existing != null && existing.isDeleting()) {
@@ -384,19 +416,10 @@ public class HeadlessUpdateWorker extends Worker {
             if (startedId == null) {
                 return "skipped";
             }
-            final long deadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(FINISH_TIMEOUT_MINUTES);
             try {
-                // Keep the worker (and so the process) alive until the bundle is stored. If the user opens
-                // the app meanwhile, its plugin instance takes over the download (it restarts downloads it
-                // does not observe), so stop waiting.
-                while (!finished.await(1, TimeUnit.SECONDS)) {
-                    if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
-                        return "handed_over";
-                    }
-                    if (System.nanoTime() - deadlineNanos > 0) {
-                        return "timeout";
-                    }
-                }
+                // A foreground updater defers to this finalization. Keep its observer alive until
+                // completion, even if the UI opens. applyIfNoUi still guards activation.
+                if (!finished.await(FINISH_TIMEOUT_MINUTES, TimeUnit.MINUTES)) return "timeout";
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return "interrupted";
@@ -406,24 +429,15 @@ public class HeadlessUpdateWorker extends Worker {
             // Once the plugin instance is up it owns the stats file: hand it our unsent events
             // instead of overwriting its newer file.
             synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
-                if (CapacitorUpdaterPlugin.instanceLoaded) {
-                    updater.handOverPendingStats();
-                    updater.shutdown(false);
-                } else {
-                    updater.shutdown(true);
-                }
+                updater.shutdownHeadless(CapacitorUpdaterPlugin.instanceLoaded);
             }
         }
     }
 
-    /**
-     * Whether a live owner will finish the version's download: a pending finalization, work observed by this
-     * process, or (with a plugin instance loaded) persisted work the plugin owns or restarts itself. Persisted
-     * WorkManager work that nothing in this process observes was left by a killed process: nobody would verify,
-     * extract or queue its result, so the headless check recovers it (downloadBackground restarts orphaned work).
-     */
+    // A persisted manifest can finish without a plugin or observer. Check its exact request
+    // before reserving a retry or deleting the row, then check for a concurrent worker claim.
     static boolean hasLiveDownloadOwner(final CapgoUpdater updater, final String version, final String bundleId) {
-        if (updater.hasPendingDownloadFinalizationForBundleId(bundleId)) {
+        if (updater.hasQueuedManifest(bundleId, version) || updater.hasPendingDownloadFinalizationForBundleId(bundleId)) {
             return true;
         }
         final DownloadWorkerManager.ActiveDownloadState state = updater.getVersionDownloadState(version);
@@ -443,6 +457,12 @@ public class HeadlessUpdateWorker extends Worker {
      */
     static boolean applyIfNoUi(final CapgoUpdater updater, final BundleInfo bundle, final Logger logger) {
         if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
+            // Headless completion can hold deleteLock. Builtin admission takes automaticInstallLock
+            // before deleteLock, so never enter plugin admission on this call stack.
+            new Handler(Looper.getMainLooper()).post(() -> {
+                CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
+                if (plugin != null) plugin.installNextIfInBackground();
+            });
             return false;
         }
         final String delays = updater.prefs.getString(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES, "[]");
@@ -466,7 +486,7 @@ public class HeadlessUpdateWorker extends Worker {
         try {
             updater.requireVersionNotBelowBuiltin(bundleVersion);
             return false;
-        } catch (final java.io.IOException e) {
+        } catch (final IOException e) {
             logger.error(e.getMessage() == null ? "Download blocked" : e.getMessage());
             return true;
         }
@@ -504,6 +524,21 @@ public class HeadlessUpdateWorker extends Worker {
         return new LatestUpdateTarget(version, url, manifest);
     }
 
+    /** The checksum a ZIP offer expects, decrypted like the foreground path; null for a manifest offer. */
+    static String offeredZipChecksum(final JSONArray manifest, final String checksum, final String sessionKey, final String publicKey) {
+        if (manifest != null) {
+            return null;
+        }
+        if (checksum == null || checksum.isEmpty() || !CryptoCipher.isValidSessionKey(sessionKey)) {
+            return checksum;
+        }
+        try {
+            return CryptoCipher.decryptChecksum(checksum, publicKey);
+        } catch (final Exception e) {
+            return "";
+        }
+    }
+
     static JSONArray manifestOf(final Map<String, Object> latest) {
         final Object manifest = latest.get("manifest");
         if (manifest instanceof JSONArray) {
@@ -527,7 +562,7 @@ public class HeadlessUpdateWorker extends Worker {
         return previous != null && !previous.isEmpty() && !previous.equals(versionCode);
     }
 
-    private static PackageInfo getPackageInfo(final Context context) throws PackageManager.NameNotFoundException {
+    static PackageInfo getPackageInfo(final Context context) throws PackageManager.NameNotFoundException {
         final PackageManager packageManager = context.getPackageManager();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return packageManager.getPackageInfo(context.getPackageName(), PackageManager.PackageInfoFlags.of(0));
@@ -535,7 +570,36 @@ public class HeadlessUpdateWorker extends Worker {
         return packageManager.getPackageInfo(context.getPackageName(), 0);
     }
 
-    /** Mirrors the identity and URL setup of CapacitorUpdaterPlugin#load. */
+    /**
+     * Reuses a bundle already downloaded for {@code version}: queues it, and installs it when no UI runs, after
+     * the same builtinMinimum gate a fresh download goes through. Returns null when there is nothing to reuse.
+     */
+    static String reuseDownloadedBundle(
+        final CapgoUpdater updater,
+        final BundleInfo existing,
+        final String version,
+        final boolean setNext,
+        final Logger logger
+    ) {
+        if (existing == null || !existing.isDownloaded() || BundleStatus.DOWNLOADING == existing.getStatus()) {
+            return null;
+        }
+        if (builtinMinimumBlocksExistingBundle(updater, version, logger)) {
+            if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
+                updater.handOverPendingStats();
+            }
+            return "skipped";
+        }
+        if (!updater.canSet(existing)) {
+            return null;
+        }
+        if (setNext && updater.setNextBundle(existing.getId())) {
+            return applyIfNoUi(updater, existing, logger) ? "installed" : "queued";
+        }
+        return "downloaded";
+    }
+
+    /** Mirrors the identity, URL and builtinMinimum setup of CapacitorUpdaterPlugin#load. */
     private static void configure(
         final CapgoUpdater updater,
         final Context context,
@@ -562,13 +626,17 @@ public class HeadlessUpdateWorker extends Worker {
         appId = InternalUtils.getRootConfigString(context, "appId", appId);
         updater.appId = config.getString("appId", appId);
         updater.setPublicKey(config.getString("publicKey", ""));
+        // Same default as CapacitorUpdaterPlugin#load: off unless the app opts in.
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimumFromConfig(config);
 
-        DownloadService.setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
-        Http3.setEnabled(config.getBoolean("http3", true));
-        final boolean httpsOnly = config.getBoolean("httpsOnly", true);
-        updater.httpsOnly = httpsOnly;
-        DownloadService.setHttpsOnly(httpsOnly);
-        updater.builtinMinimum = config.getBoolean("builtinMinimum", false);
+        updater.httpsOnly = config.getBoolean("httpsOnly", true);
+        synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
+            if (!CapacitorUpdaterPlugin.instanceLoaded) {
+                DownloadService.setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
+                Http3.setEnabled(config.getBoolean("http3", true));
+                DownloadService.setHttpsOnly(updater.httpsOnly);
+            }
+        }
         DownloadService.setLoggerIfAbsent(headlessLogger);
         DownloadWorkerManager.setLoggerIfAbsent(headlessLogger);
         CryptoCipher.setLoggerIfAbsent(headlessLogger);
@@ -594,7 +662,7 @@ public class HeadlessUpdateWorker extends Worker {
         updater.deviceID = DeviceIdHelper.getOrCreateDeviceId(context, prefs);
 
         final int responseTimeoutSeconds = config.getInt("responseTimeout", 20);
-        final long responseTimeoutMillis = responseTimeoutSeconds > 0 ? (long) responseTimeoutSeconds * 1000L : 20_000L;
+        final long responseTimeoutMillis = DownloadService.responseTimeoutSeconds(responseTimeoutSeconds) * 1000L;
         updater.timeout = (int) Math.min(Integer.MAX_VALUE, responseTimeoutMillis);
         DownloadService.applyHttpTimeouts(updater.timeout);
         DownloadService.updateUserAgent(updater.appId, updater.pluginVersion, updater.versionOs);

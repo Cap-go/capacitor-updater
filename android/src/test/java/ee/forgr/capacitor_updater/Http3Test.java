@@ -236,6 +236,30 @@ public class Http3Test {
     }
 
     @Test
+    public void recoveredPolicyCanBuildEngineWithoutChangingZipOptOut() throws Exception {
+        Http3.restoreSavedOption(false);
+        assertFalse(Http3.isEnabled());
+        var config = mock(com.getcapacitor.PluginConfig.class);
+        when(config.getBoolean("http3", true)).thenReturn(true);
+        var service = worker(
+            new androidx.work.Data.Builder()
+                .putBoolean(DownloadService.IS_MANIFEST, true)
+                .putString(DownloadService.ID, "http3retry")
+                .build()
+        );
+        var policy = DownloadService.class.getDeclaredField("recoveredTransport");
+        policy.setAccessible(true);
+        policy.set(service, new DownloadService.ManifestTransport(androidx.work.Data.EMPTY, config));
+        var transport = new FakeTransport();
+        try (var engine = org.mockito.Mockito.mockStatic(HttpEngineTransport.class)) {
+            engine.when(() -> HttpEngineTransport.create(any(), any())).thenReturn(transport);
+            service.doWork();
+            assertSame(transport, Http3.transport());
+        }
+        assertFalse(Http3.isEnabled());
+    }
+
+    @Test
     public void disabledAtInitDoesNotBuildTheEngine() {
         Http3.setEnabled(false);
         AtomicInteger factoryCalls = new AtomicInteger();
@@ -1134,5 +1158,151 @@ public class Http3Test {
         assertEquals("a 900 s responseTimeout must not wait 900 s per chunk", 600_000, HttpEngineTransport.bodyReadTimeoutMs(900_000));
         assertEquals(600_000, HttpEngineTransport.bodyReadTimeoutMs(Integer.MAX_VALUE));
         assertEquals("0 keeps meaning no timeout, like OkHttp", 0, HttpEngineTransport.bodyReadTimeoutMs(0));
+    }
+
+    @Test
+    public void bodyStreamPoolsAndReusesDirectReadBufferWithoutDoubleReturn() throws Exception {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+        AtomicReference<ByteBuffer> firstBuffer = new AtomicReference<>();
+        AtomicReference<ByteBuffer> secondBuffer = new AtomicReference<>();
+
+        for (int run = 0; run < 2; run++) {
+            AtomicReference<ByteBuffer> capture = run == 0 ? firstBuffer : secondBuffer;
+            HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null);
+            UrlRequest request = mock(UrlRequest.class);
+            UrlResponseInfo info = info();
+            AtomicInteger reads = new AtomicInteger();
+            doAnswer((invocation) -> {
+                ByteBuffer buf = invocation.getArgument(0);
+                capture.compareAndSet(null, buf);
+                if (reads.getAndIncrement() == 0) {
+                    buf.put("ok".getBytes(StandardCharsets.UTF_8));
+                    call.onReadCompleted(request, info, buf);
+                } else {
+                    call.onSucceeded(request, info);
+                }
+                return null;
+            })
+                .when(request)
+                .read(any(ByteBuffer.class));
+
+            call.start(request);
+            call.onResponseStarted(request, info);
+            call.awaitResponse(1000);
+            InputStream body = call.bodyStream(1000);
+            assertEquals("ok", new String(body.readAllBytes(), StandardCharsets.UTF_8));
+            assertEquals("reading again after EOF still returns -1", -1, body.read());
+            assertEquals("buffer returned to pool at EOF", 1, HttpEngineTransport.readBufferPoolSizeForTest());
+            body.close();
+            body.close();
+            assertEquals("closing repeatedly must never double-return the buffer", 1, HttpEngineTransport.readBufferPoolSizeForTest());
+        }
+
+        assertNotNull(firstBuffer.get());
+        assertTrue(firstBuffer.get().isDirect());
+        assertSame("second stream must reuse the pooled DirectByteBuffer", firstBuffer.get(), secondBuffer.get());
+    }
+
+    @Test
+    public void readBufferPoolEnforcesCapacityCapAndRejectsInvalidBuffers() {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+        List<ByteBuffer> acquired = new ArrayList<>();
+        for (int i = 0; i < HttpEngineTransport.READ_BUFFER_POOL_MAX + 6; i++) {
+            acquired.add(HttpEngineTransport.acquireReadBuffer());
+        }
+        assertEquals(0, HttpEngineTransport.readBufferPoolSizeForTest());
+        for (ByteBuffer buf : acquired) {
+            HttpEngineTransport.releaseReadBuffer(buf);
+        }
+        assertEquals(HttpEngineTransport.READ_BUFFER_POOL_MAX, HttpEngineTransport.readBufferPoolSizeForTest());
+
+        HttpEngineTransport.clearReadBufferPoolForTest();
+        HttpEngineTransport.releaseReadBuffer(null);
+        HttpEngineTransport.releaseReadBuffer(ByteBuffer.allocate(32 * 1024));
+        HttpEngineTransport.releaseReadBuffer(ByteBuffer.allocateDirect(1024));
+        assertEquals(0, HttpEngineTransport.readBufferPoolSizeForTest());
+    }
+
+    @Test
+    public void closingStreamWhileReadIsInFlightDoesNotReturnBufferToPool() throws Exception {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest request = mock(UrlRequest.class);
+        UrlResponseInfo info = info();
+        AtomicReference<ByteBuffer> inFlightBuf = new AtomicReference<>();
+        // Simulate HttpEngine holding onto the buffer without invoking any callback before timeout/close.
+        doAnswer((invocation) -> {
+            inFlightBuf.set(invocation.getArgument(0));
+            return null;
+        })
+            .when(request)
+            .read(any(ByteBuffer.class));
+
+        call.start(request);
+        call.onResponseStarted(request, info);
+        call.awaitResponse(1000);
+        try (InputStream body = call.bodyStream(200)) {
+            body.read();
+            fail("expected read timeout while callback is still in flight");
+        } catch (SocketTimeoutException expected) {
+            // Expected timeout while UrlRequest.read(buffer) is still in flight.
+        }
+        assertNotNull(inFlightBuf.get());
+        assertEquals(
+            "buffer still owned by an in-flight UrlRequest.read() must not be pooled",
+            0,
+            HttpEngineTransport.readBufferPoolSizeForTest()
+        );
+        verify(request).cancel();
+    }
+
+    @Test
+    public void readAfterNextThrowsNeverReturnsStalePooledBytes() throws Exception {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+
+        // Prime the pool with a DirectByteBuffer containing bytes from an earlier response.
+        ByteBuffer primed = HttpEngineTransport.acquireReadBuffer();
+        primed.put("STALE_OTHER_RESPONSE".getBytes(StandardCharsets.UTF_8));
+        HttpEngineTransport.releaseReadBuffer(primed);
+        assertEquals(1, HttpEngineTransport.readBufferPoolSizeForTest());
+
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        Http3.suspendAfterStall(clock.nanoTime());
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest request = mock(UrlRequest.class);
+        UrlResponseInfo info = info();
+        AtomicReference<ByteBuffer> seenBuffer = new AtomicReference<>();
+        doAnswer((invocation) -> {
+            seenBuffer.set(invocation.getArgument(0));
+            return null;
+        })
+            .when(request)
+            .read(any(ByteBuffer.class));
+
+        call.start(request);
+        call.onResponseStarted(request, info);
+        call.awaitResponse(1000);
+        try (InputStream body = call.bodyStream(10_000)) {
+            try {
+                body.read();
+                fail("expected stall exception from next()");
+            } catch (Http3.EngineStalledException expected) {
+                // Expected stall while read is in flight.
+            }
+            assertSame("stream acquired the primed pooled buffer", primed, seenBuffer.get());
+            assertEquals("no readable bytes after next() throws", 0, body.available());
+            assertEquals("in-flight buffer was detached, not pooled", 0, HttpEngineTransport.readBufferPoolSizeForTest());
+            byte[] probe = new byte[32];
+            try {
+                int n = body.read(probe, 0, probe.length);
+                fail("subsequent read must fail instead of returning " + n + " stale bytes");
+            } catch (Http3.EngineStalledException expected) {
+                // Subsequent read replays the terminal error instead of returning stale bytes.
+            }
+        }
+        assertEquals(0, HttpEngineTransport.readBufferPoolSizeForTest());
     }
 }
