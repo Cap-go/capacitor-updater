@@ -8,7 +8,7 @@ final class ZipResumeFaultTests: XCTestCase {
     private final class TracingUpdater: CapgoUpdater {
         private let lock = NSLock()
         private var recorded: [String] = []
-        var freeSpace: [Int64] = []
+        var extractionFreeSpace: () -> Int64 = { Int64.max }
 
         var stats: [String] {
             lock.lock()
@@ -25,7 +25,7 @@ final class ZipResumeFaultTests: XCTestCase {
         }
 
         override func availableDiskSpaceBytes(for path: String) throws -> Int64? {
-            freeSpace.isEmpty ? Int64.max : freeSpace.removeFirst()
+            stats.contains("transfer") ? extractionFreeSpace() : Int64.max
         }
 
         func record(_ event: String) {
@@ -108,7 +108,14 @@ final class ZipResumeFaultTests: XCTestCase {
         }
     }
 
-    // MARK: - Fresh path
+    deinit {
+        // SwiftLint required_deinit; no owned resources to release.
+    }
+}
+
+// MARK: - Fresh path
+
+extension ZipResumeFaultTests {
 
     /// Everything a fresh attempt shows to the server, the app and the retry accounting, as one line.
     private func traceFreshAttempt(
@@ -208,14 +215,41 @@ final class ZipResumeFaultTests: XCTestCase {
             }),
             "NSURLErrorDomain -1001; requests 1 ranged 0; percents [0]; \(failed)"
         )
-        // Enough space to start, not enough to extract: the retry charge is refunded.
-        XCTAssertEqual(
-            try traceFreshAttempt(checksum: checksum, configure: { $0.freeSpace = [Int64.max, 0] }, response: { _ in
-                .init(status: 200, body: body)
-            }),
-            "CapacitorUpdaterPlugin.CustomError 9; requests 1 ranged 0; percents [0, 70, 75]; "
-                + "\(started); records ; charged 0; blocked false"
-        )
+    }
+
+    func testExtractionDiskSpaceRecheckRefundsOnlyWhenStillFull() throws {
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("<html>fresh</html>".utf8))
+        let body = writer.build()
+        let checksum = CryptoCipher.sha256Hex(body)
+        let started = "stats transfer download_zip_start[attempt_id]"
+
+        for reclaimsEnough in [false, true] {
+            // Plant an idle partial during transfer so extraction always rechecks space, even with no pending deletes.
+            let idle = cacheFolder.appendingPathComponent("partial_zip_\(UUID().uuidString).tmp")
+            let trace = try traceFreshAttempt(checksum: checksum, configure: { updater in
+                updater.extractionFreeSpace = {
+                    reclaimsEnough && !FileManager.default.fileExists(atPath: idle.path) ? Int64.max : 0
+                }
+            }, response: { _ in
+                XCTAssertTrue(FileManager.default.createFile(atPath: idle.path, contents: body))
+                return .init(status: 200, body: body)
+            })
+            XCTAssertFalse(FileManager.default.fileExists(atPath: idle.path))
+            if reclaimsEnough {
+                XCTAssertEqual(
+                    trace,
+                    "installed; requests 1 ranged 0; percents [0, 70, 75, 81, 90, 100]; "
+                        + "\(started) download_zip_complete[attempt_id]; records pending; charged 1; blocked false"
+                )
+            } else {
+                XCTAssertEqual(
+                    trace,
+                    "CapacitorUpdaterPlugin.CustomError 9; requests 1 ranged 0; percents [0, 70, 75]; "
+                        + "\(started); records ; charged 0; blocked false"
+                )
+            }
+        }
     }
 
     /// The request carries what the session sends for any plain GET, and nothing else.
@@ -236,8 +270,11 @@ final class ZipResumeFaultTests: XCTestCase {
         XCTAssertEqual(server.requests.last?.headers, server.requests.first?.headers)
         XCTAssertEqual(server.requests.last?.path, "/bundle.zip")
     }
+}
 
-    // MARK: - Random faults
+// MARK: - Random faults
+
+extension ZipResumeFaultTests {
 
     /// One random way to answer a request. `complete` is true when the client got a whole file from byte 0.
     private struct Fault {
@@ -476,9 +513,5 @@ final class ZipResumeFaultTests: XCTestCase {
             XCTAssertTrue(result.timedOut)
             XCTAssertEqual(size, expected, "isZipPartial \(isZipPartial)")
         }
-    }
-
-    deinit {
-        // SwiftLint required_deinit; no owned resources to release.
     }
 }
