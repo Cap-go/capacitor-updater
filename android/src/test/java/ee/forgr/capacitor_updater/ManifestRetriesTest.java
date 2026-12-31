@@ -95,45 +95,110 @@ public class ManifestRetriesTest {
     }
 
     @Test
-    public void shortServerErrorRecovers() throws Exception {
-        assertRecovers(503, 3_000);
+    public void offlineThenOnlineRecovers() throws Exception {
+        // Nothing listens on the port for 3 s, so every connection is refused, then the server comes up.
+        int port;
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0)) {
+            port = probe.getLocalPort();
+        }
+        String run = UUID.randomUUID().toString();
+        byte[] body = "file-0".getBytes(StandardCharsets.UTF_8);
+        JSONArray manifest = new JSONArray().put(
+            new JSONObject()
+                .put("file_name", "file-0.js")
+                .put("file_hash", CryptoCipher.sha256Hex(body, 0, body.length))
+                .put("download_url", "http://127.0.0.1:" + port + "/" + run + "/file-0.js")
+        );
+        serve((path) -> 200);
+        AtomicBoolean online = new AtomicBoolean();
+        ManifestRetries.pause = (ms) -> {
+            if (now.addAndGet(ms) >= 3_000 && online.compareAndSet(false, true)) {
+                try {
+                    server.start(java.net.InetAddress.getByName("127.0.0.1"), port);
+                } catch (java.io.IOException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        };
+        File staging = run(manifest, false);
+        assertEquals("file-0", new String(Files.readAllBytes(new File(staging, "file-0.js").toPath()), StandardCharsets.UTF_8));
+        assertTrue("recovered at " + now.get(), now.get() <= 2.5 * 3_000 + 500);
     }
 
     @Test
-    public void permanentServerErrorStaysBounded() throws Exception {
-        // Each worker thread has its own time here: parallel waits overlap instead of adding up.
-        ThreadLocal<Long> threadTime = ThreadLocal.withInitial(() -> 0L);
-        AtomicLong longest = new AtomicLong();
-        ManifestRetries.clock = threadTime::get;
-        ManifestRetries.pause = (ms) -> {
-            threadTime.set(threadTime.get() + ms);
-            longest.accumulateAndGet(threadTime.get(), Math::max);
-        };
+    public void serverErrorKeepsTheQuickAttemptsOnly() throws Exception {
+        // HTTP errors are answers from the server: they never start the longer waits.
+        for (int status : new int[] { 500, 503, 504 }) {
+            requests.set(0);
+            now.set(0);
+            serve((path) -> now.get() < 3_000 ? status : 200);
+            assertFails(manifest(1), false);
+            assertEquals("status " + status, ManifestRetries.QUICK_ATTEMPTS, requests.get());
+            assertEquals("status " + status, 750, now.get());
+        }
+    }
+
+    @Test
+    public void deadServerGetsNoMoreRequestsThanBefore() throws Exception {
         serve((path) -> 503);
-
         assertFails(manifest(200), false);
+        int before = DownloadService.manifestMaxConcurrentFiles() * ManifestRetries.QUICK_ATTEMPTS;
+        assertTrue("requests " + requests.get(), requests.get() <= before);
+    }
 
-        int limit = DownloadService.manifestMaxConcurrentFiles() * ManifestRetries.MAX_ATTEMPTS;
-        assertTrue("requests " + requests.get(), requests.get() <= limit);
-        assertTrue("waited " + longest.get(), longest.get() <= 9_700);
+    @Test
+    public void deadNetworkCostsAtMostThreeProbes() throws Exception {
+        serve((path) -> DROP);
+        assertFails(manifest(1), false);
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS + ManifestRetries.MAX_PROBES, requests.get());
+        // 0.75 s of quick waits, then 1, 2 and 4 s with up to 25% jitter.
+        assertTrue("gave up at " + now.get(), now.get() >= 7_750 && now.get() <= 9_500);
+    }
+
+    @Test
+    public void deadNetworkWithManyFilesCostsAtMostThreeProbes() throws Exception {
+        serve((path) -> DROP);
+        assertFails(manifest(200), false);
+        int before = DownloadService.manifestMaxConcurrentFiles() * ManifestRetries.QUICK_ATTEMPTS;
+        assertTrue("requests " + requests.get(), requests.get() <= before + ManifestRetries.MAX_PROBES);
+    }
+
+    @Test
+    public void manyFilesRideOutADrop() throws Exception {
+        serve((path) -> now.get() < 3_000 ? DROP : 200);
+        File staging = run(manifest(40), false);
+        for (int i = 0; i < 40; i++) {
+            assertEquals(
+                "file-" + i,
+                new String(Files.readAllBytes(new File(staging, "file-" + i + ".js").toPath()), StandardCharsets.UTF_8)
+            );
+        }
+    }
+
+    @Test
+    public void serverErrorAfterADropEndsTheOutage() throws Exception {
+        serve((path) -> now.get() < 1_000 ? DROP : 503);
+        assertFails(manifest(1), false);
+        // Three quick tries in the drop, then the first probe gets a 503 and the download fails.
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS + 1, requests.get());
     }
 
     @Test
     public void workManagerRetryKeepsTheQuickAttemptsOnly() throws Exception {
-        serve((path) -> 503);
+        serve((path) -> DROP);
         assertFails(manifest(1), true);
         assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
     }
 
     @Test
-    public void slowTimeoutsAddOneAttemptAtMost() throws Exception {
+    public void slowTimeoutsAddOneProbeAtMost() throws Exception {
         // Every request hangs until a 20 s read timeout.
         serve((path) -> {
             now.addAndGet(20_000);
             return DROP;
         });
         assertFails(manifest(1), false);
-        // The first longer wait opens the window and the next timeout uses it up.
+        // The first probe wait opens the window and the next timeout uses it up.
         assertEquals(ManifestRetries.QUICK_ATTEMPTS + 1, requests.get());
     }
 
@@ -149,36 +214,36 @@ public class ManifestRetriesTest {
     }
 
     @Test(timeout = 20_000)
-    public void permanentErrorOfOneFileEndsTheWaitOfAnother() throws Exception {
-        CountDownLatch longWait = new CountDownLatch(1);
+    public void permanentErrorOfOneFileEndsTheProbeOfAnother() throws Exception {
+        CountDownLatch probing = new CountDownLatch(1);
         ManifestRetries.pause = (ms) -> {
-            // Past the two quick waits: the file is riding out the outage.
+            // Past the two quick waits: the file probes the outage.
             if (now.addAndGet(ms) > 1_000) {
-                longWait.countDown();
+                probing.countDown();
                 Thread.sleep(ms);
             }
         };
         serve((path) -> {
-            if (!path.endsWith("/file-1.js")) return 503;
-            longWait.await(10, TimeUnit.SECONDS);
+            if (!path.endsWith("/file-1.js")) return DROP;
+            probing.await(10, TimeUnit.SECONDS);
             return 404;
         });
 
         assertFails(manifest(2), false);
 
-        assertEquals(0, longWait.getCount());
+        assertEquals(0, probing.getCount());
         assertTrue("requests " + requests.get(), requests.get() <= 1 + ManifestRetries.QUICK_ATTEMPTS + 1);
     }
 
     @Test
-    public void stopDuringAWaitEndsItWithinOneStep() throws Exception {
+    public void stopDuringAProbeWaitEndsItWithinOneStep() throws Exception {
         AtomicInteger pausesAfterStop = new AtomicInteger();
         ManifestRetries.pause = (ms) -> {
             assertTrue(ms <= 50);
             if (stopped.get()) pausesAfterStop.incrementAndGet();
             if (now.addAndGet(ms) > 1_000) stopped.set(true);
         };
-        serve((path) -> 503);
+        serve((path) -> DROP);
 
         assertFails(manifest(1), false);
 
@@ -187,59 +252,61 @@ public class ManifestRetriesTest {
         assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
     }
 
-    @Test
-    public void flappingFilesShareOneWindow() throws Exception {
-        ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false);
-        long longWaits = 0;
-        for (int file = 0; file < 500; file++) {
-            // The quick attempts never depend on the window.
-            assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
-            long start = now.get();
-            for (int attempt = ManifestRetries.QUICK_ATTEMPTS; retries.await(attempt, () -> false); attempt++);
-            longWaits += now.get() - start;
-        }
-        assertTrue("waited " + longWaits, longWaits >= 7_000 && longWaits <= ManifestRetries.LONG_WAIT_WINDOW_MS);
-    }
-
-    @Test(timeout = 60_000)
-    public void filesThatFinishDuringALongWaitDoNotExtendTheWindow() throws Exception {
-        // File 0 always fails, 4.2 s per request. In each of its two long waits another file is saved.
-        AtomicInteger flakyRequests = new AtomicInteger();
-        AtomicInteger seen = new AtomicInteger();
-        AtomicInteger overlaps = new AtomicInteger();
-        CountDownLatch[] open = { new CountDownLatch(1), new CountDownLatch(1) };
+    @Test(timeout = 20_000)
+    public void filesWaitForTheProbeWithoutRequests() throws Exception {
+        ManifestRetries retries = new ManifestRetries(true, () -> false, () -> false);
+        AtomicBoolean answered = new AtomicBoolean();
         ManifestRetries.pause = (ms) -> {
             now.addAndGet(ms);
-            int request = flakyRequests.get();
-            int other = request - ManifestRetries.QUICK_ATTEMPTS;
-            if (other < 0 || other >= open.length || seen.getAndSet(request) == request) return;
-            // Drop progress from before this wait.
-            progress.drainPermits();
-            open[other].countDown();
-            // Progress is reported after the worker is done with its file.
-            if (progress.tryAcquire(10, TimeUnit.SECONDS)) overlaps.incrementAndGet();
+            Thread.sleep(1);
         };
-        serve((path) -> {
-            if (!path.endsWith("/file-0.js")) {
-                open[path.endsWith("/file-1.js") ? 0 : 1].await(10, TimeUnit.SECONDS);
-                return 200;
+        // This thread used its quick tries on a drop and becomes the probe.
+        assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+        assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+        CountDownLatch holding = new CountDownLatch(1);
+        AtomicBoolean releasedEarly = new AtomicBoolean();
+        Thread other = new Thread(() -> {
+            try {
+                // Another file that also used its quick tries waits for the probe.
+                assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+                holding.countDown();
+                assertTrue(retries.beforeRequest(() -> false));
+                if (!answered.get()) releasedEarly.set(true);
+            } catch (Exception e) {
+                releasedEarly.set(true);
             }
-            flakyRequests.incrementAndGet();
-            now.addAndGet(4_200);
-            return 503;
         });
-
-        assertFails(manifest(1 + open.length), false);
-
-        assertEquals("files saved during a long wait", open.length, overlaps.get());
-        // The window opened after request 3 has no room for the 4 s wait after request 5.
-        assertEquals(5, flakyRequests.get());
+        other.start();
+        assertTrue(holding.await(5, TimeUnit.SECONDS));
+        Thread.sleep(100);
+        assertTrue(other.isAlive());
+        assertTrue(retries.beforeRequest(() -> false));
+        answered.set(true);
+        retries.succeeded();
+        other.join(5_000);
+        assertFalse(other.isAlive());
+        assertFalse(releasedEarly.get());
     }
 
     @Test
-    public void clockJumpDuringALongWaitSendsNoMoreRequests() throws Exception {
+    public void probesAreSharedByAllFiles() throws Exception {
+        ManifestRetries retries = new ManifestRetries(true, () -> false, () -> false);
+        int probes = 0;
+        for (int file = 0; file < 50; file++) {
+            assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+            // Each file probes, gets an answer, and fails again in a new drop.
+            if (!retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false)) break;
+            assertTrue(retries.beforeRequest(() -> false));
+            retries.succeeded();
+            probes++;
+        }
+        assertEquals(ManifestRetries.MAX_PROBES, probes);
+    }
+
+    @Test
+    public void clockJumpDuringAProbeWaitSendsNoMoreRequests() throws Exception {
         ManifestRetries.pause = (ms) -> now.addAndGet(requests.get() == ManifestRetries.QUICK_ATTEMPTS ? 20_000 : ms);
-        serve((path) -> 503);
+        serve((path) -> DROP);
         assertFails(manifest(1), false);
         assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
     }
@@ -247,10 +314,10 @@ public class ManifestRetriesTest {
     @Test
     public void clockJumpKeepsTheQuickWaits() throws Exception {
         ManifestRetries.pause = (ms) -> now.addAndGet(20_000);
-        ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false);
-        assertTrue(retries.await(1, () -> false));
-        assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS, () -> false));
-        assertTrue(retries.await(2, () -> false));
+        ManifestRetries retries = new ManifestRetries(true, () -> false, () -> false);
+        assertTrue(retries.await(1, true, true, () -> false));
+        assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+        assertTrue(new ManifestRetries(true, () -> false, () -> false).await(2, true, true, () -> false));
     }
 
     @Test
@@ -261,7 +328,7 @@ public class ManifestRetriesTest {
             // Only the last pause of a wait is shorter than a full step.
             if (requests.get() == ManifestRetries.QUICK_ATTEMPTS && ms < 50) otherFailed.set(true);
         };
-        serve((path) -> 503);
+        serve((path) -> DROP);
         Method downloadFile = Arrays.stream(DownloadService.class.getDeclaredMethods())
             .filter((method) -> method.getName().equals("downloadAndVerify"))
             .filter((method) -> Arrays.asList(method.getParameterTypes()).contains(ManifestRetries.class))
@@ -278,7 +345,7 @@ public class ManifestRetriesTest {
         // A wait without a shorter last pause (1 in 50) cannot be recognised: try again.
         for (int run = 0; run < 10 && !otherFailed.get(); run++) {
             requests.set(0);
-            ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, otherFailed::get, () -> false);
+            ManifestRetries retries = new ManifestRetries(true, otherFailed::get, () -> false);
             File target = new File(context.getFilesDir(), "last-pause.js");
             String url = server.url("/file-0.js").toString();
             BooleanSupplier running = () -> false;
@@ -297,7 +364,7 @@ public class ManifestRetriesTest {
             now.addAndGet(ms);
             if (requests.get() == ManifestRetries.QUICK_ATTEMPTS && ms < 50) stopped.set(true);
         };
-        serve((path) -> 503);
+        serve((path) -> DROP);
         for (int run = 0; run < 10 && !stopped.get(); run++) {
             requests.set(0);
             assertFails(manifest(1), false);
@@ -307,33 +374,39 @@ public class ManifestRetriesTest {
     }
 
     @Test
-    public void launchThatJoinsDuringALongWaitEndsItWithinOneStep() throws Exception {
-        for (int attempt = ManifestRetries.QUICK_ATTEMPTS; attempt < ManifestRetries.MAX_ATTEMPTS; attempt++) {
+    public void launchThatJoinsDuringAProbeWaitEndsItWithinOneStep() throws Exception {
+        for (int probe = 0; probe < ManifestRetries.MAX_PROBES; probe++) {
             // First step, mid wait, and the last full step of the shortest wait.
-            for (long joinsAfter : new long[] { 1, 500, (250L << (attempt - 1)) - 1 }) {
+            for (long joinsAfter : new long[] { 1, 500, (1_000L << probe) - 1 }) {
+                AtomicBoolean launch = new AtomicBoolean();
+                ManifestRetries joining = new ManifestRetries(true, () -> false, launch::get);
+                // Use up the earlier probes of this download.
+                for (int used = 0; used < probe; used++) {
+                    assertTrue(joining.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+                    joining.succeeded();
+                }
                 long start = now.get();
-                ManifestRetries retries = new ManifestRetries(
-                    ManifestRetries.MAX_ATTEMPTS,
-                    () -> false,
-                    () -> now.get() >= start + joinsAfter
-                );
-                assertFalse(retries.await(attempt, () -> false));
+                ManifestRetries.pause = (ms) -> {
+                    if (now.addAndGet(ms) >= start + joinsAfter) launch.set(true);
+                };
+                assertFalse(joining.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
                 long waited = now.get() - start;
                 assertTrue("joined after " + joinsAfter + ", waited " + waited, waited >= joinsAfter && waited < joinsAfter + 50);
+                ManifestRetries.pause = now::addAndGet;
             }
         }
     }
 
     @Test
-    public void launchThatJoinsDuringALongWaitSendsNoMoreRequests() throws Exception {
+    public void launchThatJoinsDuringAProbeWaitSendsNoMoreRequests() throws Exception {
         AtomicBoolean launch = new AtomicBoolean();
         AtomicInteger pausesAfterJoin = new AtomicInteger();
         ManifestRetries.pause = (ms) -> {
             if (launch.get()) pausesAfterJoin.incrementAndGet();
-            // Past the two quick waits: the file is riding out the outage.
+            // Past the two quick waits: the file probes the outage.
             if (now.addAndGet(ms) > 1_000) launch.set(true);
         };
-        serve((path) -> 503);
+        serve((path) -> DROP);
         withPlugin((plugin) -> {
             when(plugin.isLaunchWaitingForUpdate()).thenAnswer((call) -> launch.get());
             assertFails(manifest(1), false);
@@ -344,35 +417,43 @@ public class ManifestRetriesTest {
     }
 
     @Test
-    public void quickWaitsNeverReadTheLaunch() throws Exception {
+    public void quickWaitsAndServerErrorsNeverReadTheLaunch() throws Exception {
         ManifestRetries retries = new ManifestRetries(
-            ManifestRetries.MAX_ATTEMPTS,
+            true,
             () -> false,
             () -> {
-                throw new AssertionError("read during a quick wait");
+                throw new AssertionError("launch read outside an outage");
             }
         );
         assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+        assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, false, () -> false));
+        assertTrue(retries.beforeRequest(() -> false));
     }
 
     @Test
-    public void waitsWithoutALaunchKeepTheirLength() throws Exception {
-        ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false);
-        for (int attempt = 1; attempt < ManifestRetries.MAX_ATTEMPTS; attempt++) {
+    public void quickWaitsKeepTheirLengthAndProbesDouble() throws Exception {
+        ManifestRetries retries = new ManifestRetries(true, () -> false, () -> false);
+        for (int attempt = 1; attempt < ManifestRetries.QUICK_ATTEMPTS; attempt++) {
             long start = now.get();
-            assertTrue(retries.await(attempt, () -> false));
-            long base = 250L << (attempt - 1);
-            long waited = now.get() - start;
-            assertTrue("attempt " + attempt + " waited " + waited, waited >= base && waited <= base + base / 4);
+            assertTrue(retries.await(attempt, true, true, () -> false));
+            // Exactly the waits from before this change, without jitter.
+            assertEquals(250L * attempt, now.get() - start);
         }
-        assertFalse(retries.await(ManifestRetries.MAX_ATTEMPTS, () -> false));
+        for (int probe = 0; probe < ManifestRetries.MAX_PROBES; probe++) {
+            long start = now.get();
+            assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS + probe, true, true, () -> false));
+            long base = 1_000L << probe;
+            long waited = now.get() - start;
+            assertTrue("probe " + probe + " waited " + waited, waited >= base && waited <= base + base / 4);
+        }
+        assertFalse(retries.await(ManifestRetries.MAX_ATTEMPTS, true, true, () -> false));
     }
 
     @Test
     public void waitingLaunchKeepsTheQuickAttemptsOnlyAndIsNeverChanged() throws Exception {
         withPlugin((plugin) -> {
             when(plugin.isLaunchWaitingForUpdate()).thenReturn(true);
-            serve((path) -> 503);
+            serve((path) -> DROP);
             assertFails(manifest(1), false);
             assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
             verify(plugin, times(1)).isLaunchWaitingForUpdate();
@@ -407,10 +488,10 @@ public class ManifestRetriesTest {
         }
     }
 
-    /** Fails tries 1..n of one file in a row; false once the policy gives up. */
+    /** Fails tries 1..n of one file in a row on a drop; false once the policy gives up. */
     private static boolean fails(ManifestRetries retries, int tries) throws Exception {
         for (int attempt = 1; attempt <= tries; attempt++) {
-            if (!retries.await(attempt, () -> false)) return false;
+            if (!retries.await(attempt, true, true, () -> false)) return false;
         }
         return true;
     }

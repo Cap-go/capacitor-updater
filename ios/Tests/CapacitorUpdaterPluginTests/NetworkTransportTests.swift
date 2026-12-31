@@ -886,9 +886,9 @@ final class NetworkTransportTests: XCTestCase {
             if initialConnectionLosses > 0 {
                 XCTAssertEqual(updater.failedTransportAttempts, initialConnectionLosses)
             }
-            let expectedAttempts = status == 503 ? ManifestRetries.maxAttempts : 1 + updater.failedTransportAttempts
+            let expectedAttempts = status == 503 ? ManifestRetries.quickAttempts : 1 + updater.failedTransportAttempts
             XCTAssertEqual(updater.downloadAttempts, expectedAttempts, "HTTP status \(status)")
-            XCTAssertLessThanOrEqual(updater.downloadAttempts, ManifestRetries.maxAttempts, "HTTP status \(status)")
+            XCTAssertLessThanOrEqual(updater.downloadAttempts, ManifestRetries.quickAttempts, "HTTP status \(status)")
         }
     }
 
@@ -897,11 +897,11 @@ final class NetworkTransportTests: XCTestCase {
         private let lock = NSLock()
         private var time: TimeInterval = 0
         private var requestCount = 0
-        /// Status of one request from its file name and the virtual time; nil is a lost connection.
+        /// Status of one request from its file name and the virtual time; nil is a request without an answer.
         var status: (String, TimeInterval) -> Int? = { _, _ in 200 }
+        /// The error of a request without an answer.
+        var dropCode: URLError.Code = .networkConnectionLost
         var onPause: (TimeInterval) -> Void = { _ in /* Nothing to observe by default. */ }
-        /// Called after a file was saved.
-        var onProgress: () -> Void = { /* Nothing to observe by default. */ }
 
         var now: TimeInterval {
             lock.lock()
@@ -923,10 +923,6 @@ final class NetworkTransportTests: XCTestCase {
 
         func useVirtualTime() {
             manifestRetryClock = { [weak self] in self?.now ?? 0 }
-            notifyDownloadRaw = { [weak self] _, percent, _, _ in
-                // The start (0) and end (100) events are not file progress, and the start event can arrive late.
-                if percent > 0 && percent < 100 { self?.onProgress() }
-            }
             manifestRetryPause = { [weak self] seconds in
                 self?.advance(seconds)
                 self?.onPause(seconds)
@@ -943,7 +939,7 @@ final class NetworkTransportTests: XCTestCase {
             guard let url = request.url, let status = status(url.lastPathComponent, now) else {
                 return DownloadRequestResult(
                     fileURL: nil, response: nil,
-                    error: NetworkError.sessionTaskFailed(URLError(.networkConnectionLost)), timedOut: false
+                    error: NetworkError.sessionTaskFailed(URLError(dropCode)), timedOut: false
                 )
             }
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)
@@ -982,48 +978,93 @@ final class NetworkTransportTests: XCTestCase {
         try body(updater) { try updater.downloadManifest(manifest: manifest, version: version, sessionKey: "") }
     }
 
-    func testManifestRidesOutShortOutages() throws {
-        for (failure, seconds) in [(nil, 1.0), (nil, 5.0), (503, 3.0)] as [(Int?, TimeInterval)] {
+    private func makeRetries(
+        now: @escaping () -> TimeInterval = { 0 }, pause: @escaping (TimeInterval) -> Void = { _ in /* No real waiting. */ },
+        launchWaiting: @escaping () -> Bool = { false }
+    ) -> ManifestRetries {
+        ManifestRetries(clock: now, pause: pause, shouldStop: { false }, launchWaiting: launchWaiting)
+    }
+
+    func testManifestRidesOutShortDropsAndOffline() throws {
+        for (code, seconds) in [(URLError.Code.networkConnectionLost, 1.0), (.networkConnectionLost, 5.0), (.timedOut, 3.0),
+                                (.notConnectedToInternet, 3.0), (.cannotConnectToHost, 3.0)] {
             try withOutageUpdater(files: 1) { updater, download in
-                updater.status = { _, now in now < seconds ? failure : 200 }
+                updater.dropCode = code
+                updater.status = { _, now in now < seconds ? nil : 200 }
                 let installed = try download()
                 XCTAssertEqual(installed.getStatus(), BundleStatus.PENDING.storedValue)
                 // Doubling waits: the next try comes at most about one outage length after the network is back.
-                XCTAssertLessThanOrEqual(updater.now, 2.5 * seconds + 0.5)
+                XCTAssertLessThanOrEqual(updater.now, 2.5 * seconds + 0.5, "\(code)")
             }
         }
     }
 
-    func testManifestPermanentOutageStaysBounded() throws {
-        try withOutageUpdater(files: 200) { updater, download in
-            // Parallel waits overlap instead of adding up: keep one clock per worker thread.
-            let key = "manifest-outage-thread-time-\(UUID().uuidString)"
-            let lock = NSLock()
-            var longest: TimeInterval = 0
-            updater.manifestRetryClock = { Thread.current.threadDictionary[key] as? TimeInterval ?? 0 }
-            updater.manifestRetryPause = { seconds in
-                let time = (Thread.current.threadDictionary[key] as? TimeInterval ?? 0) + seconds
-                Thread.current.threadDictionary[key] = time
-                lock.lock()
-                longest = max(longest, time)
-                lock.unlock()
+    func testManifestManyFilesRideOutADrop() throws {
+        try withOutageUpdater(files: 40) { updater, download in
+            updater.status = { _, now in now < 3 ? nil : 200 }
+            XCTAssertEqual(try download().getStatus(), BundleStatus.PENDING.storedValue)
+        }
+    }
+
+    func testManifestServerErrorKeepsTheQuickAttemptsOnly() throws {
+        // HTTP errors are answers from the server: they never start the longer waits.
+        for status in [500, 503, 504, 408] {
+            try withOutageUpdater(files: 1) { updater, download in
+                updater.status = { _, now in now < 3 ? status : 200 }
+                XCTAssertThrowsError(try download())
+                XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts, "HTTP status \(status)")
+                XCTAssertEqual(updater.now, 0.75, accuracy: 0.001, "HTTP status \(status)")
             }
+        }
+    }
+
+    func testManifestDeadServerGetsNoMoreRequestsThanBefore() throws {
+        try withOutageUpdater(files: 200) { updater, download in
             updater.status = { _, _ in 503 }
             XCTAssertThrowsError(try download())
-            XCTAssertLessThanOrEqual(updater.requests, 32 * ManifestRetries.maxAttempts)
-            XCTAssertLessThanOrEqual(longest, 9.7)
+            XCTAssertLessThanOrEqual(updater.requests, CapgoUpdater.manifestMaxConcurrentFiles * ManifestRetries.quickAttempts)
         }
     }
 
-    func testManifestSlowTimeoutsAddOneAttemptAtMost() throws {
+    func testManifestDeadNetworkCostsAtMostThreeProbes() throws {
+        try withOutageUpdater(files: 1) { updater, download in
+            updater.status = { _, _ in nil }
+            XCTAssertThrowsError(try download())
+            XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts + ManifestRetries.maxProbes)
+            // 0.75 s of quick waits, then 1, 2 and 4 s with up to 25% jitter.
+            XCTAssertGreaterThanOrEqual(updater.now, 7.74)
+            XCTAssertLessThanOrEqual(updater.now, 9.5)
+        }
+    }
+
+    func testManifestDeadNetworkWithManyFilesCostsAtMostThreeProbes() throws {
+        try withOutageUpdater(files: 200) { updater, download in
+            updater.status = { _, _ in nil }
+            XCTAssertThrowsError(try download())
+            let before = CapgoUpdater.manifestMaxConcurrentFiles * ManifestRetries.quickAttempts
+            XCTAssertLessThanOrEqual(updater.requests, before + ManifestRetries.maxProbes)
+        }
+    }
+
+    func testManifestServerErrorAfterADropEndsTheOutage() throws {
+        try withOutageUpdater(files: 1) { updater, download in
+            updater.status = { _, now in now < 1 ? nil : 503 }
+            XCTAssertThrowsError(try download())
+            // Three quick tries in the drop, then the first probe gets a 503 and the download fails.
+            XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts + 1)
+        }
+    }
+
+    func testManifestSlowTimeoutsAddOneProbeAtMost() throws {
         try withOutageUpdater(files: 1) { updater, download in
             // Every request hangs until a 20 s timeout.
+            updater.dropCode = .timedOut
             updater.status = { [weak updater] _, _ in
                 updater?.advance(20)
                 return nil
             }
             XCTAssertThrowsError(try download())
-            // The first longer wait opens the window and the next timeout uses it up.
+            // The first probe wait opens the window and the next timeout uses it up.
             XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts + 1)
         }
     }
@@ -1039,20 +1080,20 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
-    func testManifestPermanentErrorOfOneFileEndsTheWaitOfAnother() throws {
+    func testManifestPermanentErrorOfOneFileEndsTheProbeOfAnother() throws {
         try withOutageUpdater(files: 2) { updater, download in
-            let longWait = DispatchSemaphore(value: 0)
+            let probing = DispatchSemaphore(value: 0)
             updater.onPause = { [weak updater] seconds in
                 guard let updater else { return }
-                // Past the two quick waits: the file is riding out the outage.
+                // Past the two quick waits: the file probes the outage.
                 if updater.now > 1 {
-                    longWait.signal()
+                    probing.signal()
                     Thread.sleep(forTimeInterval: seconds)
                 }
             }
             updater.status = { file, _ in
-                guard file == "file-1.js" else { return 503 }
-                XCTAssertEqual(longWait.wait(timeout: .now() + 10), .success)
+                guard file == "file-1.js" else { return nil }
+                XCTAssertEqual(probing.wait(timeout: .now() + 10), .success)
                 return 404
             }
             XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 404) }
@@ -1060,7 +1101,7 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
-    func testManifestWaitEndsWithinOneStepOfShutdown() throws {
+    func testManifestProbeWaitEndsWithinOneStepOfShutdown() throws {
         try withOutageUpdater(files: 1) { updater, download in
             var pausesAfterShutdown = 0
             var isShutDown = false
@@ -1073,7 +1114,7 @@ final class NetworkTransportTests: XCTestCase {
                     updater.shutdown()
                 }
             }
-            updater.status = { _, _ in 503 }
+            updater.status = { _, _ in nil }
             XCTAssertThrowsError(try download())
             XCTAssertTrue(isShutDown)
             XCTAssertEqual(pausesAfterShutdown, 0)
@@ -1088,29 +1129,35 @@ final class NetworkTransportTests: XCTestCase {
                 asked += 1
                 return true
             }
-            updater.status = { _, _ in 503 }
+            updater.status = { _, _ in nil }
             XCTAssertThrowsError(try download())
             XCTAssertEqual(asked, 1)
             XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts)
         }
     }
 
-    func testManifestLaunchThatJoinsDuringALongWaitEndsItWithinOneStep() {
-        for attempt in ManifestRetries.quickAttempts..<ManifestRetries.maxAttempts {
+    func testManifestLaunchThatJoinsDuringAProbeWaitEndsItWithinOneStep() {
+        for probe in 0..<ManifestRetries.maxProbes {
             // First step, mid wait, and the last full step of the shortest wait.
-            for joinsAfter in [0.001, 0.5, 0.25 * pow(2, Double(attempt - 1)) - 0.001] {
+            for joinsAfter in [0.001, 0.5, pow(2, Double(probe)) - 0.001] {
                 var now: TimeInterval = 0
-                let retries = ManifestRetries(
-                    clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { now >= joinsAfter }
-                )
-                XCTAssertFalse(retries.wait(afterAttempt: attempt, cleanGetFallback: false))
-                XCTAssertGreaterThanOrEqual(now, joinsAfter)
-                XCTAssertLessThan(now, joinsAfter + 0.051)
+                var joinAt = TimeInterval.infinity
+                let retries = makeRetries(now: { now }, pause: { now += $0 }, launchWaiting: { now >= joinAt })
+                // Use up the earlier probes of this download.
+                for _ in 0..<probe {
+                    XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+                    retries.succeeded()
+                }
+                let start = now
+                joinAt = start + joinsAfter
+                XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+                XCTAssertGreaterThanOrEqual(now - start, joinsAfter - 0.0001)
+                XCTAssertLessThan(now - start, joinsAfter + 0.051)
             }
         }
     }
 
-    func testManifestLaunchThatJoinsDuringALongWaitSendsNoMoreRequests() throws {
+    func testManifestLaunchThatJoinsDuringAProbeWaitSendsNoMoreRequests() throws {
         try withOutageUpdater(files: 1) { updater, download in
             var isLaunchWaiting = false
             var pausesAfterJoin = 0
@@ -1118,10 +1165,10 @@ final class NetworkTransportTests: XCTestCase {
             updater.onPause = { [weak updater] _ in
                 guard let updater else { return }
                 if isLaunchWaiting { pausesAfterJoin += 1 }
-                // Past the two quick waits: the file is riding out the outage.
+                // Past the two quick waits: the file probes the outage.
                 if updater.now > 1 { isLaunchWaiting = true }
             }
-            updater.status = { _, _ in 503 }
+            updater.status = { _, _ in nil }
             XCTAssertThrowsError(try download())
             XCTAssertTrue(isLaunchWaiting)
             XCTAssertEqual(pausesAfterJoin, 0)
@@ -1129,107 +1176,94 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
-    func testManifestQuickWaitsNeverReadTheLaunch() {
+    func testManifestQuickWaitsAndServerErrorsNeverReadTheLaunch() {
         var asked = 0
-        let retries = ManifestRetries(
-            clock: { 0 }, pause: { _ in /* No real waiting in tests. */ }, shouldStop: { false },
-            launchWaiting: {
-                asked += 1
-                return true
-            }
-        )
+        let retries = makeRetries(launchWaiting: {
+            asked += 1
+            return true
+        })
         for attempt in 1..<ManifestRetries.quickAttempts {
-            XCTAssertTrue(retries.wait(afterAttempt: attempt, cleanGetFallback: false))
+            XCTAssertTrue(retries.wait(afterAttempt: attempt, retryable: true, networkDrop: true))
         }
-        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, cleanGetFallback: true))
+        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: false, cleanGetFallback: true))
+        XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: false))
+        XCTAssertTrue(retries.beforeRequest())
         XCTAssertEqual(asked, 0)
     }
 
-    func testManifestWaitsWithoutALaunchKeepTheirLength() {
+    func testManifestQuickWaitsKeepTheirLengthAndProbesDouble() {
         var now: TimeInterval = 0
-        let retries = ManifestRetries(clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { false })
-        for attempt in 1..<ManifestRetries.maxAttempts {
+        let retries = makeRetries(now: { now }, pause: { now += $0 })
+        for attempt in 1..<ManifestRetries.quickAttempts {
             let start = now
-            XCTAssertTrue(retries.wait(afterAttempt: attempt, cleanGetFallback: false))
-            let base = 0.25 * pow(2, Double(attempt - 1))
+            XCTAssertTrue(retries.wait(afterAttempt: attempt, retryable: true, networkDrop: true))
+            // Exactly the waits from before this change, without jitter.
+            XCTAssertEqual(now - start, 0.25 * Double(attempt), accuracy: 0.0001)
+        }
+        for probe in 0..<ManifestRetries.maxProbes {
+            let start = now
+            XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts + probe, retryable: true, networkDrop: true))
+            let base = pow(2, Double(probe))
             XCTAssertGreaterThanOrEqual(now - start, base - 0.001)
-            XCTAssertLessThanOrEqual(now - start, base * 1.25 + 0.001)
+            XCTAssertLessThanOrEqual(now - start, base * 1.25 + 0.051)
         }
-        XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.maxAttempts, cleanGetFallback: false))
+        XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.maxAttempts, retryable: true, networkDrop: true))
     }
 
-    func testManifestFlappingFilesShareOneWindow() {
-        var now: TimeInterval = 0
-        let retries = ManifestRetries(clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { false })
-        var longWaits: TimeInterval = 0
-        for _ in 0..<500 {
-            // The quick attempts never depend on the window.
+    func testManifestFilesWaitForTheProbeWithoutRequests() {
+        let retries = makeRetries(pause: { _ in Thread.sleep(forTimeInterval: 0.001) })
+        // This thread used its quick tries on a drop and becomes the probe.
+        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+        let holding = DispatchSemaphore(value: 0)
+        let released = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var answered = false
+        var releasedEarly = false
+        DispatchQueue.global().async {
+            // Another file that also used its quick tries waits for the probe.
+            XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+            holding.signal()
+            XCTAssertTrue(retries.beforeRequest())
+            lock.lock()
+            releasedEarly = !answered
+            lock.unlock()
+            released.signal()
+        }
+        XCTAssertEqual(holding.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(released.wait(timeout: .now() + 0.1), .timedOut)
+        XCTAssertTrue(retries.beforeRequest())
+        lock.lock()
+        answered = true
+        lock.unlock()
+        retries.succeeded()
+        XCTAssertEqual(released.wait(timeout: .now() + 5), .success)
+        lock.lock()
+        XCTAssertFalse(releasedEarly)
+        lock.unlock()
+    }
+
+    func testManifestProbesAreSharedByAllFiles() {
+        let retries = makeRetries()
+        var probes = 0
+        for _ in 0..<50 {
             for attempt in 1..<ManifestRetries.quickAttempts {
-                XCTAssertTrue(retries.wait(afterAttempt: attempt, cleanGetFallback: false))
+                XCTAssertTrue(retries.wait(afterAttempt: attempt, retryable: true, networkDrop: true))
             }
-            let start = now
-            var attempt = ManifestRetries.quickAttempts
-            while retries.wait(afterAttempt: attempt, cleanGetFallback: false) { attempt += 1 }
-            longWaits += now - start
+            // Each file probes, gets an answer, and fails again in a new drop.
+            guard retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true) else { break }
+            XCTAssertTrue(retries.beforeRequest())
+            retries.succeeded()
+            probes += 1
         }
-        XCTAssertGreaterThanOrEqual(longWaits, 6.99)
-        XCTAssertLessThanOrEqual(longWaits, ManifestRetries.longWaitWindow + 0.05)
-        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.maxAttempts, cleanGetFallback: true))
+        XCTAssertEqual(probes, ManifestRetries.maxProbes)
     }
 
-    func testManifestFilesThatFinishDuringALongWaitDoNotExtendTheWindow() throws {
-        // File 0 always fails, 4.2 s per request. In each of its two long waits another file is saved.
-        let others = 2
-        try withOutageUpdater(files: 1 + others) { updater, download in
-            let open = (0..<others).map { _ in DispatchSemaphore(value: 0) }
-            let saved = DispatchSemaphore(value: 0)
-            let lock = NSLock()
-            var flakyRequests = 0
-            var seen = 0
-            var overlaps = 0
-            // Progress is reported after the worker is done with its file.
-            updater.onProgress = { saved.signal() }
-            updater.onPause = { _ in
-                lock.lock()
-                let other = flakyRequests - ManifestRetries.quickAttempts
-                let isFirstPause = seen != flakyRequests
-                seen = flakyRequests
-                lock.unlock()
-                guard isFirstPause, open.indices.contains(other) else { return }
-                while saved.wait(timeout: .now()) == .success { /* Drop progress from before this wait. */ }
-                open[other].signal()
-                if saved.wait(timeout: .now() + 10) == .success { overlaps += 1 }
-            }
-            updater.status = { [weak updater] file, _ in
-                guard file == "file-0.js" else {
-                    _ = open[file == "file-1.js" ? 0 : 1].wait(timeout: .now() + 10)
-                    return 200
-                }
-                lock.lock()
-                flakyRequests += 1
-                lock.unlock()
-                updater?.advance(4.2)
-                return 503
-            }
-            // Progress arrives on the main queue, so the download runs beside it.
-            let finished = expectation(description: "download failed")
-            DispatchQueue.global(qos: .userInitiated).async {
-                XCTAssertNil(try? download())
-                finished.fulfill()
-            }
-            wait(for: [finished], timeout: 30)
-            XCTAssertEqual(overlaps, others, "files saved during a long wait")
-            // The window opened after request 3 has no room for the 4 s wait after request 5.
-            XCTAssertEqual(flakyRequests, 5)
-        }
-    }
-
-    func testManifestClockJumpDuringALongWaitSendsNoMoreRequests() throws {
+    func testManifestClockJumpDuringAProbeWaitSendsNoMoreRequests() throws {
         try withOutageUpdater(files: 1) { updater, download in
             updater.onPause = { [weak updater] _ in
                 if updater?.requests == ManifestRetries.quickAttempts { updater?.advance(20) }
             }
-            updater.status = { _, _ in 503 }
+            updater.status = { _, _ in nil }
             XCTAssertThrowsError(try download())
             XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts)
         }
@@ -1237,11 +1271,12 @@ final class NetworkTransportTests: XCTestCase {
 
     func testManifestClockJumpKeepsQuickWaitsAndTheCleanGetFallback() {
         var now: TimeInterval = 0
-        let retries = ManifestRetries(clock: { now }, pause: { _ in now += 20 }, shouldStop: { false }, launchWaiting: { false })
-        XCTAssertTrue(retries.wait(afterAttempt: 1, cleanGetFallback: false))
-        XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.quickAttempts, cleanGetFallback: false))
-        XCTAssertTrue(retries.wait(afterAttempt: 2, cleanGetFallback: false))
-        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, cleanGetFallback: true))
+        let retries = makeRetries(now: { now }, pause: { _ in now += 20 })
+        XCTAssertTrue(retries.wait(afterAttempt: 1, retryable: true, networkDrop: true))
+        XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+        let fresh = makeRetries(now: { now }, pause: { _ in now += 20 })
+        XCTAssertTrue(fresh.wait(afterAttempt: 2, retryable: true, networkDrop: true))
+        XCTAssertTrue(fresh.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: false, cleanGetFallback: true))
     }
 
     func testManifestShutdownInTheLastPauseSendsNoMoreRequests() throws {
@@ -1253,7 +1288,7 @@ final class NetworkTransportTests: XCTestCase {
                 isShutDown = true
                 updater.shutdown()
             }
-            updater.status = { _, _ in 503 }
+            updater.status = { _, _ in nil }
             XCTAssertThrowsError(try download())
             XCTAssertTrue(isShutDown)
             XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts)
