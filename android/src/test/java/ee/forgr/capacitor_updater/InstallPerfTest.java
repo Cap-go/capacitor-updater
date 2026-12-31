@@ -752,9 +752,8 @@ public class InstallPerfTest {
         // Cut off the central directory: only complete local entries remain, as after an interrupted transfer.
         File truncated = new File(perfTestRoot, "truncated.zip");
         Files.write(truncated.toPath(), Arrays.copyOf(whole, whole.length - 512));
-        org.junit.Assert.assertThrows(
-            java.util.zip.ZipException.class,
-            () -> ParallelZip.extract(lowRam, truncated, target, 4096, 0, 0, () -> false, (ignored) -> {})
+        org.junit.Assert.assertThrows(java.util.zip.ZipException.class, () ->
+            ParallelZip.extract(lowRam, truncated, target, 4096, 0, 0, () -> false, (ignored) -> {})
         );
         org.junit.Assert.assertFalse(target.exists());
     }
