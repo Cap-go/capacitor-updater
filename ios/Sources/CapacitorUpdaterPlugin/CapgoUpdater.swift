@@ -1360,10 +1360,10 @@ import UIKit
         let owner = CryptoCipher.shortPathKey(downloadId)
         let token = safePartialToken(fileName)
         if isSafeCacheHash(hash) && hash.count == 64 {
-            return cacheFolder.appendingPathComponent("partial_\(owner)_\(hash)_\(token).tmp")
+            return cacheFolder.appendingPathComponent("partial_\(owner)_\(hash)_\(token).tmp", isDirectory: false)
         }
         let digest = CryptoCipher.shortPathKey("\(hash)|\(fileName)")
-        return cacheFolder.appendingPathComponent("partial_\(owner)_\(digest)_\(token).tmp")
+        return cacheFolder.appendingPathComponent("partial_\(owner)_\(digest)_\(token).tmp", isDirectory: false)
     }
 
     private func removePartialManifestBundleDirectory(_ destFolder: URL) {
