@@ -27,14 +27,21 @@ final class CurrentBundleReuseTests: XCTestCase {
 
     private final class LowDiskUpdater: CapgoUpdater {
         var freeSpace: Int64?
-        var estimatedOnMainThread: [Bool] = []
+        var builtinFolder: URL?
+        var estimateCount = 0
+        var afterEstimate: () -> Void = {}
+
+        override func builtinFolderURL() -> URL {
+            builtinFolder ?? super.builtinFolderURL()
+        }
 
         override func availableDiskSpaceBytes(for path: String) throws -> Int64? {
             try freeSpace ?? super.availableDiskSpaceBytes(for: path)
         }
 
-        override func missingFilesDiskEstimate(manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval) -> Int64 {
-            estimatedOnMainThread.append(Thread.isMainThread)
+        override func missingFilesDiskEstimate(manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval) -> (missing: Int, bytes: Int64) {
+            estimateCount += 1
+            defer { afterEstimate() }
             return super.missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey, limit: limit)
         }
 
@@ -158,10 +165,54 @@ final class CurrentBundleReuseTests: XCTestCase {
         for index in 0..<200 { XCTAssertEqual(try read("\(index).js", in: target), salted("same \(index)")) }
     }
 
-    // MARK: - Low disk space
+    private func install(_ manifest: [ManifestEntry], beforeTransfer: (() throws -> Void)? = nil, onRequest: @escaping () -> Void = {}) throws -> URL {
+        let files = remote
+        let log = requests
+        server.respond { request in
+            log.add(request.path)
+            onRequest()
+            guard let body = files[request.path] else { return .init(status: 404, body: Data()) }
+            return .init(status: 200, body: body)
+        }
+        let bundle = try updater.downloadManifestWithTransferHook(
+            manifest: manifest, version: "2.0.0", sessionKey: "", link: nil, comment: nil, beforeTransfer: beforeTransfer
+        )
+        installed.append(bundle.getId())
+        return try updater.getBundleDirectory(id: bundle.getId())
+    }
 
+    /// Serves `content`; the installed bundle holds `installed` at the same path, or nothing when nil.
+    private func entry(_ name: String, _ content: String, installed: String?) throws -> ManifestEntry {
+        remote["/\(name)"] = Data(salted(content).utf8)
+        if let installed {
+            try write(installed, to: current.appendingPathComponent(name))
+        }
+        return ManifestEntry(file_name: name, file_hash: hash(content), download_url: server.baseURL.appendingPathComponent(name).absoluteString)
+    }
+
+    private func salted(_ content: String) -> String { content.isEmpty ? "" : "\(content) \(salt)" }
+
+    private func hash(_ content: String) -> String {
+        let value = CryptoCipher.sha256Hex(Data(salted(content).utf8))
+        hashes.insert(value)
+        return value
+    }
+
+    private func write(_ content: String, to file: URL) throws {
+        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(salted(content).utf8).write(to: file)
+    }
+
+    private func read(_ name: String, in root: URL) throws -> String {
+        try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+    }
+}
+
+// MARK: - Low disk space
+
+extension CurrentBundleReuseTests {
     /// 600 files count for 118 MiB when all of them are downloads. 110 MiB is above the 100 MiB floor.
-    private let lowSpace: Int64 = 110 * 1024 * 1024
+    private var lowSpace: Int64 { 110 * 1024 * 1024 }
 
     private func largeManifest(installed: Bool) throws -> [ManifestEntry] {
         var manifest = try (0..<599).map { try entry("\($0).js", "same \($0)", installed: installed ? "same \($0)" : nil) }
@@ -200,6 +251,8 @@ final class CurrentBundleReuseTests: XCTestCase {
         updater.freeSpace = 99 * 1024 * 1024
 
         assertRefusedForSpace([try entry("a.js", "same", installed: "same")])
+        assertRefusedForSpace(try largeManifest(installed: true))
+        XCTAssertEqual(updater.estimateCount, 0, "below the floor a count can only refuse: no file may be read")
     }
 
     func testLowDiskSpaceStillRejectsATamperedDownload() throws {
@@ -220,57 +273,90 @@ final class CurrentBundleReuseTests: XCTestCase {
         let manifest = try largeManifest(installed: true)
         updater.freeSpace = 120 * 1024 * 1024
         _ = try install(manifest)
-        XCTAssertEqual(updater.estimatedOnMainThread, [])
+        XCTAssertEqual(updater.estimateCount, 0)
     }
 
     func testFilesNotCheckedInTimeCountAsDownloads() throws {
         let manifest = try largeManifest(installed: true)
 
         XCTAssertEqual(
-            updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 0), CapgoUpdater.manifestDiskEstimate(fileCount: 600)
+            updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 0).bytes,
+            CapgoUpdater.manifestDiskEstimate(fileCount: 600)
         )
         XCTAssertEqual(
-            updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 60), CapgoUpdater.manifestDiskEstimate(fileCount: 1)
+            updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 60).bytes,
+            CapgoUpdater.manifestDiskEstimate(fileCount: 1)
         )
     }
 
-    private func install(_ manifest: [ManifestEntry], onRequest: @escaping () -> Void = {}) throws -> URL {
-        let files = remote
-        let log = requests
-        server.respond { request in
-            log.add(request.path)
-            onRequest()
-            guard let body = files[request.path] else { return .init(status: 404, body: Data()) }
-            return .init(status: 200, body: body)
+    /// 6 MiB, so 100 MiB + 2 x 6 MiB does not fit in `lowSpace`.
+    private func installWithLargeBuiltin(matching: Bool) throws {
+        let builtin = manager.temporaryDirectory.appendingPathComponent(salt)
+        defer { try? manager.removeItem(at: builtin) }
+        updater.builtinFolder = builtin
+        updater.freeSpace = lowSpace
+        let large = String(repeating: "x", count: 6 * 1024 * 1024)
+        try write(large, to: builtin.appendingPathComponent("large.js"))
+        var manifest = try largeManifest(installed: true)
+        if matching {
+            manifest.append(try entry("large.js", large, installed: nil))
+            assertRefusedForSpace(manifest)
+        } else {
+            manifest.append(try entry("large.js", "cached", installed: nil))
+            try write("cached", to: cache.appendingPathComponent("\(hash("cached"))_large.js"))
+            let target = try install(manifest)
+            XCTAssertEqual(requests.names, ["/index.html"])
+            XCTAssertEqual(try read("large.js", in: target), salted("cached"))
         }
-        let bundle = try updater.downloadManifest(manifest: manifest, version: "2.0.0", sessionKey: "")
-        installed.append(bundle.getId())
-        return try updater.getBundleDirectory(id: bundle.getId())
     }
 
-    /// Serves `content`; the installed bundle holds `installed` at the same path, or nothing when nil.
-    private func entry(_ name: String, _ content: String, installed: String?) throws -> ManifestEntry {
-        remote["/\(name)"] = Data(salted(content).utf8)
-        if let installed {
-            try write(installed, to: current.appendingPathComponent(name))
+    func testBuiltinFileShadowedByTheCacheIsNotCounted() throws {
+        try installWithLargeBuiltin(matching: false)
+    }
+
+    func testBuiltinFileThatWillBeCopiedIsCounted() throws {
+        try installWithLargeBuiltin(matching: true)
+    }
+
+    func testFilesLostAfterTheCountStopTheDownloadWithoutChargingARetry() throws {
+        let version = "2.0.0"
+        updater.freeSpace = lowSpace
+        let manifest = try largeManifest(installed: true)
+        let directory: URL = current
+        updater.afterEstimate = { try? FileManager.default.removeItem(at: directory) }
+        updater.resetIncompleteDownloadRetryCount(version: version)
+        updater.incrementIncompleteDownloadRetryCount(version: version)
+        updater.reserveIncompleteDownloadRetry(version: version)
+        defer { updater.resetIncompleteDownloadRetryCount(version: version) }
+        let bundles = Set(updater.list(raw: true).map { $0.getId() })
+        var folder: URL?
+
+        XCTAssertThrowsError(try install(manifest, beforeTransfer: {
+            XCTAssertTrue(self.updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: false))
+            XCTAssertEqual(self.updater.incompleteDownloadRetryCount(version: version), 2)
+            folder = try? self.updater.getBundleDirectory(id: self.updater.list(raw: true).first { !bundles.contains($0.getId()) }?.getId() ?? "")
+        })) { error in
+            guard case CustomError.insufficientDiskSpace = error else { return XCTFail("Expected insufficientDiskSpace, got \(error)") }
         }
-        return ManifestEntry(file_name: name, file_hash: hash(content), download_url: server.baseURL.appendingPathComponent(name).absoluteString)
+
+        XCTAssertEqual(updater.estimateCount, 2, "counted again once for the whole download")
+        XCTAssertLessThanOrEqual(requests.names.count, 1, "never more than the downloads that were admitted")
+        XCTAssertEqual(Set(updater.list(raw: true).map { $0.getId() }), bundles, "no bundle can be selected")
+        XCTAssertFalse(manager.fileExists(atPath: try XCTUnwrap(folder).path))
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 1)
+        XCTAssertTrue(updater.hasIncompleteDownloadRetryReservation(version: version))
     }
 
-    private func salted(_ content: String) -> String { content.isEmpty ? "" : "\(content) \(salt)" }
+    func testAFewFilesLostAfterTheCountAreDownloaded() throws {
+        updater.freeSpace = lowSpace
+        let manifest = try largeManifest(installed: true)
+        let lost = (0..<3).map { current.appendingPathComponent("\($0).js") }
+        updater.afterEstimate = { for file in lost { try? FileManager.default.removeItem(at: file) } }
 
-    private func hash(_ content: String) -> String {
-        let value = CryptoCipher.sha256Hex(Data(salted(content).utf8))
-        hashes.insert(value)
-        return value
-    }
+        let target = try install(manifest)
 
-    private func write(_ content: String, to file: URL) throws {
-        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(salted(content).utf8).write(to: file)
-    }
-
-    private func read(_ name: String, in root: URL) throws -> String {
-        try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+        XCTAssertEqual(requests.names, ["/0.js", "/1.js", "/2.js", "/index.html"])
+        XCTAssertEqual(updater.estimateCount, 2, "counted again once, not once per file")
+        XCTAssertEqual(try read("2.js", in: target), salted("same 2"))
     }
 }

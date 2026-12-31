@@ -1685,25 +1685,24 @@ import UIKit
 
     /// `manifestDiskEstimate` for the files that must be downloaded, plus the size of the builtin files, which are
     /// copied. Cached and installed files are hard links. Reads local files: call it off the main thread, without a lock.
-    func missingFilesDiskEstimate(manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval = missingFilesCountLimit) -> Int64 {
+    func missingFilesDiskEstimate(manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval = missingFilesCountLimit) -> (missing: Int, bytes: Int64) {
         let deadline = ProcessInfo.processInfo.systemUptime + limit
         let currentBundle = currentBundleRoot()
-        let builtinFolder = builtinFolderURL()
         var missing = 0
         var copiedBytes: Int64 = 0
         for entry in manifest {
             autoreleasepool {
                 guard ProcessInfo.processInfo.systemUptime < deadline,
-                      isManifestEntryAvailableLocally(entry: entry, sessionKey: sessionKey, currentBundle: currentBundle) else {
+                      isManifestEntryAvailableLocally(entry: entry, sessionKey: sessionKey, currentBundle: currentBundle, onBuiltinMatch: {
+                        copiedBytes += Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                      }) else {
                     missing += 1
                     return
                 }
-                let builtinFile = entry.file_name.flatMap { try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: $0) }
-                copiedBytes += Int64((try? builtinFile?.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             }
         }
         logger.info("Low disk space: \(missing) of \(manifest.count) files need a download")
-        return Self.manifestDiskEstimate(fileCount: missing) + copiedBytes
+        return (missing, Self.manifestDiskEstimate(fileCount: missing) + copiedBytes)
     }
 
     internal func availableDiskSpaceBytes(for path: String) throws -> Int64? {
@@ -2986,7 +2985,9 @@ import UIKit
         return verifyChecksum(file: temp, expectedHash: expectedHash) && Darwin.rename(temp.path, destination.path) == 0
     }
 
-    private func isManifestEntryAvailableLocally(entry: ManifestEntry, sessionKey: String, currentBundle: URL?) -> Bool {
+    private func isManifestEntryAvailableLocally(
+        entry: ManifestEntry, sessionKey: String, currentBundle: URL?, onBuiltinMatch: ((URL) -> Void)? = nil
+    ) -> Bool {
         guard let fileName = entry.file_name,
               let fileHash = resolveManifestFileHash(entry: entry, sessionKey: sessionKey) else {
             return false
@@ -3018,6 +3019,7 @@ import UIKit
         }
 
         if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
+            onBuiltinMatch?(builtinFilePath)
             return true
         }
 
@@ -3196,6 +3198,21 @@ import UIKit
             )
         }
         let errorLock = NSLock()
+        // Downloads the low-space check admitted; nil when there is nothing to enforce.
+        var countedDownloads: Int?
+        let countedDownloadsLock = NSLock()
+        /// Local files can disappear after they were counted. The first extra download counts again, once, while the others wait.
+        func admitDownload() throws {
+            countedDownloadsLock.lock()
+            defer { countedDownloadsLock.unlock() }
+            guard let left = countedDownloads else { return }
+            guard left >= 0 else { throw CustomError.insufficientDiskSpace }
+            countedDownloads = left - 1
+            if left == 0 {
+                try checkDiskSpace(estimatedSize: missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey).bytes)
+                countedDownloads = nil
+            }
+        }
 
         func recordInvalidEntry(_ error: Error, _ fileName: String?) {
             failedFiles += 1
@@ -3240,7 +3257,11 @@ import UIKit
                 try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
             } catch CustomError.insufficientDiskSpace {
                 // Every file was counted as a download. Refuse only if the files this device really lacks do not fit.
-                try checkDiskSpace(estimatedSize: missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey))
+                // Below the fixed minimum counting cannot help: refuse without reading any file.
+                try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: 0))
+                let estimate = missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey)
+                try checkDiskSpace(estimatedSize: estimate.bytes)
+                countedDownloads = estimate.missing
             }
 
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
@@ -3433,7 +3454,10 @@ import UIKit
 
         // Every entry is valid and the destination is prepared: admit the transfer (an automatic retry is charged
         // here), right before the first file operation. A refusal leaves no record behind and starts no operation.
+        let retryChargeReceipt = RetryChargeReceipt()
         do {
+            Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] = retryChargeReceipt
+            defer { Thread.current.threadDictionary.removeObject(forKey: Self.retryChargeReceiptThreadKey) }
             try beforeTransfer?()
         } catch {
             self.saveBundleInfo(id: id, bundle: nil)
@@ -3478,6 +3502,7 @@ import UIKit
                     }
                     // Download
                     else {
+                        try admitDownload()
                         try self.downloadManifestFile(task, version: version, bundleId: id, decryptionSession: decryptionSession) {
                             hasError.value
                         }
@@ -3537,6 +3562,15 @@ import UIKit
             let checksumFailure = hasChecksumError.value
                 || (resolvedError as NSError).domain == "ChecksumError"
                 || decryptFailed
+            if !checksumFailure, case CustomError.insufficientDiskSpace = resolvedError {
+                // Same outcome as a refusal before the transfer: no record, no partial bundle, no retry charged.
+                if let chargedVersion = retryChargeReceipt.chargedVersion {
+                    self.refundIncompleteDownloadRetry(version: chargedVersion)
+                    self.reserveIncompleteDownloadRetry(version: chargedVersion)
+                }
+                self.removeDeferredDownloadingRecord(id: id)
+                throw resolvedError
+            }
             if checksumFailure {
                 self.markIntegrityBlockedVersion(version: version)
             } else {
