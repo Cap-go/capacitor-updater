@@ -545,6 +545,9 @@ extension PopulateDeltaCacheTests {
         writer.addFile("bundle-root/empty-deflated.txt", Data(), method: .deflate)
         writer.addFile("bundle-root/stored-multi.bin", multiChunk, method: .stored)
         writer.addFile("bundle-root/deflated-multi.bin", multiChunk, method: .deflate)
+        // Larger than ExtractionScratch.oneShotMaxBytes (256 KiB) so the streaming inline-hash path runs.
+        let streamingChunk = Data((0..<300_000).map { UInt8(($0 * 37 + 11) & 0xff) })
+        writer.addFile("bundle-root/deflated-streaming.bin", streamingChunk, method: .deflate)
         for idx in 0..<32 {
             let body = Data("chunk-\(idx)-\(String(repeating: "a", count: idx * 17))".utf8)
             writer.addFile("bundle-root/assets/f\(idx).js", body, method: idx.isMultiple(of: 2) ? .deflate : .stored)
@@ -558,7 +561,8 @@ extension PopulateDeltaCacheTests {
             implementation.saveDownloadedCollectingHashes(sourceZip: zipURL, id: id, base: baseDir, notify: false, bufferSize: 4096)
         )
 
-        XCTAssertEqual(hashes.count, 37)
+        XCTAssertEqual(hashes.count, 38)
+        XCTAssertNotNil(hashes["deflated-streaming.bin"])
         XCTAssertNotNil(hashes["index.html"])
         XCTAssertNotNil(hashes["empty-stored.txt"])
         XCTAssertNotNil(hashes["empty-deflated.txt"])
@@ -600,6 +604,9 @@ extension PopulateDeltaCacheTests {
         writer.addFile("zero-deflated.bin", Data(), method: .deflate)
         writer.addFile("assets/multi-stored.bin", multiChunk, method: .stored)
         writer.addFile("assets/multi-deflated.bin", multiChunk, method: .deflate)
+        // Larger than ExtractionScratch.oneShotMaxBytes (256 KiB) so the streaming inline-hash path runs.
+        let streamingChunk = Data((0..<300_000).map { UInt8(($0 * 29 + 5) & 0xff) })
+        writer.addFile("assets/streaming-deflated.bin", streamingChunk, method: .deflate)
 
         let zipURL = workDir.appendingPathComponent("small.zip")
         try writer.build().write(to: zipURL)
@@ -609,7 +616,8 @@ extension PopulateDeltaCacheTests {
             implementation.saveDownloadedCollectingHashes(sourceZip: zipURL, id: id, base: baseDir, notify: false, bufferSize: 4096)
         )
 
-        XCTAssertEqual(hashes.count, 5)
+        XCTAssertEqual(hashes.count, 6)
+        XCTAssertNotNil(hashes["assets/streaming-deflated.bin"])
         let extractedRoot = baseDir.appendingPathComponent(id)
         for (relPath, hash) in hashes {
             let diskURL = extractedRoot.appendingPathComponent(relPath)
