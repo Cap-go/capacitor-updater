@@ -165,7 +165,7 @@ export function renderPackageSwift(content, flags) {
     throw new Error('Missing capgo-updater-test-features markers in Package.swift.');
   }
 
-  const excludes = excludedIosFiles(flags);
+  const excludes = ['Info.plist', ...excludedIosFiles(flags)];
   const defines = activeSwiftDefines(flags);
   const mainIndent = mainMatch[1];
   const innerIndent = `${mainIndent}    `;
@@ -175,15 +175,14 @@ export function renderPackageSwift(content, flags) {
     `${mainIndent}// capgo-updater-features: ${summaryComment(flags)}`,
   ];
 
-  if (excludes.length > 0) {
-    mainLines.push(
-      `${mainIndent}exclude: [`,
-      excludes.map((file) => `${innerIndent}"${file}"`).join(',\n'),
-      `${mainIndent}],`,
-    );
-  } else {
-    mainLines.push(`${mainIndent}exclude: [],`);
-  }
+  mainLines.push(
+    `${mainIndent}exclude: [`,
+    excludes.map((file) => `${innerIndent}"${file}"`).join(',\n'),
+    `${mainIndent}],`,
+    `${mainIndent}resources: [`,
+    `${innerIndent}.copy("PrivacyInfo.xcprivacy")`,
+    `${mainIndent}],`,
+  );
 
   if (defines.length > 0) {
     mainLines.push(

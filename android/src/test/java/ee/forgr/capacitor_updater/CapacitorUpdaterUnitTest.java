@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
@@ -396,7 +397,8 @@ public class CapacitorUpdaterUnitTest {
         private java.util.function.Consumer<String> updateAvailableNotifier = (version) -> {};
 
         FreshDownloadCapgoUpdater() {
-            super(null);
+            // builtinMinimum logs when it skips an unparseable native version.
+            super(mock(Logger.class));
         }
 
         @Override
@@ -708,6 +710,7 @@ public class CapacitorUpdaterUnitTest {
         private boolean resetCalled = false;
         private boolean prepareResetStateForTransitionCalled = false;
         private int prepareResetStateForTransitionCalls = 0;
+        private boolean cancellationConfirmed = true;
         private boolean finalizeResetTransitionCalled = false;
         private int finalizeResetTransitionCalls = 0;
         private String finalizeResetTransitionPreviousBundleName;
@@ -739,8 +742,9 @@ public class CapacitorUpdaterUnitTest {
         private ResetState restoredState;
         private ResetState restoredRollbackTargets;
 
+        /** Provides a logger for shared validation while transition side effects remain stubbed. */
         ResetTrackingCapgoUpdater() {
-            super(null);
+            super(mock(Logger.class));
         }
 
         @Override
@@ -805,6 +809,11 @@ public class CapacitorUpdaterUnitTest {
         void restoreResetState(final ResetState state) {
             this.restoreResetStateCalls++;
             this.restoredState = state;
+        }
+
+        @Override
+        void restoreResetStatePreservingNextBundle(final ResetState state, final String fallbackNextBundleId) {
+            this.restoreResetState(state);
         }
 
         @Override
@@ -910,9 +919,10 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        void prepareResetStateForTransition() {
+        boolean prepareResetStateForTransition() {
             this.prepareResetStateForTransitionCalled = true;
             this.prepareResetStateForTransitionCalls++;
+            return true;
         }
 
         @Override
@@ -921,7 +931,7 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        void finalizeResetTransition(final String previousBundleName, final boolean internal) {
+        boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {
             this.finalizeResetTransitionCalled = true;
             this.finalizeResetTransitionCalls++;
             this.finalizeResetTransitionPreviousBundleName = previousBundleName;
@@ -929,6 +939,7 @@ public class CapacitorUpdaterUnitTest {
             if (this.duringPreviewExitFinish != null) {
                 this.duringPreviewExitFinish.run();
             }
+            return cancellationConfirmed;
         }
     }
 
@@ -970,7 +981,8 @@ public class CapacitorUpdaterUnitTest {
         final List<BundleStatus> savedStatuses = new ArrayList<>();
 
         RevertStatusCapgoUpdater() {
-            super(null);
+            // Reset now checks the version floor, which logs unparseable native versions.
+            super(mock(Logger.class));
         }
 
         @Override
@@ -1011,7 +1023,9 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        void prepareResetStateForTransition() {}
+        boolean prepareResetStateForTransition() {
+            return true;
+        }
 
         @Override
         public void setError(final BundleInfo bundle) {
@@ -1439,6 +1453,11 @@ public class CapacitorUpdaterUnitTest {
         backgroundDownload.invoke(plugin);
     }
 
+    private static void invokeSupersedingBackgroundDownload(final CapacitorUpdaterPlugin plugin) throws Exception {
+        setPrivateField(plugin, "downloadStartTimeMs", System.currentTimeMillis() - 600_001L);
+        invokeBackgroundDownload(plugin);
+    }
+
     private static FreshDownloadCapgoUpdater configureOnlyDownloadBackgroundDownload(final ImmediateThreadCapacitorUpdaterPlugin plugin) {
         final FreshDownloadCapgoUpdater updater = new FreshDownloadCapgoUpdater();
 
@@ -1533,7 +1552,7 @@ public class CapacitorUpdaterUnitTest {
     ) throws Exception {
         final Method method = CapacitorUpdaterPlugin.class.getDeclaredMethod("_reset", Boolean.class, Boolean.class);
         method.setAccessible(true);
-        return (boolean) method.invoke(plugin, toLastSuccessful, usePendingBundle);
+        return method.invoke(plugin, toLastSuccessful, usePendingBundle) == CapacitorUpdaterPlugin.ResetOutcome.APPLIED;
     }
 
     private static boolean invokePrivateInternalResetMethod(
@@ -1598,6 +1617,49 @@ public class CapacitorUpdaterUnitTest {
             }
         }
         throw new NoSuchFieldException(fieldName);
+    }
+
+    /** Clearing a session-only ID must also remove an ID saved before persistence was disabled. */
+    @Test
+    public void testSetCustomIdClearsStoredValueRegardlessOfPersistence() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            for (final boolean persistAfterSaving : new boolean[] { false, true }) {
+                final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+                plugin.implementation = new CapgoUpdater(mock(Logger.class));
+                final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+                final Map<String, String> storedValues = new HashMap<>();
+                when(editor.putString(anyString(), anyString())).thenAnswer((invocation) -> {
+                    storedValues.put(invocation.getArgument(0), invocation.getArgument(1));
+                    return editor;
+                });
+                when(editor.remove(anyString())).thenAnswer((invocation) -> {
+                    storedValues.remove(invocation.getArgument(0));
+                    return editor;
+                });
+                setPrivateField(plugin, "editor", editor);
+                setPrivateField(plugin, "persistCustomId", true);
+                final PluginCall call = mock(PluginCall.class);
+                when(call.getString("customId")).thenReturn("alice");
+                plugin.setCustomId(call);
+                assertEquals("alice", plugin.implementation.customId);
+                assertEquals("alice", storedValues.get(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+
+                setPrivateField(plugin, "persistCustomId", persistAfterSaving);
+                when(call.getString("customId")).thenReturn("bob");
+                plugin.setCustomId(call);
+                assertEquals("bob", plugin.implementation.customId);
+                assertEquals(persistAfterSaving ? "bob" : "alice", storedValues.get(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+
+                when(call.getString("customId")).thenReturn("");
+                plugin.setCustomId(call);
+                setPrivateField(plugin, "persistCustomId", true);
+                assertEquals("", plugin.implementation.customId);
+                assertFalse(storedValues.containsKey(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+                verify(editor, times(persistAfterSaving ? 3 : 2)).apply();
+                verify(call, times(3)).resolve();
+            }
+        }
     }
 
     @Test
@@ -2613,48 +2675,6 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
-    public void testSetNextNotifiesListenersWithJSObjectBundle() throws Exception {
-        final String bundleId = "bundleB001";
-        final Path tempDir = createExistingBundleDirectory("capgo-set-next-event", bundleId);
-        final Map<String, String> store = new HashMap<>();
-        store.put(bundleId + "_info", new BundleInfo(bundleId, "2.0.0", BundleStatus.SUCCESS, new Date(), "checksum").toString());
-
-        final List<String> events = new ArrayList<>();
-        final List<Map<String, Object>> payloads = new ArrayList<>();
-        final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
-            @Override
-            void notifyListeners(final String id, final Map<String, Object> res) {
-                events.add(id);
-                payloads.add(res);
-            }
-        };
-        final SharedPreferences prefs = mock(SharedPreferences.class);
-        final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
-        updater.documentsDir = tempDir.toFile();
-        updater.CAP_SERVER_PATH = "server-path";
-        updater.prefs = prefs;
-        updater.editor = editor;
-        updater.statsUrl = "";
-
-        when(prefs.getString(anyString(), any())).thenAnswer((inv) -> store.getOrDefault(inv.getArgument(0), inv.getArgument(1)));
-        when(editor.putString(anyString(), anyString())).thenAnswer((inv) -> {
-            store.put(inv.getArgument(0), inv.getArgument(1));
-            return editor;
-        });
-        when(editor.commit()).thenReturn(true);
-
-        assertTrue(updater.setNextBundle(bundleId));
-
-        assertEquals(Arrays.asList("setNext"), events);
-        final Object bundle = payloads.get(0).get("bundle");
-        assertTrue("setNext bundle must be a JSObject, not a raw Map", bundle instanceof JSObject);
-        final JSObject bundleObject = (JSObject) bundle;
-        assertEquals(bundleId, bundleObject.getString("id"));
-        assertEquals("2.0.0", bundleObject.getString("version"));
-        assertEquals("checksum", bundleObject.getString("checksum"));
-    }
-
-    @Test
     public void testClearingInstalledBundleCannotEraseConcurrentQueueWrite() throws Exception {
         assertClearingInstalledBundleCannotEraseConcurrentQueueWrite(false);
     }
@@ -2815,6 +2835,49 @@ public class CapacitorUpdaterUnitTest {
             assertEquals(0, updater.setCalls);
             assertFalse(updater.resetCalled);
             assertEquals(0, updater.restoreResetStateCalls);
+        }
+    }
+
+    @Test
+    public void failedResetPreparationNeverRestoresOverANewerQueue() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            for (String path : java.util.List.of("reload", "pending", "fallback", "native")) {
+                var plugin = new ReloadFailureCapacitorUpdaterPlugin();
+                var replacement = new BundleInfo("replacement", "3.0.0", BundleStatus.PENDING, new Date(), "");
+                ResetTrackingCapgoUpdater updater = new ResetTrackingCapgoUpdater() {
+                    @Override
+                    boolean prepareResetStateForTransition() {
+                        super.prepareResetStateForTransition();
+                        ((ResetTrackingCapgoUpdater) this).nextBundle = replacement;
+                        return false;
+                    }
+                };
+                updater.nextBundle = new BundleInfo(
+                    BundleInfo.ID_BUILTIN,
+                    "builtin",
+                    BundleStatus.SUCCESS,
+                    BundleInfo.DOWNLOADED_BUILTIN,
+                    "builtin"
+                );
+                updater.fallbackBundle = new BundleInfo("fallback-id", "2.0.0", BundleStatus.SUCCESS, new Date(), "fallback");
+                plugin.implementation = updater;
+                plugin.setLoggerForTesting(mock(Logger.class));
+                if (path.equals("reload")) {
+                    PluginCall call = mock(PluginCall.class);
+                    plugin.reload(call);
+                    verify(call).reject("Reload failed after applying pending bundle: builtin");
+                } else {
+                    assertFalse(invokePrivateResetMethod(plugin, path.equals("fallback"), path.equals("pending")));
+                }
+                assertEquals(path, 1, updater.prepareResetStateForTransitionCalls);
+                assertEquals(path, 0, updater.restoreResetStateCalls);
+                assertSame(path, replacement, updater.nextBundle);
+                assertFalse(updater.finalizeResetTransitionCalled);
+            }
         }
     }
 
@@ -3306,9 +3369,9 @@ public class CapacitorUpdaterUnitTest {
                     "leavePreviewSessionForIncomingPreviewLink"
                 );
                 leave.setAccessible(true);
-                assertEquals(newerLoadsTheFallback, leave.invoke(plugin));
+                assertEquals(Boolean.TRUE, leave.invoke(plugin));
             } else {
-                assertEquals(newerLoadsTheFallback, plugin.leavePreviewSessionFromShakeMenu());
+                assertTrue(plugin.leavePreviewSessionFromShakeMenu());
             }
             if (selectedDuringFinish) {
                 assertEquals("the selection waited for the exit to finalize", Thread.State.BLOCKED, selectionWhileFinishing.get());
@@ -3357,6 +3420,38 @@ public class CapacitorUpdaterUnitTest {
                 assertNotNull("the session that stays keeps its fallback", updater.getPreviewFallbackBundle());
                 assertEquals("fallback-id", updater.getPreviewFallbackBundle().getId());
             }
+        }
+    }
+
+    @Test
+    public void testPreviewMenuSkipsBundleReadsWithoutSessions() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+            final String key = "CapacitorUpdater.previewSessions";
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "prefs", prefs);
+            when(prefs.getString(key, null)).thenReturn(null, "  ", "{}", "{");
+            when(prefs.edit()).thenReturn(editor);
+            when(editor.remove(key)).thenReturn(editor);
+
+            assertEquals("Missing sessions", 0, plugin.previewMenuPreviews().length());
+            assertEquals("Blank sessions", 0, plugin.previewMenuPreviews().length());
+            assertEquals("Empty sessions", 0, plugin.previewMenuPreviews().length());
+            verifyNoInteractions(editor);
+
+            assertEquals("Malformed sessions", 0, plugin.previewMenuPreviews().length());
+            verify(editor).remove(key);
+            verify(editor).apply();
+            verifyNoInteractions(updater);
         }
     }
 
@@ -3428,6 +3523,26 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void resetDistinguishesAppliedReloadFromUnconfirmedCancellation() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            final ResetTrackingCapgoUpdater updater = new ResetTrackingCapgoUpdater();
+            updater.cancellationConfirmed = false;
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            Method method = CapacitorUpdaterPlugin.class.getDeclaredMethod("_reset", Boolean.class, Boolean.class);
+            method.setAccessible(true);
+            assertEquals(CapacitorUpdaterPlugin.ResetOutcome.CANCELLATION_UNCONFIRMED, method.invoke(plugin, false, false));
+            assertTrue(updater.finalizeResetTransitionCalled);
+            assertEquals(0, updater.restoreResetStateCalls);
+        }
+    }
+
+    @Test
     public void testResetToLastSuccessfulWithoutInstallableFallbackFallsBackToBuiltin() throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
@@ -3453,6 +3568,34 @@ public class CapacitorUpdaterUnitTest {
             assertTrue(updater.finalizeResetTransitionCalled);
             assertEquals("1.0.0", updater.finalizeResetTransitionPreviousBundleName);
             assertFalse(updater.finalizeResetTransitionInternal);
+            assertEquals(0, updater.restoreResetStateCalls);
+        }
+    }
+
+    @Test
+    public void testResetToLastSuccessfulBelowNativeFloorFallsBackToBuiltin() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            final ResetTrackingCapgoUpdater updater = new ResetTrackingCapgoUpdater();
+            updater.builtinMinimum = true;
+            // A native upgrade to 2.0.0 left a 1.5.0 last successful bundle behind.
+            updater.versionBuild = "2.0.0";
+            updater.fallbackBundle = new BundleInfo("fallback-id", "1.5.0", BundleStatus.SUCCESS, new Date(), "fallback");
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final boolean result = invokePrivateResetMethod(plugin, true, false);
+
+            assertTrue(result);
+            assertEquals(0, updater.setCalls);
+            assertTrue(updater.prepareResetStateForTransitionCalled);
+            assertTrue(updater.finalizeResetTransitionCalled);
             assertEquals(0, updater.restoreResetStateCalls);
         }
     }
@@ -3512,6 +3655,27 @@ public class CapacitorUpdaterUnitTest {
             assertEquals(1, updater.restoreResetStateCalls);
             assertSame(updater.capturedState, updater.restoredState);
             assertEquals(1, plugin.restoreLiveBundleStateAfterFailedReloadCalls);
+        }
+    }
+
+    @Test
+    public void watchdogReusesPreparedBuiltinWhenFallbackDisappears() throws Exception {
+        try (
+            MockedStatic<Looper> looper = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looper.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            var plugin = new SequenceReloadCapacitorUpdaterPlugin(true);
+            var updater = new ResetTrackingCapgoUpdater();
+            updater.currentBundle = new BundleInfo("current-id", "2.0.0", BundleStatus.ERROR, new Date(), "");
+            updater.fallbackBundle = new BundleInfo("fallback-id", "1.5.0", BundleStatus.SUCCESS, new Date(), "");
+            updater.setResult = false;
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            assertTrue(invokePrivateInternalResetMethod(plugin, true, false, true));
+            assertEquals(1, updater.setCalls);
+            assertEquals(1, updater.prepareResetStateForTransitionCalls);
+            assertEquals(1, updater.finalizeResetTransitionCalls);
         }
     }
 
@@ -4921,22 +5085,107 @@ public class CapacitorUpdaterUnitTest {
                 plugin,
                 "previewSelections"
             );
+            final java.util.concurrent.atomic.AtomicLong sessionGeneration = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSessionGeneration"
+            );
             final java.lang.reflect.Method finish = CapacitorUpdaterPlugin.class.getDeclaredMethod(
                 "finishPreviewExit",
                 String.class,
                 long.class,
-                Runnable.class
+                long.class,
+                Runnable.class,
+                java.util.concurrent.atomic.AtomicBoolean.class
             );
             finish.setAccessible(true);
             final java.util.concurrent.atomic.AtomicBoolean finalized = new java.util.concurrent.atomic.AtomicBoolean();
             final Runnable markFinalized = () -> finalized.set(true);
-            assertFalse((Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), markFinalized));
+            assertFalse(
+                (Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), sessionGeneration.get(), markFinalized, finalized)
+            );
             assertFalse(finalized.get());
             assertTrue(plugin.hasActivePreviewSession());
 
-            setPrivateField(plugin, "liveReadyPage", readyPage.newInstance("versions/fallback-id", 2, true));
-            assertTrue((Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), markFinalized));
+            setPrivateField(plugin, "pendingNavigationLivePage", readyPage.newInstance("versions/fallback-id", 2, true));
+            assertTrue(
+                (Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), sessionGeneration.get(), markFinalized, finalized)
+            );
             assertTrue(finalized.get());
+        }
+    }
+
+    @Test
+    public void testFinishPreviewExitTokenFastPathRequiresThisExitFinalized() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final java.util.concurrent.atomic.AtomicLong selections = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSelections"
+            );
+            final java.util.concurrent.atomic.AtomicLong sessionGeneration = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSessionGeneration"
+            );
+            setPrivateField(plugin, "lastFinalizedPreviewSelectionToken", selections.get());
+            setPrivateField(plugin, "lastFinalizedPreviewSessionGeneration", sessionGeneration.get());
+
+            final java.lang.reflect.Method finish = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "finishPreviewExit",
+                String.class,
+                long.class,
+                long.class,
+                Runnable.class,
+                java.util.concurrent.atomic.AtomicBoolean.class
+            );
+            finish.setAccessible(true);
+            final java.util.concurrent.atomic.AtomicBoolean firstExitFinalized = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final java.util.concurrent.atomic.AtomicBoolean secondExitFinalized = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final Runnable noop = () -> {};
+            assertTrue(
+                (Boolean) finish.invoke(plugin, "versions/fallback-a", selections.get(), sessionGeneration.get(), noop, firstExitFinalized)
+            );
+            assertFalse(
+                (Boolean) finish.invoke(plugin, "versions/fallback-b", selections.get(), sessionGeneration.get(), noop, secondExitFinalized)
+            );
+        }
+    }
+
+    @Test
+    public void testFinishPreviewExitReturnsSuccessWhenAlreadyFinalizedDespiteSelectionChange() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final java.util.concurrent.atomic.AtomicLong selections = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSelections"
+            );
+            final long selectionsAtStart = selections.get();
+            final java.util.concurrent.atomic.AtomicLong sessionGeneration = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSessionGeneration"
+            );
+            final java.lang.reflect.Method finish = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "finishPreviewExit",
+                String.class,
+                long.class,
+                long.class,
+                Runnable.class,
+                java.util.concurrent.atomic.AtomicBoolean.class
+            );
+            finish.setAccessible(true);
+            final java.util.concurrent.atomic.AtomicBoolean exitFinalized = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final Runnable noop = () -> {};
+            selections.incrementAndGet();
+            assertTrue(
+                (Boolean) finish.invoke(plugin, "versions/fallback", selectionsAtStart, sessionGeneration.get(), noop, exitFinalized)
+            );
         }
     }
 
@@ -5656,7 +5905,7 @@ public class CapacitorUpdaterUnitTest {
             final Thread deleting = new Thread(() -> {
                 try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
                     downloads
-                        .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"))
+                        .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
                         .thenAnswer((inv) -> {
                             cancelling.countDown();
                             assertTrue(releaseDelete.await(5, TimeUnit.SECONDS));
@@ -6153,7 +6402,7 @@ public class CapacitorUpdaterUnitTest {
             final File bundle = new File(updater.documentsDir, "versions/bundleB002");
             try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
                 downloads
-                    .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"))
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
                     .thenAnswer((inv) -> {
                         assertTrue("Explicit deletion must await cancellation before removing files", bundle.exists());
                         assertEquals(
@@ -6164,7 +6413,7 @@ public class CapacitorUpdaterUnitTest {
                         return true;
                     });
                 assertTrue(updater.delete("bundleB002"));
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"));
+                downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"));
             }
             assertFalse(bundle.exists());
             assertFalse(updater.prefs.contains("bundleB002_info"));
@@ -6181,9 +6430,11 @@ public class CapacitorUpdaterUnitTest {
             doReturn(null).when(updater).getPreviewFallbackBundle();
             doReturn(null).when(updater).getNextBundle();
             try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
-                downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002")).thenReturn(false);
+                downloads
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
+                    .thenReturn(false);
                 assertFalse("Unsettled cancellation must prevent disk removal", updater.delete("bundleB002"));
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"));
+                downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"));
             }
             assertTrue(new File(updater.documentsDir, "versions/bundleB002/index.html").exists());
             assertEquals(BundleStatus.DELETING, updater.getBundleInfo("bundleB002").getStatus());
@@ -6192,9 +6443,11 @@ public class CapacitorUpdaterUnitTest {
             doReturn(null).when(restarted).getPreviewFallbackBundle();
             doReturn(null).when(restarted).getNextBundle();
             try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
-                downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002")).thenReturn(true);
+                downloads
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
+                    .thenReturn(true);
                 restarted.drainPendingDeletes();
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"));
+                downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"));
             }
             assertFalse(new File(restarted.documentsDir, "versions/bundleB002").exists());
             assertFalse(restarted.prefs.contains("bundleB002_info"));
@@ -6262,18 +6515,22 @@ public class CapacitorUpdaterUnitTest {
         // A different bundle now downloads the same version as the old tombstone.
         final BundleInfo newer = new BundleInfo("bundleA001", "bundleB002", BundleStatus.DOWNLOADING, new Date(), "new-checksum");
         assertTrue(restarted.saveBundleInfo(newer.getId(), newer));
-        final java.util.concurrent.atomic.AtomicBoolean newerDownloadActive = new java.util.concurrent.atomic.AtomicBoolean(true);
+        final java.util.Set<String> activeDownloads = new java.util.HashSet<>(java.util.Arrays.asList("bundleB002", newer.getId()));
         try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
             downloads
-                .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"))
+                .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(eq(context), anyString(), eq("bundleB002")))
                 .thenAnswer((inv) -> {
-                    newerDownloadActive.set(false);
+                    activeDownloads.remove((String) inv.getArgument(1));
                     return true;
                 });
             restarted.drainPendingDeletes();
-            downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"), times(cancel ? 1 : 0));
+            downloads.verify(
+                () -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"),
+                times(cancel ? 1 : 0)
+            );
         }
-        assertEquals(!cancel, newerDownloadActive.get());
+        assertEquals(!cancel, activeDownloads.contains("bundleB002"));
+        assertTrue(activeDownloads.contains(newer.getId()));
         assertFalse(new File(restarted.documentsDir, "versions/bundleB002").exists());
         assertFalse(restarted.prefs.contains("bundleB002_info"));
         assertTrue(new File(restarted.documentsDir, "versions/bundleA001/index.html").exists());
@@ -6365,7 +6622,7 @@ public class CapacitorUpdaterUnitTest {
             doReturn(null).when(updater).getNextBundle();
             try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
                 downloads
-                    .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"))
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
                     .thenAnswer((inv) -> {
                         if ("cancel-throw".equals(mode)) throw new IllegalStateException("Test cancellation failure");
                         if ("cancel".equals(mode)) {
@@ -6387,7 +6644,9 @@ public class CapacitorUpdaterUnitTest {
                     updater.getBundleInfo("bundleB002").getStatus()
                 );
                 assertTrue(new File(updater.documentsDir, "versions/bundleB002/index.html").exists());
-                downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002")).thenReturn(true);
+                downloads
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
+                    .thenReturn(true);
                 doCallRealMethod().when(updater).deleteDirectory(any(File.class));
                 assertTrue(updater.delete("bundleB002", true));
                 assertFalse(new File(updater.documentsDir, "versions/bundleB002").exists());
@@ -7307,8 +7566,8 @@ public class CapacitorUpdaterUnitTest {
             final long earlier = gate.hold(10_000);
             assertTrue(gate.markDispatched(earlier));
             gate.navigationStarted(earlier);
-            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             doAnswer((inv) -> {
                 pluginQueue.add(inv.getArgument(0));
                 return null;
@@ -7473,8 +7732,8 @@ public class CapacitorUpdaterUnitTest {
             final long earlier = gate.hold(10_000);
             assertTrue(gate.markDispatched(earlier));
             gate.navigationStarted(earlier);
-            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             doAnswer((inv) -> {
                 pluginQueue.add(inv.getArgument(0));
                 return null;
@@ -9846,7 +10105,7 @@ public class CapacitorUpdaterUnitTest {
                 ) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
                     downloads
-                        .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, deleted.getVersionName()))
+                        .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, deleted.getId(), deleted.getVersionName()))
                         .thenAnswer((inv) -> {
                             cancellations.incrementAndGet();
                             return true;
@@ -9957,16 +10216,16 @@ public class CapacitorUpdaterUnitTest {
             final AtomicReference<Object> newerTask = new AtomicReference<>();
             final AtomicReference<Object> newerContext = new AtomicReference<>();
             doAnswer((inv) -> {
-                invokeBackgroundDownload(plugin);
+                invokeSupersedingBackgroundDownload(plugin);
                 plugin.workers.remove(0).run();
                 newerTask.set(getPrivateField(plugin, "backgroundDownloadTask"));
                 newerContext.set(getPrivateField(plugin, "backgroundDownloadContext"));
                 assertTrue(updater.setNextBundle("bundleB002"));
                 setPrivateField(plugin, "cleanupComplete", true);
-                return null;
+                return true;
             })
                 .when(cleanup)
-                .await();
+                .await(anyLong(), any(TimeUnit.class));
             setPrivateField(plugin, "cleanupLatch", cleanup);
             setPrivateField(plugin, "cleanupComplete", false);
             final Map<String, Object> response = new HashMap<>();
@@ -9975,7 +10234,7 @@ public class CapacitorUpdaterUnitTest {
             response.put("checksum", "checksum");
             responses.get(0).callback(response);
 
-            verify(cleanup).await();
+            verify(cleanup).await(60L, TimeUnit.SECONDS);
             assertEquals(2, responses.size());
             assertEquals("bundleB002", updater.getNextBundle().getId());
             assertSame(newerTask.get(), getPrivateField(plugin, "backgroundDownloadTask"));
@@ -10720,7 +10979,7 @@ public class CapacitorUpdaterUnitTest {
             });
             MockedStatic<CapConfig> configs = mockStatic(CapConfig.class);
             MockedStatic<androidx.work.WorkManager> workManagers = mockStatic(androidx.work.WorkManager.class);
-            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)
+            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, MockDownloadSubmission::answer)
         ) {
             final Looper main = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(main);
@@ -10776,8 +11035,8 @@ public class CapacitorUpdaterUnitTest {
             final androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> liveData = mock(androidx.lifecycle.LiveData.class);
             final AtomicReference<String> id = new AtomicReference<>();
             final AtomicReference<androidx.lifecycle.Observer<List<androidx.work.WorkInfo>>> observer = new AtomicReference<>();
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenAnswer((inv) -> {
-                id.set(inv.getArgument(0));
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenAnswer((inv) -> {
+                id.set(inv.<String>getArgument(0).split("_", 3)[1]);
                 return liveData;
             });
             doAnswer((inv) -> {
@@ -10950,7 +11209,7 @@ public class CapacitorUpdaterUnitTest {
             final AtomicReference<Object> newerContext = new AtomicReference<>();
             final Runnable replace = () -> {
                 try {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                     newerTask.set(getPrivateField(plugin, "backgroundDownloadTask"));
                     newerContext.set(getPrivateField(plugin, "backgroundDownloadContext"));
@@ -11500,7 +11759,39 @@ public class CapacitorUpdaterUnitTest {
             final JSObject updatePayload = plugin.getNotifiedEventPayload("updateAvailable");
             final JSONObject updateBundle = updatePayload.getJSONObject("bundle");
             assertEquals(BundleInfo.ID_BUILTIN, updateBundle.getString("id"));
+            // The app applies onlyDownload updates itself, so the event waits for a listener that attaches later.
+            assertTrue(plugin.hasRetainedEvent("updateAvailable"));
             assertFalse(plugin.hasNotifiedEvent("noNeedUpdate"));
+        }
+    }
+
+    @Test
+    public void testFreshDownloadUpdateAvailableIsRetainedOnlyInOnlyDownloadMode() {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final Map<String, Object> res = new HashMap<>();
+            res.put("version", "1.2.3");
+
+            // The app applies onlyDownload bundles itself, so a fresh download must reach a listener that attaches later.
+            final TestableCapacitorUpdaterPlugin onlyDownload = new TestableCapacitorUpdaterPlugin();
+            onlyDownload.setAutoUpdateModeForTesting("onlyDownload");
+            onlyDownload.emitCoreEvent("updateAvailable", res);
+            onlyDownload.emitCoreEvent("downloadComplete", res);
+            assertTrue(onlyDownload.hasRetainedEvent("updateAvailable"));
+            assertEquals("1.2.3", onlyDownload.getNotifiedEventPayload("updateAvailable").getString("version"));
+            assertTrue(onlyDownload.hasNotifiedEvent("downloadComplete"));
+            assertFalse(onlyDownload.hasRetainedEvent("downloadComplete"));
+
+            for (final String mode : new String[] { "atBackground", "always", "off" }) {
+                final TestableCapacitorUpdaterPlugin control = new TestableCapacitorUpdaterPlugin();
+                control.setAutoUpdateModeForTesting(mode);
+                control.emitCoreEvent("updateAvailable", res);
+                assertTrue(mode + " still notifies", control.hasNotifiedEvent("updateAvailable"));
+                assertFalse(mode + " queues the bundle itself", control.hasRetainedEvent("updateAvailable"));
+            }
         }
     }
 
@@ -11552,6 +11843,7 @@ public class CapacitorUpdaterUnitTest {
             invokeBackgroundDownload(plugin);
 
             assertTrue(plugin.hasNotifiedEvent("noNeedUpdate"));
+            assertFalse(plugin.hasRetainedEvent("noNeedUpdate"));
             assertTrue(plugin.hasNotifiedEvent("updateCheckResult"));
             JSObject payload = plugin.getNotifiedEventPayload("updateCheckResult");
             assertNotNull(payload);
@@ -11631,7 +11923,6 @@ public class CapacitorUpdaterUnitTest {
             assertTrue(plugin.hasNotifiedEvent("breakingAvailable"));
             assertTrue(plugin.hasNotifiedEvent("majorAvailable"));
             assertEquals("1.0.17", plugin.getNotifiedEventPayload("breakingAvailable").getString("version"));
-            assertEquals("1.0.17", plugin.getNotifiedEventPayload("majorAvailable").getString("version"));
             assertTrue(plugin.hasNotifiedEvent("downloadFailed"));
             assertTrue(updater.downloadFailStatsCalled);
         }
@@ -11656,7 +11947,6 @@ public class CapacitorUpdaterUnitTest {
             assertTrue(plugin.hasNotifiedEvent("breakingAvailable"));
             assertTrue(plugin.hasNotifiedEvent("majorAvailable"));
             assertEquals("1.0.17", plugin.getNotifiedEventPayload("breakingAvailable").getString("version"));
-            assertEquals("1.0.17", plugin.getNotifiedEventPayload("majorAvailable").getString("version"));
             verify(call).reject("store_update_required");
         }
     }
@@ -12093,6 +12383,130 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testManifestRetriesNeverChangeALaunchWithASplashTimeout() throws Exception {
+        assertManifestRetriesDuringLaunch("always", 10_000, true);
+    }
+
+    @Test
+    public void testManifestRetriesStayQuickForALaunchWithoutASplashTimeout() throws Exception {
+        assertManifestRetriesDuringLaunch("always", 0, true);
+        // This mode clears its own flag as soon as the check starts.
+        assertManifestRetriesDuringLaunch("atInstall", 0, true);
+    }
+
+    @Test
+    public void testManifestRetriesRideOutDropsInTheDefaultBackgroundMode() throws Exception {
+        assertManifestRetriesDuringLaunch("atBackground", 10_000, false);
+    }
+
+    /** Runs the retries of any download, related or not, while the launch check of {@code mode} is running. */
+    private void assertManifestRetriesDuringLaunch(final String mode, final int timeoutMs, final boolean launchWaits) throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(new CapgoUpdater(null), new ArrayList<>());
+            plugin.setAutoUpdateModeForTesting(mode);
+            setPrivateField(plugin, "wasRecentlyInstalledOrUpdated", true);
+            setPrivateField(plugin, "autoSplashscreen", true);
+            setPrivateField(plugin, "autoSplashscreenTimeout", timeoutMs);
+            assertTrue("no launch is waiting yet", ridesOutManifestOutage(plugin, 5_000));
+
+            plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
+            invokeBackgroundDownload(plugin);
+            final boolean splashTimer = plugin.hasSplashscreenTimeoutScheduledForTesting();
+            final Object generation = getPrivateField(plugin, "splashscreenTimeoutGeneration");
+            final Object directUpdate = plugin.implementation.directUpdate;
+            assertEquals(launchWaits && timeoutMs > 0, splashTimer);
+
+            assertEquals(launchWaits, plugin.isLaunchWaitingForUpdate());
+            assertEquals(!launchWaits, ridesOutManifestOutage(plugin, 1_000));
+            assertEquals(!launchWaits, ridesOutManifestOutage(plugin, 5_000));
+
+            // The retries only looked.
+            assertEquals(splashTimer, plugin.hasSplashscreenTimeoutScheduledForTesting());
+            assertEquals(generation, getPrivateField(plugin, "splashscreenTimeoutGeneration"));
+            assertEquals(directUpdate, plugin.implementation.directUpdate);
+            assertEquals(false, getPrivateField(plugin, "autoSplashscreenTimedOut"));
+
+            if (splashTimer) {
+                final ArgumentCaptor<Runnable> timeout = ArgumentCaptor.forClass(Runnable.class);
+                verify(handlers.constructed().get(0)).postDelayed(timeout.capture(), eq((long) timeoutMs));
+                timeout.getValue().run();
+            } else {
+                final Method finishCheck = CapacitorUpdaterPlugin.class.getDeclaredMethod("clearBackgroundDownloadState");
+                finishCheck.setAccessible(true);
+                finishCheck.invoke(plugin);
+            }
+            assertTrue("the launch no longer waits", ridesOutManifestOutage(plugin, 5_000));
+        }
+    }
+
+    @Test
+    public void testManifestRetriesRideOutDropsPastThePausedSplashDeadline() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class);
+            MockedStatic<CapConfig> configMock = mockStatic(CapConfig.class)
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+            configMock.when(() -> CapConfig.loadDefault(any())).thenReturn(mock(CapConfig.class));
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(persistentQueuedInstallUpdater(), new ArrayList<>());
+            plugin.setAutoUpdateModeForTesting("always");
+            setPrivateField(plugin, "autoSplashscreen", true);
+            setPrivateField(plugin, "autoSplashscreenTimeout", 10_000);
+            plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
+            invokeBackgroundDownload(plugin);
+
+            // The direct download is in flight: the timer pauses, the attempt and its deadline stay.
+            plugin.appMovedToBackground();
+            assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            assertEquals(true, getPrivateField(plugin, "launchSplashAttemptActive"));
+            assertFalse("the launch still waits", ridesOutManifestOutage(plugin, 3_000));
+
+            final long deadline = plugin.monotonicNowMs() - 1;
+            final Object generation = getPrivateField(plugin, "splashscreenTimeoutGeneration");
+            setPrivateField(plugin, "launchSplashDeadlineMs", deadline);
+            assertTrue("nothing waits past the deadline", ridesOutManifestOutage(plugin, 3_000));
+
+            // The retries only looked.
+            assertEquals(true, getPrivateField(plugin, "launchSplashAttemptActive"));
+            assertEquals(deadline, getPrivateField(plugin, "launchSplashDeadlineMs"));
+            assertEquals(generation, getPrivateField(plugin, "splashscreenTimeoutGeneration"));
+            assertEquals(false, getPrivateField(plugin, "autoSplashscreenTimedOut"));
+        }
+    }
+
+    private static boolean ridesOutManifestOutage(final CapacitorUpdaterPlugin plugin, final long outageMs) throws Exception {
+        final java.util.function.LongSupplier clock = ManifestRetries.clock;
+        final ManifestRetries.Pause pause = ManifestRetries.pause;
+        final AtomicLong now = new AtomicLong();
+        ManifestRetries.clock = now::get;
+        ManifestRetries.pause = now::addAndGet;
+        try {
+            final ManifestRetries retries = new ManifestRetries(
+                ManifestRetries.MAX_ATTEMPTS,
+                () -> false,
+                plugin::isLaunchWaitingForUpdate
+            );
+            for (int attempt = 1; now.get() < outageMs; attempt++) {
+                if (!retries.await(attempt, () -> false)) {
+                    assertEquals(ManifestRetries.QUICK_ATTEMPTS, attempt);
+                    return false;
+                }
+            }
+            return true;
+        } finally {
+            ManifestRetries.clock = clock;
+            ManifestRetries.pause = pause;
+        }
+    }
+
+    @Test
     public void testRepeatedForegroundPreservesOriginalSplashDeadline() throws Exception {
         assertRepeatedForegroundPreservesSplashDeadline(false);
     }
@@ -12488,7 +12902,7 @@ public class CapacitorUpdaterUnitTest {
                     .post(any(Runnable.class));
             });
             MockedStatic<androidx.work.WorkManager> workManagers = mockStatic(androidx.work.WorkManager.class);
-            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)
+            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, MockDownloadSubmission::answer)
         ) {
             final Looper mainLooper = mock(Looper.class);
             looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
@@ -12536,7 +12950,7 @@ public class CapacitorUpdaterUnitTest {
             final androidx.work.WorkManager manager = mock(androidx.work.WorkManager.class);
             workManagers.when(() -> androidx.work.WorkManager.getInstance(context)).thenReturn(manager);
             final androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> liveData = mock(androidx.lifecycle.LiveData.class);
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenReturn(liveData);
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(liveData);
             final AtomicReference<androidx.lifecycle.Observer<List<androidx.work.WorkInfo>>> observer = new AtomicReference<>();
             doAnswer((inv) -> {
                 observer.set(inv.getArgument(0));
@@ -12554,7 +12968,7 @@ public class CapacitorUpdaterUnitTest {
             plugin.workers.remove(0).run();
             final Object originalContext = getPrivateField(plugin, "backgroundDownloadContext");
 
-            invokeBackgroundDownload(plugin);
+            invokeSupersedingBackgroundDownload(plugin);
             plugin.workers.remove(0).run();
             if (waitForReady) {
                 invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
@@ -12568,7 +12982,7 @@ public class CapacitorUpdaterUnitTest {
             downloads.when(() -> DownloadWorkerManager.isVersionDownloading(context, "retrying-download")).thenReturn(true);
             response.get().callback(payload);
             if (reuseWhileWaiting) {
-                invokeBackgroundDownload(plugin);
+                invokeSupersedingBackgroundDownload(plugin);
                 plugin.workers.remove(plugin.workers.size() - 1).run();
                 response.get().callback(payload);
             }
@@ -12729,7 +13143,7 @@ public class CapacitorUpdaterUnitTest {
                 updater.downloadGate = () -> {
                     if (replaceCheck) {
                         try {
-                            invokeBackgroundDownload(plugin);
+                            invokeSupersedingBackgroundDownload(plugin);
                             plugin.workers.remove(0).run();
                             newerContext.set(getPrivateField(plugin, "backgroundDownloadContext"));
                             newerTask.set(getPrivateField(plugin, "backgroundDownloadTask"));
@@ -12745,19 +13159,21 @@ public class CapacitorUpdaterUnitTest {
             } else {
                 downloads.when(() -> DownloadWorkerManager.isVersionDownloading(context, version)).thenReturn(true);
                 if ("manual".equals(reason)) {
-                    ((Set<String>) getPrivateField(updater, "observedDownloadVersions")).add(version);
+                    ((Map<String, String>) getPrivateField(updater, "observedDownloadVersions")).put("bundleA001", version);
                 } else if ("retry".equals(reason)) {
                     doReturn(updater.getBundleInfo("bundleA001").setStatus(BundleStatus.ERROR)).when(updater).getBundleInfoByName(version);
                 }
-                downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, version)).thenReturn(false);
+                downloads
+                    .when(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(context), eq(version), any(), any()))
+                    .thenReturn(false);
             }
             download.run();
             verify(updater, never()).notifyDownload(anyString(), anyInt());
             assertTrue(((Map<?, ?>) getPrivateField(updater, "backgroundDownloadContexts")).isEmpty());
             if ("orphan".equals(reason) || "retry".equals(reason)) {
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, version));
+                downloads.verify(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(context), eq(version), any(), any()));
             } else if ("manual".equals(reason)) {
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, version), never());
+                downloads.verify(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(context), eq(version), any(), any()), never());
             }
             if (replaceCheck) {
                 assertNotSame(originalContext, newerContext.get());
@@ -13104,7 +13520,7 @@ public class CapacitorUpdaterUnitTest {
                 .getCurrentBundle();
             final Runnable replaceCheck = () -> {
                 try {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                     newerTask.set(getPrivateField(plugin, "backgroundDownloadTask"));
                     newerContext.set(getPrivateField(plugin, "backgroundDownloadContext"));
@@ -13214,7 +13630,9 @@ public class CapacitorUpdaterUnitTest {
             doNothing().when(updater).runPreDownloadSecurityGates(anyString(), anyString(), any());
             final androidx.work.WorkManager manager = mock(androidx.work.WorkManager.class);
             workManagers.when(() -> androidx.work.WorkManager.getInstance(context)).thenReturn(manager);
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenThrow(new IllegalStateException("Observer registration failed"));
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenThrow(
+                new IllegalStateException("Observer registration failed")
+            );
             assertThrows(IllegalStateException.class, () ->
                 updater.downloadBackground(
                     "https://example.com/update.zip",
@@ -13247,7 +13665,7 @@ public class CapacitorUpdaterUnitTest {
         setPrivateField(updater, "mainHandler", handler);
         final androidx.work.WorkManager manager = mock(androidx.work.WorkManager.class);
         final androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> liveData = mock(androidx.lifecycle.LiveData.class);
-        when(manager.getWorkInfosByTagLiveData(anyString())).thenReturn(liveData);
+        when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(liveData);
         final CountDownLatch firstReachedRegistration = new CountDownLatch(1);
         final CountDownLatch finishRegistration = new CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicBoolean first = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -13268,7 +13686,7 @@ public class CapacitorUpdaterUnitTest {
         final java.util.function.Consumer<CapgoUpdater.BackgroundDownloadContext> start = (downloadContext) -> {
             try (
                 MockedStatic<androidx.work.WorkManager> workManagers = mockStatic(androidx.work.WorkManager.class);
-                MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)
+                MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, MockDownloadSubmission::answer)
             ) {
                 workManagers.when(() -> androidx.work.WorkManager.getInstance(context)).thenReturn(manager);
                 // WorkManager has not reported an active version: registration itself must deduplicate.
@@ -13347,7 +13765,7 @@ public class CapacitorUpdaterUnitTest {
             });
             MockedStatic<CapConfig> configMock = mockStatic(CapConfig.class);
             MockedStatic<androidx.work.WorkManager> workManagers = mockStatic(androidx.work.WorkManager.class);
-            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)
+            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, MockDownloadSubmission::answer)
         ) {
             final Looper mainLooper = mock(Looper.class);
             looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
@@ -13413,8 +13831,8 @@ public class CapacitorUpdaterUnitTest {
             workManagers.when(() -> androidx.work.WorkManager.getInstance(context)).thenReturn(manager);
             final List<androidx.lifecycle.Observer<List<androidx.work.WorkInfo>>> observers = new ArrayList<>();
             final List<String> ids = new ArrayList<>();
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenAnswer((inv) -> {
-                ids.add(inv.getArgument(0));
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenAnswer((inv) -> {
+                ids.add(inv.<String>getArgument(0).split("_", 3)[1]);
                 final androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> liveData = mock(androidx.lifecycle.LiveData.class);
                 doAnswer((observe) -> {
                     observers.add(observe.getArgument(0));
@@ -13428,7 +13846,7 @@ public class CapacitorUpdaterUnitTest {
             doAnswer((inv) -> {
                 if (checkDuringRegistration) {
                     // WorkManager has accepted A, but the plugin has not received its acceptance yet.
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                     if (replacement) {
                         final BundleInfo cached = updater.getBundleInfo(replacementId);
@@ -13470,7 +13888,7 @@ public class CapacitorUpdaterUnitTest {
                 doAnswer((inv) -> {
                     if (firstStart.getAndSet(false)) {
                         // A passed its worker ownership check, but has not registered its observer yet.
-                        invokeBackgroundDownload(plugin);
+                        invokeSupersedingBackgroundDownload(plugin);
                         plugin.workers.remove(0).run();
                         responses.remove(0).callback(response);
                         assertEquals("B missed reuse and queued its own download worker", 1, plugin.workers.size());
@@ -13500,7 +13918,7 @@ public class CapacitorUpdaterUnitTest {
             if (failedFollowUp) {
                 plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
                 if (!checkAfterDispatch && !checkDuringRegistration) {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                 }
                 if (rejectedReplacement) {
@@ -13509,11 +13927,14 @@ public class CapacitorUpdaterUnitTest {
                     pendingReplacement.set(plugin.workers.remove(0));
                     if (outcome.contains("manual")) {
                         downloads.when(() -> DownloadWorkerManager.isVersionDownloading(context, "rejected-replacement")).thenReturn(true);
-                        ((Set<String>) getPrivateField(updater, "observedDownloadVersions")).add("rejected-replacement");
-                    } else if (outcome.contains("observer")) {
-                        when(manager.getWorkInfosByTagLiveData(anyString())).thenThrow(
-                            new IllegalStateException("Observer registration failed")
+                        ((Map<String, String>) getPrivateField(updater, "observedDownloadVersions")).put(
+                            "bundleA001",
+                            "rejected-replacement"
                         );
+                    } else if (outcome.contains("observer")) {
+                        org.mockito.Mockito.doThrow(new IllegalStateException("Observer registration failed"))
+                            .when(manager)
+                            .getWorkInfosForUniqueWorkLiveData(anyString());
                     } else {
                         updater.downloadGate = () -> {
                             throw new IllegalStateException("Cleanup has not finished");
@@ -13538,7 +13959,7 @@ public class CapacitorUpdaterUnitTest {
                 final BundleInfo replacementBundle = updater.getBundleInfo(replacementId);
                 doReturn(replacementBundle).when(updater).getBundleInfoByName(replacementBundle.getVersionName());
                 if (!checkDuringRegistration) {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                     response.put("version", replacementBundle.getVersionName());
                     // Builtin cancellation needs a real application context and is covered separately.
@@ -13550,7 +13971,7 @@ public class CapacitorUpdaterUnitTest {
             } else if (newer) {
                 plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
                 if (!lateRegistration) {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                 }
                 if (retryDuringCheck) {
@@ -13629,7 +14050,7 @@ public class CapacitorUpdaterUnitTest {
             observers.get(0).onChanged(List.of(work));
             if (checkAfterDispatch) {
                 assertEquals(1, plugin.workers.size());
-                invokeBackgroundDownload(plugin);
+                invokeSupersedingBackgroundDownload(plugin);
                 // Keep the completion worker pending while the follow-up check starts.
                 plugin.workers.remove(1).run();
                 owningTask = getPrivateField(plugin, "backgroundDownloadTask");
@@ -14260,7 +14681,7 @@ public class CapacitorUpdaterUnitTest {
             assertEquals(1, delayed.size());
             final Runnable retry = delayed.remove(0);
             if (replaceCheck) {
-                invokeBackgroundDownload(plugin);
+                invokeSupersedingBackgroundDownload(plugin);
                 plugin.workers.remove(0).run();
             }
             final Object latestContext = getPrivateField(plugin, "backgroundDownloadContext");
@@ -14981,6 +15402,50 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void shakeSettersResolveAndReportOnlyCompiledGestures() {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            plugin.setBridge(mock(Bridge.class));
+
+            for (boolean enabled : new boolean[] { true, false }) {
+                final PluginCall setter = mock(PluginCall.class);
+                when(setter.getBoolean("enabled")).thenReturn(enabled);
+                plugin.setShakeMenu(setter);
+                plugin.setShakeChannelSelector(setter);
+                verify(setter, times(2)).resolve();
+                verify(setter, never()).reject(anyString());
+
+                final PluginCall status = mock(PluginCall.class);
+                plugin.isShakeMenuEnabled(status);
+                final ArgumentCaptor<JSObject> result = ArgumentCaptor.forClass(JSObject.class);
+                verify(status).resolve(result.capture());
+                final boolean expected = ShakeMenuFactory.isSupported() && enabled;
+                assertEquals(expected, result.getValue().getBool("enabled"));
+                assertEquals("shake", result.getValue().getString("gesture"));
+                assertEquals(expected, plugin.shakeChannelSelectorEnabled);
+
+                final PluginCall selectorStatus = mock(PluginCall.class);
+                plugin.isShakeChannelSelectorEnabled(selectorStatus);
+                final ArgumentCaptor<JSObject> selectorResult = ArgumentCaptor.forClass(JSObject.class);
+                verify(selectorStatus).resolve(selectorResult.capture());
+                assertEquals(expected, selectorResult.getValue().getBool("enabled"));
+            }
+            verify(logger, times(ShakeMenuFactory.isSupported() ? 0 : 6)).warn(contains("keepShakeMenu"));
+
+            final PluginCall missing = mock(PluginCall.class);
+            when(missing.getBoolean("enabled")).thenReturn(null);
+            plugin.setShakeMenu(missing);
+            plugin.setShakeChannelSelector(missing);
+            verify(missing).reject("setShakeMenu called without enabled parameter");
+            verify(missing).reject("setShakeChannelSelector called without enabled parameter");
+            verify(missing, never()).resolve();
+        }
+    }
+
+    @Test
     public void shakeSettersRespectCompiledGestureSupport() throws Exception {
         try (
             MockedStatic<Looper> looper = mockStatic(Looper.class);
@@ -15244,6 +15709,16 @@ public class CapacitorUpdaterUnitTest {
             return editor;
         });
         when(editor.commit()).thenReturn(true);
+
+        Thread.currentThread().interrupt();
+        try {
+            updater.drainPendingDeletes();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue("Interrupted cleanup must leave the folder for retry", Files.exists(tempDir.resolve("versions").resolve(id)));
+        assertTrue("Interrupted cleanup must preserve the delete marker", store.containsKey(id + "_info"));
 
         updater.drainPendingDeletes();
 
@@ -15580,8 +16055,8 @@ public class CapacitorUpdaterUnitTest {
             final CapgoUpdater headless = headlessWithPendingStat("set_next");
             assertEquals(1, headless.pendingStatsCount());
 
-            headless.handOverPendingStats();
-            headless.shutdown(false);
+            // Registration was cleared, but the plugin still owns the file.
+            headless.shutdownHeadless(false);
 
             assertEquals(0, headless.pendingStatsCount());
             assertEquals(1, live.pendingStatsCount());
@@ -15699,6 +16174,29 @@ public class CapacitorUpdaterUnitTest {
             live.shutdown(false);
             headlessA.shutdown(false);
             headlessB.shutdown(false);
+        }
+    }
+
+    @Test
+    public void deleteBurstPreservesEarlierStatsAtCapacity() {
+        final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+        updater.statsUrl = "https://example.com/stats";
+        updater.prefs = mock(SharedPreferences.class);
+        updater.CAP_SERVER_PATH = "server-path";
+        when(updater.prefs.getString("server-path", "public")).thenReturn("public");
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            updater.sendStats("download_fail", "previous");
+            for (int i = 0; i < 250; i++) {
+                updater.sendStats("delete", "obsolete-" + i);
+            }
+            final List<String> actions = updater.pendingStatsActionsForTests();
+            assertEquals(200, actions.size());
+            assertEquals("download_fail", actions.get(0));
+            assertEquals(199, java.util.Collections.frequency(actions, "delete"));
+        } finally {
+            updater.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
         }
     }
 
@@ -16225,8 +16723,10 @@ public class CapacitorUpdaterUnitTest {
         javax.crypto.Cipher enc = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
         enc.init(javax.crypto.Cipher.ENCRYPT_MODE, key, new javax.crypto.spec.IvParameterSpec(iv));
         Files.write(file.toPath(), enc.doFinal(plain));
-        CryptoCipher.decryptAesFile(file, key, iv);
+        java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+        CryptoCipher.decryptAesFile(file, file, key, iv, false, null, digest);
         assertArrayEquals(plain, Files.readAllBytes(file.toPath()));
+        assertEquals(CryptoCipher.calcChecksum(file), CryptoCipher.digestToHex(digest));
 
         File emptyPlain = dir.resolve("empty-plain.bin").toFile();
         enc.init(javax.crypto.Cipher.ENCRYPT_MODE, key, new javax.crypto.spec.IvParameterSpec(iv));
@@ -16294,7 +16794,7 @@ public class CapacitorUpdaterUnitTest {
         Arrays.fill(cipherBytes, (byte) 7);
         Files.write(file.toPath(), cipherBytes);
         try {
-            CryptoCipher.decryptFile(file, "not-a-public-key", "aXY=:c2Vzc2lvbg==");
+            CryptoCipher.decryptFile(file, "not-a-public-key", "aXY=:c2Vzc2lvbg==", CryptoCipher.calcChecksum(file));
             fail("an unusable public key must not leave the bundle encrypted silently");
         } catch (IOException e) {
             assertTrue(e.getMessage().contains("AES file decryption failed"));

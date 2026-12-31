@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+
+import { CapacitorUpdaterWeb } from '../src/web';
 
 type Listener = (event: unknown) => void;
 
@@ -92,6 +94,7 @@ function installMockBrowser(options: {
   const pendingGoPopstates: (() => Promise<void>)[] = [];
 
   const location = {
+    origin,
     href: new URL(options.initialPath, origin).toString(),
   };
 
@@ -377,29 +380,217 @@ async function withWebViewStatsHarness(
   }
 }
 
-// Module instances from earlier tests keep native-subscribe retry timers running (up to 2 s). If one
-// fires while a later test has swapped in a queued setTimeout, its follow-up retry lands in that test's
-// queue and the test runs the wrong callback. Cancel every real timer when its test ends.
+// A native subscription retry from a previous browser can otherwise run during
+// withQueuedTimeouts and enter the next test's retry or rewind queue.
 const realSetTimeout = globalThis.setTimeout;
-const liveTimers = new Set<ReturnType<typeof setTimeout>>();
-globalThis.setTimeout = ((handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-  const id = realSetTimeout(() => {
-    liveTimers.delete(id);
-    handler(...args);
-  }, ms);
-  liveTimers.add(id);
-  return id;
-}) as typeof setTimeout;
+const browserTimers = new Set<ReturnType<typeof setTimeout>>();
+
+beforeEach(() => {
+  globalThis.setTimeout = new Proxy(realSetTimeout, {
+    apply(target, thisArg, args) {
+      const timer = Reflect.apply(target, thisArg, args);
+      browserTimers.add(timer);
+      return timer;
+    },
+  });
+});
 
 afterEach(() => {
-  restoreGlobals();
-  for (const id of liveTimers) {
-    clearTimeout(id);
+  globalThis.setTimeout = realSetTimeout;
+  for (const timer of browserTimers) {
+    clearTimeout(timer);
   }
-  liveTimers.clear();
+  browserTimers.clear();
+  restoreGlobals();
 });
 
 describe('src/history.ts', () => {
+  function intactReload() {
+    const stack = ['/a', '/b?q=1#top', '/a'];
+    const env = installMockBrowser({
+      initialPath: stack[0],
+      keepFlag: true,
+      readyState: 'loading',
+      stored: { stack, index: 2 },
+    });
+    env.history.replaceState({ id: 0 }, '', stack[0]);
+    env.history.pushState({ id: 1 }, '', stack[1]);
+    env.history.pushState({ id: 2 }, '', stack[2]);
+    env.originalPushCalls.length = 0;
+    env.originalReplaceCalls.length = 0;
+    const entries = stack.map((path, index) => ({ index, sameDocument: true, url: 'https://app.local' + path }));
+    const navigation = {
+      get currentEntry() {
+        return entries[env.browserIndex];
+      },
+      entries: () => entries,
+    };
+    env.window.navigation = navigation;
+    env.window.performance = { getEntriesByType: () => [{ type: 'reload' }] };
+    env.window.__capgoKeepUrlPathAfterReload = true;
+    const listener = captureKeepUrlPathListener(env);
+    return { env, entries, navigation, listener };
+  }
+
+  it('keeps distinct router states on an intact reload and still notifies listeners once', async () => {
+    const { env } = intactReload();
+    await loadHistoryFresh();
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.originalReplaceCalls).toEqual([]);
+    expect(env.originalPushCalls).toEqual([]);
+    expect(env.popstateEvents).toHaveLength(1);
+    env.history.go(-1);
+    expect(env.history.state).toEqual({ id: 1 });
+    env.history.go(-1);
+    expect(env.history.state).toEqual({ id: 0 });
+    const saved = () => JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
+    expect(saved().index).toBe(0);
+    env.history.go(2);
+    expect(env.history.state).toEqual({ id: 2 });
+    expect(saved().index).toBe(2);
+    env.history.go(-2);
+    env.history.pushState({ id: 3 }, '', '/c');
+    expect(saved()).toEqual({ stack: ['/a', '/c'], index: 1 });
+    expect(env.browserStack).toEqual(['/a', '/c']);
+  });
+
+  it.each(['changed hash', 'missing API', 'throwing API', 'different document', 'trimmed stack'])(
+    'falls back to URL tracking when traversing duplicates with %s',
+    async (scenario) => {
+      const { env, entries, navigation } = intactReload();
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      if (scenario === 'changed hash') entries[1].url += '2';
+      if (scenario === 'missing API') delete env.window.navigation;
+      if (scenario === 'throwing API') {
+        navigation.entries = () => {
+          throw new Error('unavailable');
+        };
+      }
+      if (scenario === 'different document') entries[1].sameDocument = false;
+      if (scenario === 'trimmed stack') entries.push({ ...entries[2], index: 3 });
+      env.history.go(-2);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').index).toBe(2);
+    },
+  );
+
+  it('keeps delayed native activation on the replay path even when entries match', async () => {
+    const { env, listener } = intactReload();
+    delete env.window.__capgoKeepUrlPathAfterReload;
+    await loadHistoryFresh();
+    listener.getCallback()!({ enabled: true });
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.originalPushCalls).toEqual(['/b?q=1#top', '/a']);
+  });
+
+  it.each(['pushState', 'replaceState'] as const)(
+    'tracks a same-URL jump before an earlier router listener calls %s',
+    async (method) => {
+      const { env } = intactReload();
+      let armed = false;
+      window.addEventListener('popstate', () => {
+        if (armed) env.history[method]({ id: 3 }, '', '/c');
+      });
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      armed = true;
+      env.history.go(-2);
+      const expected = method === 'pushState' ? ['/a', '/c'] : ['/c', '/b?q=1#top', '/a'];
+      expect(env.browserStack).toEqual(expected);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+        stack: expected,
+        index: env.browserIndex,
+      });
+    },
+  );
+
+  it.each(['pushState', 'replaceState'] as const)(
+    'keeps the traversed cursor when an earlier router listener throws in %s',
+    async (method) => {
+      const { env } = intactReload();
+      let armed = false;
+      window.addEventListener('popstate', () => {
+        if (!armed) return;
+        expect(() => env.history[method](() => undefined, '', '/rejected')).toThrow('DataCloneError');
+        expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').index).toBe(0);
+      });
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      armed = true;
+      env.history.go(-2);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+        stack: ['/a', '/b?q=1#top', '/a'],
+        index: 0,
+      });
+    },
+  );
+
+  it('avoids scanning navigation entries on ordinary push and replace calls', async () => {
+    const { env, navigation } = intactReload();
+    await loadHistoryFresh();
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    env.history.go(-1);
+    let scans = 0;
+    navigation.entries = () => {
+      scans++;
+      return [];
+    };
+    env.history.replaceState(null, '', '/unique');
+    env.history.pushState(null, '', '/other');
+    expect(scans).toBe(0);
+  });
+
+  it('uses the traversed cursor for replaceState on duplicate paths', async () => {
+    const { env } = intactReload();
+    await loadHistoryFresh();
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    env.history.go(-2);
+    env.history.replaceState(null, '', '/first');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/first', '/b?q=1#top', '/a'],
+      index: 0,
+    });
+  });
+
+  it.each([
+    'navigate',
+    'foreign origin',
+    'other document',
+    'hash mismatch',
+    'extra entry',
+    'wrong index',
+    'missing entries',
+    'throwing entries',
+    'startup replace',
+    'opaque origin',
+    'invalid stored index',
+  ])('replays instead of assuming intact history for %s', async (scenario) => {
+    const { env, entries, navigation } = intactReload();
+    if (scenario === 'navigate') env.window.performance = { getEntriesByType: () => [{ type: 'navigate' }] };
+    if (scenario === 'foreign origin') entries[0].url = 'https://other.local/a';
+    if (scenario === 'other document') entries[0].sameDocument = false;
+    if (scenario === 'hash mismatch') entries[1].url = 'https://app.local/b?q=1#other';
+    if (scenario === 'extra entry') entries.push({ ...entries[2], index: 3 });
+    if (scenario === 'wrong index') env.window.navigation = { ...navigation, currentEntry: entries[0] };
+    if (scenario === 'missing entries') env.window.navigation = { currentEntry: entries[2] };
+    if (scenario === 'throwing entries')
+      navigation.entries = () => {
+        throw new Error('unavailable');
+      };
+    if (scenario === 'opaque origin') (env.window.location as { origin: string }).origin = 'null';
+    if (scenario === 'invalid stored index') {
+      env.sessionStorage.setItem(
+        '__capgo_history_stack__',
+        JSON.stringify({ stack: ['/a', '/b?q=1#top', '/a'], index: 4 }),
+      );
+    }
+    await loadHistoryFresh();
+    if (scenario === 'startup replace') env.history.replaceState({ changed: true }, '', '/a');
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.originalPushCalls).toEqual(['/b?q=1#top', '/a']);
+    expect(env.popstateEvents).toHaveLength(1);
+  });
+
   it('does not overwrite stored query/hash before restoreHistory runs on DOMContentLoaded', async () => {
     const env = installMockBrowser({
       initialPath: '/items',
@@ -444,6 +635,34 @@ describe('src/history.ts', () => {
     expect(stored).toEqual({ stack: ['/start?tab=1#hero'], index: 0 });
     expect(env.originalPushCalls).toEqual([]);
     expect(env.originalReplaceCalls).toEqual([]);
+  });
+
+  it('records push and replace URLs without reading history.state after restoration', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    await loadHistoryFresh();
+
+    let acceptedState: unknown;
+    Object.defineProperty(env.history, 'state', {
+      get() {
+        throw new Error('URL tracking should not read history.state');
+      },
+      set(value: unknown) {
+        acceptedState = value;
+      },
+    });
+
+    env.history.pushState({ page: 1 }, '', '/items?page=1');
+    expect(acceptedState).toEqual({ page: 1 });
+    env.history.replaceState({ page: 2 }, '', '/items?page=2#top');
+    expect(acceptedState).toEqual({ page: 2 });
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/items?page=2#top'],
+      index: 2,
+    });
   });
 
   it('does not replay restoreHistory twice on duplicate enabled events', async () => {
@@ -914,6 +1133,89 @@ describe('src/webview-stats-bootstrap.ts', () => {
     );
   });
 
+  it.each([0, 5])('skips surplus rejection reads when startup fills the budget after %i sends', async (sent) => {
+    await withWebViewStatsHarness(
+      { initialPath: '/startup-budget', readyState: 'loading', withPlugin: false },
+      async ({ env, reported }) => {
+        await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+        env.window.__capgoWebViewReportsSent = sent;
+        const messages = Array.from({ length: 20 - sent }, (_, i) => `startup ${i}`);
+        for (const reason of messages) {
+          env.dispatchWindowEvent({ type: 'unhandledrejection', reason } as unknown as MockEvent);
+        }
+        expect(env.window.__capgoWebViewStartupQueue).toHaveLength(messages.length);
+        expect(reported).toHaveLength(0);
+
+        let reads = 0;
+        const surplus = {
+          type: 'unhandledrejection',
+          get reason() {
+            reads += 1;
+            return 'surplus';
+          },
+        } as unknown as MockEvent;
+        env.dispatchWindowEvent(surplus);
+        expect(reads).toBe(0);
+
+        installIosUpdater(env, {
+          reportWebViewError: (payload: Record<string, string>) => {
+            reported.push(payload);
+          },
+        });
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        env.dispatchWindowEvent(surplus);
+        expect(reads).toBe(0);
+        expect(env.window.__capgoWebViewStartupQueue).toHaveLength(0);
+        expect(env.window.__capgoWebViewReportsSent).toBe(20);
+        expect(reported.map((payload) => payload.message)).toEqual(messages);
+      },
+    );
+  });
+
+  it('reads rejection reasons once after handoff and skips event details at the shared cap', async () => {
+    await withWebViewStatsHarness(
+      { initialPath: '/capture-budget', readyState: 'loading' },
+      async ({ env, reported, docListeners }) => {
+        await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+        env.window.__capgoWebViewReportsSent = 19;
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+
+        let reads = 0;
+        const rejection = {
+          type: 'unhandledrejection',
+          get reason() {
+            reads += 1;
+            return 'last report';
+          },
+        } as unknown as MockEvent;
+        env.dispatchWindowEvent(rejection);
+        expect(reads).toBe(1);
+        expect(reported).toMatchObject([{ type: 'unhandled_rejection', message: 'last report' }]);
+        expect(env.window.__capgoWebViewReportsSent).toBe(20);
+
+        env.dispatchWindowEvent(rejection);
+        env.dispatchWindowEvent({
+          type: 'error',
+          get target() {
+            reads += 1;
+            return env.window;
+          },
+        } as unknown as MockEvent);
+        for (const listener of docListeners.get('securitypolicyviolation') ?? []) {
+          listener({
+            get violatedDirective() {
+              reads += 1;
+              return 'script-src';
+            },
+          });
+        }
+        expect(reads).toBe(1);
+        expect(reported).toHaveLength(1);
+        expect(env.window.__capgoWebViewReportsSent).toBe(20);
+      },
+    );
+  });
+
   it('deduplicates repeated startup errors before consuming the shared 20-report budget across bootstrap and main reporter', async () => {
     await withWebViewStatsHarness(
       {
@@ -1210,6 +1512,44 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       console.info = origInfo;
     }
   });
+
+  for (const enabled of [true, false]) {
+    it(`buffers only URLs through fresh iOS listener retries and traversal (enabled=${enabled})`, async () => {
+      const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
+      installIosUpdater(env);
+      let reads = 0;
+      let currentState: unknown = null;
+      Object.defineProperty(env.history, 'state', {
+        get() {
+          reads++;
+          return currentState;
+        },
+        set(value) {
+          currentState = value;
+        },
+      });
+
+      await withQueuedTimeouts(async (retries) => {
+        await loadHistoryFresh();
+        env.history.pushState({ page: 1 }, '', '/one');
+        env.history.replaceState({ page: 2 }, '', '/two');
+        const { getCallback } = captureKeepUrlPathListener(env);
+        retries.shift()!();
+        env.history.pushState({ page: 3 }, '', '/three');
+        env.history.go(-1);
+        expect(currentState).toEqual({ page: 2 });
+        expect(reads).toBe(0);
+        expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+
+        getCallback()!({ enabled });
+        const stored = env.sessionStorage.getItem('__capgo_history_stack__');
+        expect(JSON.parse(stored ?? 'null')).toEqual(
+          enabled ? { stack: ['/fresh', '/two', '/three'], index: 1 } : null,
+        );
+        expect(env.goCalls).toEqual([-1]);
+      });
+    });
+  }
 
   it('buffers startup navigation before native keepUrlPathAfterReload flag arrives on iOS', async () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
@@ -2262,335 +2602,6 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     });
   });
 
-  it('preserves Date, Map, Set, RegExp, typed arrays, and circular references when structuredClone is unavailable', async () => {
-    const originalStructuredClone = globalThis.structuredClone;
-    Object.defineProperty(globalThis, 'structuredClone', {
-      value: undefined,
-      configurable: true,
-      writable: true,
-    });
-    try {
-      const env = installMockBrowser({
-        initialPath: '/origin',
-        readyState: 'complete',
-        keepFlag: true,
-        stored: { stack: ['/a', '/b'], index: 1 },
-        asyncGo: true,
-      });
-      const { getCallback } = captureKeepUrlPathListener(env);
-      await loadHistoryFresh();
-      const date = new Date('2026-06-01T12:34:56.789Z');
-      const map = new Map<unknown, unknown>([
-        ['k', { nested: 42 }],
-        [date, 'selected'],
-      ]);
-      const set = new Set<string>(['one', 'two']);
-      const regex = /abc/gi;
-      regex.lastIndex = 2;
-      const bytes = new Uint8Array([1, 2, 3]);
-      const sharedBuffer = new ArrayBuffer(8);
-      const view = new Uint16Array(sharedBuffer, 4, 2);
-      view[0] = 0x1234;
-      view[1] = 0x5678;
-      const dataView = new DataView(sharedBuffer, 2, 4);
-      const ownProto = JSON.parse('{"__proto__":{"route":"detail"},"ok":1}') as Record<string, unknown>;
-      const sparse = new Array<unknown>(4);
-      sparse[2] = 'detail';
-      (sparse as unknown as Record<string, unknown>).route = 'home';
-      const circular: Record<string, unknown> = {
-        date,
-        regex,
-        regexAlias: regex,
-        map,
-        set,
-        bytes,
-        sharedBuffer,
-        view,
-        viewAlias: view,
-        dataView,
-        ownProto,
-        sparse,
-      };
-      circular.self = circular;
-
-      env.history.pushState(circular, '', '/c');
-      // Mutate caller object after capture to prove snapshot is cloned, not shared.
-      date.setUTCFullYear(2000);
-      map.set('k', 'mutated');
-      set.add('three');
-      bytes[0] = 9;
-      view[0] = 0xffff;
-
-      getCallback()!({ enabled: true });
-      await env.flushPendingGoPopstates();
-      const restored = env.history.state as Record<string, unknown>;
-      expect(restored.date).toBeInstanceOf(Date);
-      expect((restored.date as Date).toISOString()).toBe('2026-06-01T12:34:56.789Z');
-      expect(restored.map).toBeInstanceOf(Map);
-      const restoredMap = restored.map as Map<unknown, unknown>;
-      expect(restoredMap.get('k')).toEqual({ nested: 42 });
-      expect(restoredMap.get(restored.date)).toBe('selected');
-      expect(restored.set).toBeInstanceOf(Set);
-      expect(Array.from(restored.set as Set<string>)).toEqual(['one', 'two']);
-      expect(restored.regex).toBeInstanceOf(RegExp);
-      expect(restored.regexAlias).toBe(restored.regex);
-      expect((restored.regex as RegExp).source).toBe('abc');
-      expect((restored.regex as RegExp).flags).toBe('gi');
-      expect((restored.regex as RegExp).lastIndex).toBe(2);
-      expect(restored.bytes).toBeInstanceOf(Uint8Array);
-      expect(Array.from(restored.bytes as Uint8Array)).toEqual([1, 2, 3]);
-      const restoredBuffer = restored.sharedBuffer as ArrayBuffer;
-      const restoredView = restored.view as Uint16Array;
-      const restoredDataView = restored.dataView as DataView;
-      expect(restoredBuffer).toBeInstanceOf(ArrayBuffer);
-      expect(restoredBuffer.byteLength).toBe(8);
-      expect(restoredView).toBeInstanceOf(Uint16Array);
-      expect(restoredView.byteOffset).toBe(4);
-      expect(restoredView.byteLength).toBe(4);
-      expect(restoredView).toHaveLength(2);
-      expect(restoredView.buffer).toBe(restoredBuffer);
-      expect(restoredView[0]).toBe(0x1234);
-      expect(restoredView[1]).toBe(0x5678);
-      expect(restored.viewAlias).toBe(restoredView);
-      expect(restoredDataView).toBeInstanceOf(DataView);
-      expect(restoredDataView.byteOffset).toBe(2);
-      expect(restoredDataView.byteLength).toBe(4);
-      expect(restoredDataView.buffer).toBe(restoredBuffer);
-      const restoredProto = restored.ownProto as Record<string, unknown>;
-      expect(Object.prototype.hasOwnProperty.call(restoredProto, '__proto__')).toBe(true);
-      expect(Object.getOwnPropertyDescriptor(restoredProto, '__proto__')?.value).toEqual({ route: 'detail' });
-      expect(restoredProto.ok).toBe(1);
-      const restoredSparse = restored.sparse as unknown[];
-      expect(Array.isArray(restoredSparse)).toBe(true);
-      expect(restoredSparse).toHaveLength(4);
-      expect(0 in restoredSparse).toBe(false);
-      expect(1 in restoredSparse).toBe(false);
-      expect(2 in restoredSparse).toBe(true);
-      expect(restoredSparse[2]).toBe('detail');
-      expect(3 in restoredSparse).toBe(false);
-      expect((restoredSparse as unknown as Record<string, unknown>).route).toBe('home');
-      expect(restored.self).toBe(restored);
-    } finally {
-      Object.defineProperty(globalThis, 'structuredClone', {
-        value: originalStructuredClone,
-        configurable: true,
-        writable: true,
-      });
-    }
-  });
-
-  it('releases startup state snapshots when native disables history or enables without saved history', async () => {
-    const createSnapshot = () => ({ payload: new Uint8Array(64).fill(7), nonCloneable: () => undefined });
-    const runGcIfAvailable = () => {
-      const gc = (globalThis as { Bun?: { gc?: (sync?: boolean) => void } }).Bun?.gc;
-      gc?.(true);
-    };
-
-    const envDisabled = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
-    installIosUpdater(envDisabled);
-    const listenerDisabled = captureKeepUrlPathListener(envDisabled);
-    await loadHistoryFresh();
-    let disabledRef: WeakRef<object>;
-    {
-      const snap = createSnapshot();
-      disabledRef = new WeakRef(snap);
-      envDisabled.history.pushState(snap, '', '/pushed');
-    }
-    listenerDisabled.getCallback()!({ enabled: false });
-    envDisabled.history.replaceState(null, '', '/pushed');
-    runGcIfAvailable();
-    expect(disabledRef.deref()).toBeUndefined();
-
-    restoreGlobals();
-    const envEmpty = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
-    installIosUpdater(envEmpty);
-    const listenerEmpty = captureKeepUrlPathListener(envEmpty);
-    await loadHistoryFresh();
-    let emptyRef: WeakRef<object>;
-    {
-      const snap = createSnapshot();
-      emptyRef = new WeakRef(snap);
-      envEmpty.history.pushState(snap, '', '/pushed');
-    }
-    listenerEmpty.getCallback()!({ enabled: true });
-    envEmpty.history.replaceState(null, '', '/pushed');
-    runGcIfAvailable();
-    expect(emptyRef.deref()).toBeUndefined();
-  });
-
-  it('distinguishes equal-URL restore targets when an earlier popstate listener mutates history', async () => {
-    // 1. Earlier popstate listener calls replaceState('/e') after go(-1) lands at index 1 of ['/a', '/same', '/same'].
-    const envReplace = installMockBrowser({
-      initialPath: '/origin',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/a', '/same', '/same'], index: 1 },
-      asyncGo: true,
-    });
-    let replaced = false;
-    (envReplace.window.addEventListener as (type: string, fn: Listener) => void)('popstate', () => {
-      if (!replaced) {
-        replaced = true;
-        envReplace.history.replaceState({}, '', '/e');
-      }
-    });
-    const listenerReplace = captureKeepUrlPathListener(envReplace);
-    await loadHistoryFresh();
-    listenerReplace.getCallback()!({ enabled: true });
-    // Real browsers dispatch queued history.go() popstates in a new task after microtasks settle.
-    await Promise.resolve();
-    await envReplace.flushPendingGoPopstates();
-    expect(replaced).toBe(true);
-    expect(envReplace.browserStack).toEqual(['/a', '/e', '/same']);
-    expect(envReplace.browserIndex).toBe(1);
-    expect(JSON.parse(envReplace.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/e', '/same'],
-      index: 1,
-    });
-
-    // 2. Earlier popstate listener calls pushState('/e') after go(-1) lands at index 1.
-    restoreGlobals();
-    const envPush = installMockBrowser({
-      initialPath: '/origin',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/a', '/same', '/same'], index: 1 },
-      asyncGo: true,
-    });
-    let pushed = false;
-    (envPush.window.addEventListener as (type: string, fn: Listener) => void)('popstate', () => {
-      if (!pushed) {
-        pushed = true;
-        envPush.history.pushState({}, '', '/e');
-      }
-    });
-    const listenerPush = captureKeepUrlPathListener(envPush);
-    await loadHistoryFresh();
-    listenerPush.getCallback()!({ enabled: true });
-    await Promise.resolve();
-    await envPush.flushPendingGoPopstates();
-    expect(pushed).toBe(true);
-    expect(envPush.browserStack).toEqual(['/a', '/same', '/e']);
-    expect(envPush.browserIndex).toBe(2);
-    expect(JSON.parse(envPush.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/same', '/e'],
-      index: 2,
-    });
-
-    // 3. Synchronous pushState('/d') immediately after restoreHistory() on equal-URL entries still aligns before recording.
-    restoreGlobals();
-    const envSync = installMockBrowser({
-      initialPath: '/origin',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/a', '/same', '/same'], index: 1 },
-      asyncGo: true,
-    });
-    const listenerSync = captureKeepUrlPathListener(envSync);
-    await loadHistoryFresh();
-    listenerSync.getCallback()!({ enabled: true });
-    envSync.history.pushState({ step: 'd' }, '', '/d');
-    await envSync.flushPendingGoPopstates();
-    expect(JSON.parse(envSync.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/same', '/same', '/d'],
-      index: 2,
-    });
-  });
-
-  it('keeps stored index aligned when pushState, replaceState, early popstate push, or throwing push runs during a pending restore traversal', async () => {
-    // 1. pushState('/d') before queued history.go(-1) fires popstate.
-    const envPush = installMockBrowser({
-      initialPath: '/origin',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/a', '/b', '/c'], index: 1 },
-      asyncGo: true,
-    });
-    const listenerPush = captureKeepUrlPathListener(envPush);
-    await loadHistoryFresh();
-    listenerPush.getCallback()!({ enabled: true });
-    expect(envPush.goCalls).toEqual([-1]);
-    envPush.history.pushState({ step: 'd' }, '', '/d');
-    await envPush.flushPendingGoPopstates();
-    expect(JSON.parse(envPush.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/b', '/c', '/d'],
-      index: 2,
-    });
-    expect(envPush.browserStack[envPush.browserIndex]).toBe('/c');
-
-    // 2. replaceState('/c2') before queued history.go(-1) fires popstate.
-    restoreGlobals();
-    const envReplace = installMockBrowser({
-      initialPath: '/origin',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/a', '/b', '/c'], index: 1 },
-      asyncGo: true,
-    });
-    const listenerReplace = captureKeepUrlPathListener(envReplace);
-    await loadHistoryFresh();
-    listenerReplace.getCallback()!({ enabled: true });
-    expect(envReplace.goCalls).toEqual([-1]);
-    envReplace.history.replaceState({ step: 'c2' }, '', '/c2');
-    await envReplace.flushPendingGoPopstates();
-    expect(JSON.parse(envReplace.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/b', '/c2'],
-      index: 1,
-    });
-    expect(envReplace.browserStack[envReplace.browserIndex]).toBe('/b');
-
-    // 3. Earlier popstate listener calls pushState('/e') after go(-1) lands on '/b'.
-    restoreGlobals();
-    const envEarlyPop = installMockBrowser({
-      initialPath: '/origin',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/a', '/b', '/c'], index: 1 },
-      asyncGo: true,
-    });
-    let earlyPopTriggered = false;
-    (envEarlyPop.window.addEventListener as (type: string, fn: Listener) => void)('popstate', () => {
-      if (!earlyPopTriggered) {
-        earlyPopTriggered = true;
-        envEarlyPop.history.pushState({ step: 'e' }, '', '/e');
-      }
-    });
-    const listenerEarlyPop = captureKeepUrlPathListener(envEarlyPop);
-    await loadHistoryFresh();
-    listenerEarlyPop.getCallback()!({ enabled: true });
-    expect(envEarlyPop.goCalls).toEqual([-1]);
-    await envEarlyPop.flushPendingGoPopstates();
-    expect(earlyPopTriggered).toBe(true);
-    expect(JSON.parse(envEarlyPop.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/b', '/e'],
-      index: 2,
-    });
-
-    // 4. Throwing pushState before queued history.go(-1) fires leaves stored state untouched.
-    restoreGlobals();
-    const envThrow = installMockBrowser({
-      initialPath: '/origin',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/a', '/b', '/c'], index: 1 },
-      asyncGo: true,
-    });
-    const listenerThrow = captureKeepUrlPathListener(envThrow);
-    await loadHistoryFresh();
-    listenerThrow.getCallback()!({ enabled: true });
-    expect(envThrow.goCalls).toEqual([-1]);
-    expect(() => envThrow.history.pushState(() => undefined, '', '/d')).toThrow('DataCloneError');
-    expect(JSON.parse(envThrow.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/b', '/c'],
-      index: 1,
-    });
-    await envThrow.flushPendingGoPopstates();
-    expect(JSON.parse(envThrow.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/b', '/c'],
-      index: 1,
-    });
-  });
-
   it('keeps retained bound History methods and host wrappers working after retry exhaustion', async () => {
     const env2 = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
     (env2.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
@@ -2737,5 +2748,61 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     await androidWrapped.notifyAppReady();
     expect(capturedReadyArg).toBeUndefined();
     await expect(androidWrapped.isShakeMenuEnabled()).rejects.toBe(unimplemented);
+  });
+});
+
+describe('src/web.ts', () => {
+  it('handles missing or null options in getMissingBundleFiles without throwing', async () => {
+    const web = new CapacitorUpdaterWeb();
+    const resUndefined = await web.getMissingBundleFiles(undefined as never);
+    expect(resUndefined).toEqual({ missing: [], total: 0, missingCount: 0, reusableCount: 0 });
+
+    const resNull = await web.getMissingBundleFiles(null as never);
+    expect(resNull).toEqual({ missing: [], total: 0, missingCount: 0, reusableCount: 0 });
+
+    const resEmpty = await web.getMissingBundleFiles({} as never);
+    expect(resEmpty).toEqual({ missing: [], total: 0, missingCount: 0, reusableCount: 0 });
+
+    const entry = { file_name: 'index.html', file_hash: 'abc', download_url: 'https://example.com/index.html' };
+    const resValid = await web.getMissingBundleFiles({ manifest: [entry] });
+    expect(resValid).toEqual({ missing: [entry], total: 1, missingCount: 1, reusableCount: 0 });
+  });
+
+  it('handles missing or null options in getBundleDownloadSize without throwing', async () => {
+    const web = new CapacitorUpdaterWeb();
+    const resUndefined = await web.getBundleDownloadSize(undefined as never);
+    expect(resUndefined).toEqual({ totalSize: 0, knownFiles: 0, unknownFiles: 0, files: [] });
+
+    const resNull = await web.getBundleDownloadSize(null as never);
+    expect(resNull).toEqual({ totalSize: 0, knownFiles: 0, unknownFiles: 0, files: [] });
+
+    const entry = { file_name: 'app.js', file_hash: 'def', download_url: 'https://example.com/app.js' };
+    const resValid = await web.getBundleDownloadSize({ manifest: [entry] });
+    expect(resValid).toEqual({
+      totalSize: 0,
+      knownFiles: 0,
+      unknownFiles: 1,
+      files: [
+        {
+          file_name: 'app.js',
+          file_hash: 'def',
+          download_url: 'https://example.com/app.js',
+          error: 'unavailable',
+        },
+      ],
+    });
+  });
+
+  it('throws an Error instance with platform_not_supported from listChannels', async () => {
+    const web = new CapacitorUpdaterWeb();
+    let caught: unknown;
+    try {
+      await web.listChannels();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe('Cannot listChannels in web');
+    expect((caught as { error?: string }).error).toBe('platform_not_supported');
   });
 });

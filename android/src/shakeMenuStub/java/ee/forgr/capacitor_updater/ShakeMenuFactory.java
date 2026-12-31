@@ -8,9 +8,7 @@ package ee.forgr.capacitor_updater;
 
 import com.getcapacitor.BridgeActivity;
 
-/**
- * No-op factory compiled when `cap sync` excludes native gestures.
- */
+/** No-op factory compiled when cap sync excludes shake menu gestures. */
 final class ShakeMenuFactory {
 
     private ShakeMenuFactory() {}

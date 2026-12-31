@@ -57,10 +57,10 @@ final class AppHealthTracker {
         defaults.synchronize()
     }
 
-    func startSession() {
+    func startSession(isForeground: Bool = true) {
         let defaults = UserDefaults.standard
         defaults.set(UUID().uuidString, forKey: appSessionIdDefaultsKey)
-        defaults.set(true, forKey: appSessionForegroundDefaultsKey)
+        defaults.set(isForeground, forKey: appSessionForegroundDefaultsKey)
         defaults.set(String(Int64(Date().timeIntervalSince1970 * 1000)), forKey: appSessionStartedAtDefaultsKey)
         defaults.synchronize()
     }
