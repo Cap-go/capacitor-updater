@@ -75,7 +75,7 @@ const DETERMINISTIC_JOB_PATTERNS = [
   /^guard_swiftpm_version$/,
   /^build_android(?:_next_capacitor)?$/,
   /^build_ios$/,
-  /^verify_packed_ios$/,
+  /^verify_packed_(?:ios|android)$/,
   /^Build code and test$/,
   /^Build iOS native tests$/,
   /^Build Maestro web assets$/,
