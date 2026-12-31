@@ -1267,6 +1267,30 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
   });
 
+  it('persists buffered iOS startup navigation after a transient read failure during deferred init', async () => {
+    const env = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
+    let failReads = true;
+    env.sessionStorage.getItem = (key: string) => {
+      if (failReads) {
+        throw new Error('SecurityError');
+      }
+      return origGet(key);
+    };
+    await loadHistoryFresh();
+    failReads = false;
+    env.history.pushState({}, '', '/one');
+    env.history.pushState({}, '', '/two');
+    await Promise.resolve();
+
+    getCallback()!({ enabled: true });
+    expect(JSON.parse(origGet('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/one', '/two'],
+      index: 2,
+    });
+  });
+
   it('discards buffered startup navigation and unpatches history when native flag is false', async () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
     const origPush = env.history.pushState;

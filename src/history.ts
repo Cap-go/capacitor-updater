@@ -239,7 +239,13 @@ if (isBrowser) {
       try {
         raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
       } catch {
-        lastReadFailed = true;
+        if (!lastReadFailed) {
+          lastReadFailed = true;
+          // Only guard writes in the same synchronous operation; later operations re-read storage themselves.
+          queueMicrotask(() => {
+            lastReadFailed = false;
+          });
+        }
         invalidateStoredCache();
         return { stack: [], index: -1 };
       }
