@@ -205,6 +205,7 @@ try {
     }
   }
   const bundles = [];
+  const checksumFormats = new Set();
   for (const testCase of cases) {
     const { zip, checksum, zipPath, files } = await testCase.build();
     const encrypted = unwrap(
@@ -259,7 +260,7 @@ try {
       'Bundles zipped and encrypted by the Capgo CLI SDK (zipBundle + encryptBundle). The CLI is the source of truth; regenerate with `bun run generate:cli-crypto`.',
     cli: { package: '@capgo/cli', version: cliPackage.version },
     updaterVersion,
-    checksumFormat: [...checksumFormats].sort().join(','),
+    checksumFormat: [...checksumFormats].join(','),
     publicKey,
     bundles,
   };
