@@ -1358,10 +1358,11 @@ public class DownloadService extends Worker {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
-                if (entry != null && (entry.size < 0 || (entry.size > 0 && in.available() == entry.size))) {
+                final long sizeHint = entry != null && entry.size < 0 ? -1 : builtinAssetSizeHint(in);
+                if (entry != null && (entry.size < 0 || (entry.size > 0 && sizeHint == entry.size))) {
                     return entry.hash.equalsIgnoreCase(expectedHash);
                 }
-                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, builtinAssetSizeHint(in)));
+                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, sizeHint));
             }
         } catch (IOException e) {
             return false;
