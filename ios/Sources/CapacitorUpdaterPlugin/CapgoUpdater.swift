@@ -3708,6 +3708,19 @@ import UIKit
         _ = self.setNextBundle(next: Optional<String>.none)
     }
 
+    /// Persists (or clears) the queued next-bundle ID without emitting `setNext` events,
+    /// sending `set_next` stats, or rewriting the bundle's stored status.
+    func preserveNextBundleId(_ nextId: String?) {
+        nextBundleLock.lock()
+        if let nextId, !nextId.isEmpty {
+            UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        }
+        UserDefaults.standard.synchronize()
+        nextBundleLock.unlock()
+    }
+
     func finalizeResetTransition(previousBundleName: String, isInternal: Bool) {
         if !isInternal {
             self.sendStats(action: "reset", versionName: self.getCurrentBundle().getVersionName(), oldVersionName: previousBundleName)
@@ -4337,7 +4350,8 @@ import UIKit
     func getChannel(
         defaultChannelKey: String? = nil,
         defaultChannelFromSetChannelKey: String? = nil,
-        configDefaultChannel: String = ""
+        configDefaultChannel: String = "",
+        commitLocalChange: ((() -> Void) -> Bool)? = nil
     ) -> GetChannel {
         let getChannel: GetChannel = GetChannel()
         // Check if rate limit was exceeded
@@ -4430,13 +4444,20 @@ import UIKit
             getChannel.message = responseValue.message ?? ""
             getChannel.channel = responseValue.channel ?? ""
             getChannel.allowSet = responseValue.allowSet ?? true
-            persistDefaultChannelFromResponse(
-                channel: responseValue.channel,
-                status: responseValue.status,
-                defaultChannelKey: defaultChannelKey,
-                defaultChannelFromSetChannelKey: defaultChannelFromSetChannelKey,
-                configDefaultChannel: configDefaultChannel
-            )
+            let applyLocalChange = {
+                self.persistDefaultChannelFromResponse(
+                    channel: responseValue.channel,
+                    status: responseValue.status,
+                    defaultChannelKey: defaultChannelKey,
+                    defaultChannelFromSetChannelKey: defaultChannelFromSetChannelKey,
+                    configDefaultChannel: configDefaultChannel
+                )
+            }
+            if let commitLocalChange {
+                _ = commitLocalChange(applyLocalChange)
+            } else {
+                applyLocalChange()
+            }
         }
         return getChannel
     }

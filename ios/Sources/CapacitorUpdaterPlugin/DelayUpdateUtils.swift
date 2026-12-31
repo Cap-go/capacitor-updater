@@ -164,7 +164,7 @@ public class DelayUpdateUtils {
 
         case "date":
             if let value = value, !value.isEmpty {
-                if let date = parseDateCondition(value) {
+                if let date = Self.parseDateCondition(value) {
                     if Date() > date {
                         return ConditionCheckResult(
                             met: true,
@@ -291,7 +291,7 @@ public class DelayUpdateUtils {
 
     // MARK: - Helper methods
 
-    private func parseDateCondition(_ value: String) -> Date? {
+    static func parseDateCondition(_ value: String) -> Date? {
         let withFractionalSeconds = ISO8601DateFormatter()
         withFractionalSeconds.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = withFractionalSeconds.date(from: value) {
@@ -318,6 +318,33 @@ public class DelayUpdateUtils {
         }
 
         return nil
+    }
+
+    static func isValidDelayCondition(kind: String, value: String?) -> Bool {
+        switch kind {
+        case "kill":
+            return true
+        case "background":
+            guard let value, !value.isEmpty else {
+                return true
+            }
+            guard let milliseconds = Int64(value) else {
+                return false
+            }
+            return milliseconds >= 0
+        case "date":
+            guard let value, !value.isEmpty else {
+                return false
+            }
+            return parseDateCondition(value) != nil
+        case "nativeVersion":
+            guard let value, !value.isEmpty else {
+                return false
+            }
+            return (try? CapgoSemanticVersion(value)) != nil
+        default:
+            return false
+        }
     }
 
     private func toJson(object: Any) -> String {
