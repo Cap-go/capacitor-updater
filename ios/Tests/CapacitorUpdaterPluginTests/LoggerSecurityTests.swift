@@ -101,6 +101,76 @@ final class LoggerSecurityTests: XCTestCase {
         XCTAssertEqual(prefix + "é...", capped)
     }
 
+    func testCapWebViewLogPayloadFastPathForShortAndExactBoundaryPayloads() {
+        let logger = Logger(withTag: "LoggerSecurityTests")
+        XCTAssertEqual("", logger.capWebViewLogPayload(""))
+        XCTAssertEqual("short message", logger.capWebViewLogPayload("short message"))
+
+        let exactAscii = String(repeating: "a", count: Logger.maxWebViewLogPayloadChars)
+        XCTAssertEqual(exactAscii, logger.capWebViewLogPayload(exactAscii))
+
+        let exactMultibyte = String(repeating: "x", count: Logger.maxWebViewLogPayloadChars - 4) + "💡"
+        XCTAssertEqual(Logger.maxWebViewLogPayloadChars, exactMultibyte.utf8.count)
+        XCTAssertEqual(exactMultibyte, logger.capWebViewLogPayload(exactMultibyte))
+
+        let overByOne = exactAscii + "z"
+        XCTAssertEqual(exactAscii + "...", logger.capWebViewLogPayload(overByOne))
+    }
+
+    func testPublicLogMethodsPreserveFunctionReferenceSourceCompatibility() {
+        let logger = Logger(withTag: "CompatTests", options: Logger.Options(level: .debug))
+        var captured: [(level: String, message: String)] = []
+        logger.setJSLogHandler { level, message in
+            captured.append((level, message))
+        }
+
+        let debugSink: (String) -> Void = logger.debug
+        let infoSink: (String) -> Void = logger.info
+        let warnSink: (String) -> Void = logger.warn
+        let errorSink: (String) -> Void = logger.error
+        let logSink: (String) -> Void = logger.log
+
+        debugSink("d")
+        infoSink("i")
+        warnSink("w")
+        errorSink("e")
+        logSink("l")
+
+        XCTAssertEqual(captured.map(\.level), ["debug", "info", "warn", "error", "info"])
+    }
+
+    func testAutoclosureDoesNotEvaluateMessageWhenBelowLogLevel() {
+        let logger = Logger(withTag: "AutoclosureTests", options: Logger.Options(level: .info))
+        var evaluations = 0
+        func buildMessage(_ label: String) -> String {
+            evaluations += 1
+            return label
+        }
+
+        logger.debugLazy(buildMessage("debug-skipped"))
+        logger.logLazy(atLevel: .debug, message: buildMessage("log-debug-skipped"))
+        logger.logLazy(atLevel: .debug, label: "D", tag: "Tag", message: buildMessage("custom-debug-skipped"))
+        XCTAssertEqual(0, evaluations, "Disabled debug logs must never evaluate their autoclosure")
+
+        logger.level = .silent
+        logger.errorLazy(buildMessage("error-skipped"))
+        logger.warnLazy(buildMessage("warn-skipped"))
+        logger.infoLazy(buildMessage("info-skipped"))
+        XCTAssertEqual(0, evaluations, "Silent logger must never evaluate any log autoclosure")
+
+        logger.level = .warn
+        logger.infoLazy(buildMessage("info-still-skipped"))
+        XCTAssertEqual(0, evaluations)
+
+        logger.warnLazy(buildMessage("warn-evaluated"))
+        logger.errorLazy(buildMessage("error-evaluated"))
+        XCTAssertEqual(2, evaluations)
+
+        logger.level = .debug
+        logger.debugLazy(buildMessage("debug-evaluated"))
+        XCTAssertEqual(3, evaluations)
+    }
+
     func testSetJSLogHandlerCanBeCleared() {
         let logger = Logger(withTag: "LoggerSecurityTests")
         var callCount = 0

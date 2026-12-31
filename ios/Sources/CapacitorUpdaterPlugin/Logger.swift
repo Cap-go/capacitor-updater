@@ -1,6 +1,49 @@
 import Capacitor
 import Foundation
-import os.log
+import os
+#if canImport(Synchronization)
+import Synchronization
+#endif
+
+private protocol LogLevelStorage: AnyObject {
+    func load() -> Int
+    func store(_ value: Int)
+}
+
+#if canImport(Synchronization)
+@available(iOS 18.0, macOS 15.0, *)
+private final class AtomicLogLevelStorage: LogLevelStorage, @unchecked Sendable {
+    private let rawLevel: Atomic<Int>
+
+    init(_ initial: Int) {
+        self.rawLevel = Atomic(initial)
+    }
+
+    func load() -> Int {
+        rawLevel.load(ordering: .relaxed)
+    }
+
+    func store(_ value: Int) {
+        rawLevel.store(value, ordering: .relaxed)
+    }
+}
+#endif
+
+private final class LockedLogLevelStorage: LogLevelStorage {
+    private let lock: OSAllocatedUnfairLock<Int>
+
+    init(_ initial: Int) {
+        self.lock = OSAllocatedUnfairLock(initialState: initial)
+    }
+
+    func load() -> Int {
+        lock.withLock { $0 }
+    }
+
+    func store(_ value: Int) {
+        lock.withLock { $0 = value }
+    }
+}
 
 public class Logger {
     static let maxWebViewLogPayloadChars = 4096
@@ -70,6 +113,7 @@ public class Logger {
     }
 
     private let stateLock = NSLock()
+    private let fastLevelStorage: LogLevelStorage
 
     private var _labels: [LogLevel: String] = [
         LogLevel.silent: "",
@@ -109,13 +153,12 @@ public class Logger {
 
     public var level: LogLevel {
         get {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return storedLevel
+            LogLevel(rawValue: fastLevelStorage.load()) ?? .info
         }
         set {
             stateLock.lock()
             storedLevel = newValue
+            fastLevelStorage.store(newValue.rawValue)
             stateLock.unlock()
         }
     }
@@ -203,6 +246,15 @@ public class Logger {
         config: InstanceConfiguration? = nil,
         options: Options? = nil
     ) {
+        #if canImport(Synchronization)
+        if #available(iOS 18.0, macOS 15.0, *) {
+            self.fastLevelStorage = AtomicLogLevelStorage(LogLevel.info.rawValue)
+        } else {
+            self.fastLevelStorage = LockedLogLevelStorage(LogLevel.info.rawValue)
+        }
+        #else
+        self.fastLevelStorage = LockedLogLevelStorage(LogLevel.info.rawValue)
+        #endif
         self.tag = tag
         if let config = config {
             // The logger plugin's name is LoggerBridge, we want to look at the config
@@ -256,6 +308,36 @@ public class Logger {
         log(atLevel: LogLevel.debug, message: message)
     }
 
+    func errorLazy(_ message: @autoclosure () -> String) {
+        logLazy(atLevel: LogLevel.error, message: message())
+    }
+
+    func warnLazy(_ message: @autoclosure () -> String) {
+        logLazy(atLevel: LogLevel.warn, message: message())
+    }
+
+    func infoLazy(_ message: @autoclosure () -> String) {
+        logLazy(atLevel: LogLevel.info, message: message())
+    }
+
+    func debugLazy(_ message: @autoclosure () -> String) {
+        logLazy(atLevel: LogLevel.debug, message: message())
+    }
+
+    func logLazy(atLevel level: LogLevel, message: @autoclosure () -> String) {
+        guard canLog(atLevel: level) else {
+            return
+        }
+        log(atLevel: level, message: message())
+    }
+
+    func logLazy(atLevel level: LogLevel, label: String?, tag: String, message: @autoclosure () -> String) {
+        guard canLog(atLevel: level) else {
+            return
+        }
+        log(atLevel: level, label: label, tag: tag, message: message())
+    }
+
     public func dir(_ value: Any?) {
         // Check the log level here to avoid conversion to string
         if canLog(atLevel: LogLevel.info) {
@@ -264,6 +346,10 @@ public class Logger {
     }
 
     public func log(atLevel level: LogLevel, message: String) {
+        guard canLog(atLevel: level) else {
+            return
+        }
+
         stateLock.lock()
         let allowed = storedLevel.rawValue >= level.rawValue
         let label = _labels[level]
@@ -298,6 +384,10 @@ public class Logger {
     }
 
     public func log(atLevel level: LogLevel, label: String?, tag: String, message: String) {
+        guard canLog(atLevel: level) else {
+            return
+        }
+
         stateLock.lock()
         let allowed = storedLevel.rawValue >= level.rawValue
         let resolvedLabel = label ?? _labels[level]
@@ -311,7 +401,7 @@ public class Logger {
     }
 
     private func canLog(atLevel level: LogLevel) -> Bool {
-        self.level.rawValue >= level.rawValue
+        fastLevelStorage.load() >= level.rawValue
     }
 
     private func print(atLevel level: LogLevel, label: String, tag: String, message: String, useSyslog: Bool) {
@@ -349,9 +439,9 @@ public class Logger {
         stateLock.unlock()
 
         if let timer {
-            info(formatTimeInterval(timer.timeIntervalSinceNow))
+            infoLazy(formatTimeInterval(timer.timeIntervalSinceNow))
         } else {
-            warn("timer \(label ?? kDefaultTimerLabel) does not exist")
+            warnLazy("timer \(label ?? kDefaultTimerLabel) does not exist")
         }
     }
 
@@ -398,13 +488,13 @@ extension Logger {
     }
 
     func capWebViewLogPayload(_ payload: String) -> String {
-        let suffix = "..."
         let maxPayloadBytes = Logger.maxWebViewLogPayloadChars
-        let payloadBytes = Array(payload.utf8.prefix(maxPayloadBytes + 1))
-        if payloadBytes.count <= maxPayloadBytes {
+        if payload.utf8.count <= maxPayloadBytes {
             return payload
         }
 
+        let suffix = "..."
+        let payloadBytes = Array(payload.utf8.prefix(maxPayloadBytes))
         var end = maxPayloadBytes
         while end > 0 && (payloadBytes[end - 1] & 0xC0) == 0x80 {
             end -= 1
@@ -476,6 +566,6 @@ extension Logger {
     }
 
     public func trace() {
-        info(String(format: "%@", Thread.callStackSymbols))
+        infoLazy(String(format: "%@", Thread.callStackSymbols))
     }
 }

@@ -1267,6 +1267,8 @@ jobs:
         run: bun run check:wiring
       - name: Check Cap 9 deprecated APIs
         run: bun run check:cap9-deprecated
+      - name: Test Android WebView stats reporting
+        run: bun test scripts/test-android-webview-stats-script.test.ts
       - name: Self-test LTS constraint restore
         run: bun .github/scripts/restore-lts-constraints.mjs --self-test
       - name: Lint

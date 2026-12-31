@@ -9,5 +9,9 @@ package ee.forgr.capacitor_updater;
 public interface ShakeMenuController {
     boolean usesGesture(String gesture);
 
+    default void pause() {}
+
+    default void resume() {}
+
     void stop();
 }

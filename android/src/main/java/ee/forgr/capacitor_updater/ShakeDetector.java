@@ -24,6 +24,7 @@ public class ShakeDetector implements SensorEventListener {
     private Listener listener;
     private SensorManager sensorManager;
     private Sensor accelerometer;
+    private boolean isListening;
     private long lastShakeTime = Long.MIN_VALUE;
 
     public ShakeDetector(Listener listener) {
@@ -31,18 +32,46 @@ public class ShakeDetector implements SensorEventListener {
     }
 
     public void start(SensorManager sensorManager) {
+        if (sensorManager == null) {
+            return;
+        }
+        if (this.isListening && this.sensorManager == sensorManager) {
+            return;
+        }
+        if (this.isListening) {
+            stop();
+        }
         this.sensorManager = sensorManager;
         this.accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
 
-        if (accelerometer != null) {
-            sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_UI);
+        if (this.accelerometer != null) {
+            this.isListening = sensorManager.registerListener(this, this.accelerometer, SensorManager.SENSOR_DELAY_UI);
+        } else {
+            this.isListening = false;
+        }
+    }
+
+    public void resume() {
+        if (this.isListening || this.sensorManager == null) {
+            return;
+        }
+        if (this.accelerometer == null) {
+            this.accelerometer = this.sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        }
+        if (this.accelerometer != null) {
+            this.isListening = this.sensorManager.registerListener(this, this.accelerometer, SensorManager.SENSOR_DELAY_UI);
         }
     }
 
     public void stop() {
-        if (sensorManager != null) {
-            sensorManager.unregisterListener(this);
+        if (this.isListening && this.sensorManager != null) {
+            this.sensorManager.unregisterListener(this);
         }
+        this.isListening = false;
+    }
+
+    boolean isListeningForTesting() {
+        return this.isListening;
     }
 
     @Override

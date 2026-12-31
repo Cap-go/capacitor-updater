@@ -85,4 +85,90 @@ public class ShakeMenuHardeningTest {
             assertEquals(2, shakes.get());
         }
     }
+
+    @Test
+    public void shakeMenu_pausesAndResumesAccelerometerSensorIdempotently() {
+        final BridgeActivity activity = mock(BridgeActivity.class);
+        final android.hardware.SensorManager sensorManager = mock(android.hardware.SensorManager.class);
+        final Sensor accelerometer = mock(Sensor.class);
+        when(activity.getSystemService(Activity.SENSOR_SERVICE)).thenReturn(sensorManager);
+        when(sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)).thenReturn(accelerometer);
+        when(
+            sensorManager.registerListener(any(ShakeDetector.class), eq(accelerometer), eq(android.hardware.SensorManager.SENSOR_DELAY_UI))
+        ).thenReturn(true);
+
+        final CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
+        final Logger logger = mock(Logger.class);
+
+        final ShakeMenu menu = new ShakeMenu(plugin, activity, logger, CapacitorUpdaterPlugin.SHAKE_MENU_GESTURE_SHAKE);
+
+        // Constructor registers once
+        verify(sensorManager, times(1)).registerListener(
+            any(ShakeDetector.class),
+            eq(accelerometer),
+            eq(android.hardware.SensorManager.SENSOR_DELAY_UI)
+        );
+
+        // Redundant resume while already active is a no-op
+        menu.resume();
+        verify(sensorManager, times(1)).registerListener(
+            any(ShakeDetector.class),
+            eq(accelerometer),
+            eq(android.hardware.SensorManager.SENSOR_DELAY_UI)
+        );
+
+        // Pause unregisters sensor once; repeated pause (e.g. onPause + appMovedToBackground) does not double-unregister
+        menu.pause();
+        menu.pause();
+        verify(sensorManager, times(1)).unregisterListener(any(ShakeDetector.class));
+
+        // Resume re-registers sensor once; repeated resume (e.g. foreground + onStart + onResume) does not double-register
+        menu.resume();
+        menu.resume();
+        verify(sensorManager, times(2)).registerListener(
+            any(ShakeDetector.class),
+            eq(accelerometer),
+            eq(android.hardware.SensorManager.SENSOR_DELAY_UI)
+        );
+
+        // Stop unregisters cleanly
+        menu.stop();
+        verify(sensorManager, times(2)).unregisterListener(any(ShakeDetector.class));
+    }
+
+    @Test
+    public void shakeDetector_tracksRegisterListenerFailureAndRetriesOnResume() {
+        final android.hardware.SensorManager sensorManager = mock(android.hardware.SensorManager.class);
+        final Sensor accelerometer = mock(Sensor.class);
+        when(sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)).thenReturn(accelerometer);
+        when(
+            sensorManager.registerListener(any(ShakeDetector.class), eq(accelerometer), eq(android.hardware.SensorManager.SENSOR_DELAY_UI))
+        )
+            .thenReturn(false)
+            .thenReturn(true);
+
+        final ShakeDetector detector = new ShakeDetector(() -> {});
+
+        // Failed initial registration must leave isListening == false
+        detector.start(sensorManager);
+        assertFalse(detector.isListeningForTesting());
+
+        // Stopping when not listening must not call unregisterListener
+        detector.stop();
+        verify(sensorManager, never()).unregisterListener(detector);
+
+        // Subsequent resume retries registration and marks listening true on success
+        detector.resume();
+        assertTrue(detector.isListeningForTesting());
+        verify(sensorManager, times(2)).registerListener(
+            eq(detector),
+            eq(accelerometer),
+            eq(android.hardware.SensorManager.SENSOR_DELAY_UI)
+        );
+
+        // Now stop unregisters once
+        detector.stop();
+        assertFalse(detector.isListeningForTesting());
+        verify(sensorManager, times(1)).unregisterListener(detector);
+    }
 }
