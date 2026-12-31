@@ -14,6 +14,11 @@ on:
       - '.github/workflows/native-install-perf.yml'
       - 'ios/Tests/CapacitorUpdaterPluginTests/InstallPerfTests.swift'
 
+# A new push makes the benchmark of the previous commit useless. Do not let it wait for a runner.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
