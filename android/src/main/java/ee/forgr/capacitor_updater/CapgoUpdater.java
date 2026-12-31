@@ -35,6 +35,8 @@ import java.io.FileOutputStream;
 import java.io.FilenameFilter;
 import java.io.IOException;
 import java.math.BigInteger;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -321,6 +323,7 @@ public class CapgoUpdater {
     private volatile boolean statsUnsaved = false;
     // Guarded by pendingStatsPersistLock. Incremented on every stats file write by any instance.
     private static long pendingStatsWriteGeneration = 0L;
+    private static File lastSweptPendingStatsDirectory;
     private PendingStatsFileStamp lastPersistedStatsStamp = null;
     private PendingStatsFileStamp lastPersistedEmptyStamp = null;
 
@@ -7178,6 +7181,10 @@ public class CapgoUpdater {
             if (dir == null) {
                 return;
             }
+            if (!dir.equals(lastSweptPendingStatsDirectory)) {
+                sweepPendingStatsTempFiles(dir);
+                lastSweptPendingStatsDirectory = dir;
+            }
             final File file = new File(dir, PENDING_STATS_FILE);
             final File backup = new File(file.getAbsolutePath() + ".bak");
             if (!file.exists() && backup.exists() && !backup.renameTo(file)) {
@@ -7798,6 +7805,42 @@ public class CapgoUpdater {
         }
     }
 
+    private void sweepPendingStatsTempFiles(final File directory) {
+        final String prefix = PENDING_STATS_FILE + ".";
+        final String ownName = pendingStatsTempFile(directory).getName();
+        final File[] candidates;
+        try {
+            candidates = directory.listFiles(
+                (dir, name) ->
+                    name.startsWith(prefix) &&
+                    !name.equals(ownName) &&
+                    (name.equals(prefix + "tmp") ||
+                        name.substring(prefix.length()).matches("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\.tmp"))
+            );
+        } catch (SecurityException ignored) {
+            return;
+        }
+        if (candidates == null) return;
+        final long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1);
+        for (final File candidate : candidates) {
+            try {
+                final long modified = candidate.lastModified();
+                if (modified <= 0 || modified >= cutoff || !candidate.isFile()) continue;
+                // Never create a missing file or wait for another process, even if its write is old.
+                try (
+                    FileInputStream input = new FileInputStream(candidate);
+                    FileLock lock = input.getChannel().tryLock(0, Long.MAX_VALUE, true)
+                ) {
+                    if (lock != null && candidate.lastModified() == modified && !candidate.delete() && logger != null) {
+                        logger.debug("Could not remove stale pending stats staging file");
+                    }
+                }
+            } catch (IOException | OverlappingFileLockException | SecurityException ignored) {
+                // Cleanup is best effort and must never prevent restore.
+            }
+        }
+    }
+
     static File pendingStatsTempFile(final File directory) {
         // pendingStatsPersistLock serializes local writers. Other processes need separate staging files.
         return new File(directory, PENDING_STATS_FILE + "." + PROCESS_ID + ".tmp");
@@ -7806,11 +7849,10 @@ public class CapgoUpdater {
     private PendingStatsFileStamp writeFileAtomically(final File file, final byte[] bytes) throws IOException {
         final File tmp = pendingStatsTempFile(file.getParentFile());
         File backup = null;
-        try {
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(bytes);
-                out.flush();
-            }
+        try (FileOutputStream out = new FileOutputStream(tmp); FileLock lock = out.getChannel().tryLock()) {
+            if (lock == null) throw new IOException("Stats staging file is busy");
+            out.write(bytes);
+            out.flush();
             // Rename preserves the staged inode and mtime. A subsequent stat of the destination
             // could instead describe a replacement published by another process.
             final PendingStatsFileStamp written = readPendingStatsFileStamp(tmp, file, pendingStatsWriteGeneration + 1);

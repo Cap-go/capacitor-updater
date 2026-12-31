@@ -9,8 +9,10 @@ import static org.mockito.Mockito.mock;
 
 import android.content.Context;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -484,6 +486,43 @@ public class StatsRetryBackoffTest {
         assertTrue(pendingFile().delete());
         restored.persistPendingStats();
         assertEquals(List.of("retried"), persistedActions());
+    }
+
+    @Test
+    public void restorePrunesOnlyAbandonedStatsStagingFiles() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final String prefix = pendingFile().getName() + ".";
+        final File legacy = new File(directory, prefix + "tmp");
+        final File orphan = new File(directory, prefix + java.util.UUID.randomUUID() + ".tmp");
+        final File fresh = new File(directory, prefix + java.util.UUID.randomUUID() + ".tmp");
+        final File unrelated = new File(directory, prefix + "other.tmp");
+        final File own = CapgoUpdater.pendingStatsTempFile(directory);
+        for (final File file : List.of(legacy, orphan, unrelated, own)) {
+            assertTrue(file.createNewFile());
+            assertTrue(file.setLastModified(1000000L));
+        }
+        assertTrue(fresh.createNewFile());
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"kept\"}]");
+        updater.restorePendingStats();
+        assertFalse(legacy.exists());
+        assertFalse(orphan.exists());
+        assertTrue(fresh.exists());
+        assertTrue(unrelated.exists());
+        assertTrue(own.exists());
+        assertEquals(List.of("kept"), updater.pendingStatsActionsForTests());
+        assertEquals(List.of("kept"), persistedActions());
+    }
+
+    @Test
+    public void restoreLeavesEvenAnOldLockedStatsWriteAlone() throws Exception {
+        final File active = new File(directory, pendingFile().getName() + "." + java.util.UUID.randomUUID() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(active); FileLock lock = out.getChannel().lock()) {
+            out.write(42);
+            assertTrue(active.setLastModified(1000000L));
+            newUpdater().restorePendingStats();
+            assertTrue(lock.isValid());
+            assertTrue(active.exists());
+        }
     }
 
     @Test
