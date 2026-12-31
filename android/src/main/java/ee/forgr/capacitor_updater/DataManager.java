@@ -25,6 +25,13 @@ public class DataManager {
         this.manifestsById.put(downloadId, manifest);
     }
 
+    public synchronized JSONArray getManifest(String downloadId) {
+        if (downloadId == null) {
+            return null;
+        }
+        return this.manifestsById.get(downloadId);
+    }
+
     public synchronized JSONArray getAndClearManifest(String downloadId) {
         if (downloadId == null) {
             return null;
