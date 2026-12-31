@@ -10475,7 +10475,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             latestVersionName != null && !latestVersionName.isEmpty() && !current.getVersionName().equals(latestVersionName)
                         ) {
                             if (
-                                CapacitorUpdaterPlugin.this.implementation.isFailedActivationOffer(
+                                CapacitorUpdaterPlugin.this.implementation.shouldSkipFailedActivationOffer(
                                     latestVersionName,
                                     CapacitorUpdaterPlugin.this.offeredZipChecksum(jsRes)
                                 )

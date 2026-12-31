@@ -16,6 +16,14 @@ declare module '@capacitor/cli' {
       /**
        * Configure the number of milliseconds the native plugin should wait before considering an update 'failed'.
        *
+       * A bundle that does not call `notifyAppReady()` in time is rolled back. Automatic
+       * updates then skip that exact bundle (same version and checksum) for up to 24 hours, then download it once
+       * more, so a slow device recovers by itself. The 24 hours are measured on the device's monotonic clock, so
+       * changing the wall clock neither shortens nor extends the wait (after a reboot, a clock moved back restarts
+       * it, still at most 24 hours). A new version or checksum from the server, `set()`, `next()`, `reset()`,
+       * `setChannel()` or a native app update ends the wait at once. Interrupted downloads never start it, and a
+       * bundle that failed checksum, signature or decryption stays blocked as before.
+       *
        * Only available for Android and iOS.
        *
        * @default 10000 // (10 seconds)

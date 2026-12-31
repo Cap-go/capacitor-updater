@@ -149,6 +149,8 @@ public class FailedActivationLoopTest {
 
         final AtomicReference<Map<String, Object>> latestResponse = new AtomicReference<>(new HashMap<>());
         final AtomicInteger downloads = new AtomicInteger();
+        /** Number of next background downloads that stop mid-transfer (network drop, kill, timeout). */
+        final AtomicInteger interruptNext = new AtomicInteger();
         final List<String> stats = Collections.synchronizedList(new ArrayList<>());
         CapacitorUpdaterPlugin ownerPlugin;
 
@@ -205,6 +207,11 @@ public class FailedActivationLoopTest {
         ) {
             downloads.incrementAndGet();
             final String id = randomString();
+            if (interruptNext.getAndUpdate((n) -> Math.max(0, n - 1)) > 0) {
+                saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), checksum));
+                markInterruptedDownloadBundle(id);
+                return BackgroundDownloadResult.started(id);
+            }
             try {
                 final File dir = new File(new File(documentsDir, "versions"), id);
                 dir.mkdirs();
@@ -581,6 +588,213 @@ public class FailedActivationLoopTest {
         plugin.setCurrentBuildVersionForTesting("2");
         invokeCleanup(plugin);
         assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+    }
+
+    // MARK: - Daily retry of a bundle that failed activation (FailedActivationRetryPolicy)
+
+    private static final long HOUR_MS = 60L * 60 * 1000;
+    private static final long T0 = 1_800_000_000_000L;
+
+    /** Injected clocks: wall time, monotonic time and boot id move independently, like on a device. */
+    private static final class TestClock {
+
+        long wallMs = T0;
+        long monotonicMs = HOUR_MS;
+        String bootId = "1";
+
+        void advance(final long ms) {
+            wallMs += ms;
+            monotonicMs += ms;
+        }
+
+        void reboot(final long wallMs, final String bootId) {
+            this.wallMs = wallMs;
+            this.monotonicMs = 60_000L;
+            this.bootId = bootId;
+        }
+    }
+
+    private static TestClock installClock(final RecordingUpdater updater) {
+        final TestClock clock = new TestClock();
+        updater.retryClock = () -> new FailedActivationRetryPolicy.Instant(clock.wallMs, clock.monotonicMs, clock.bootId);
+        return clock;
+    }
+
+    private static int brokenCycles(final InlinePlugin plugin, final RecordingUpdater updater, final int count) throws Exception {
+        final int before = updater.downloads.get();
+        for (int i = 0; i < count; i++) {
+            cycle(plugin, updater, true);
+        }
+        return updater.downloads.get() - before;
+    }
+
+    @Test
+    public void brokenBundleIsRetriedOncePerDayOverAWeek() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        final TestClock clock = installClock(updater);
+        updater.latestResponse.set(offer("2.0.0", "brokenchecksum"));
+        final int[] perDay = new int[7];
+        for (int day = 0; day < 7; day++) {
+            // 20 automatic checks spread over the day.
+            for (int check = 0; check < 20; check++) {
+                perDay[day] += brokenCycles(plugin, updater, 1);
+                clock.advance(HOUR_MS + 6 * 60_000L);
+            }
+        }
+        System.out.println(
+            "[10WH] android broken bundle, 20 checks/day x 7 days: downloads per day=" +
+                java.util.Arrays.toString(perDay) +
+                " total=" +
+                updater.downloads.get() +
+                " bytes=" +
+                updater.downloads.get() * BUNDLE_BYTES
+        );
+        assertEquals(1, perDay[0]);
+        for (int day = 1; day < 7; day++) {
+            assertEquals("day " + day, 1, perDay[day]);
+        }
+    }
+
+    @Test
+    public void realRollbackStaysCappedUntilTwentyFourHours() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        final TestClock clock = installClock(updater);
+        rollBackOnce(plugin, updater, "2.0.0", "brokenchecksum");
+        clock.advance(24 * HOUR_MS - 1);
+        assertEquals(0, brokenCycles(plugin, updater, 10));
+        clock.advance(1);
+        assertEquals("one retry once the 24 h are over", 1, brokenCycles(plugin, updater, 10));
+        assertTrue("the retry rolled back again, so the wait restarts", updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+    }
+
+    @Test
+    public void slowDeviceRecoversOnTheDailyRetry() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        final TestClock clock = installClock(updater);
+        rollBackOnce(plugin, updater, "2.0.0", "slowchecksum");
+        clock.advance(24 * HOUR_MS);
+        assertEquals(1, cycle(plugin, updater, false));
+        assertEquals("2.0.0", updater.getCurrentBundle().getVersionName());
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+    }
+
+    @Test
+    public void clockSetIntoTheFutureAtFailureDoesNotBlockForever() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        final TestClock clock = installClock(updater);
+        clock.wallMs = T0 + 10 * 24 * HOUR_MS;
+        rollBackOnce(plugin, updater, "2.0.0", "brokenchecksum");
+
+        // The user fixes the clock and the phone reboots.
+        clock.reboot(T0, "2");
+        assertEquals(0, brokenCycles(plugin, updater, 5));
+        clock.advance(23 * HOUR_MS);
+        assertEquals(0, brokenCycles(plugin, updater, 5));
+        clock.advance(HOUR_MS);
+        assertEquals("the wait is bounded to 24 h after the correction", 1, brokenCycles(plugin, updater, 5));
+    }
+
+    @Test
+    public void clockMovedBackwardsDoesNotCauseARetryLoop() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        final TestClock clock = installClock(updater);
+        rollBackOnce(plugin, updater, "2.0.0", "brokenchecksum");
+
+        // Same boot: the wall clock jumps back three days, then forward two days. Only uptime counts.
+        clock.wallMs -= 3 * 24 * HOUR_MS;
+        assertEquals(0, brokenCycles(plugin, updater, 5));
+        clock.wallMs += 5 * 24 * HOUR_MS;
+        assertEquals(0, brokenCycles(plugin, updater, 5));
+
+        // After a reboot with the clock set back, every check keeps waiting.
+        clock.reboot(T0 - 3 * 24 * HOUR_MS, "2");
+        for (int i = 0; i < 10; i++) {
+            assertEquals(0, brokenCycles(plugin, updater, 1));
+            clock.advance(HOUR_MS);
+        }
+        clock.advance(14 * HOUR_MS);
+        assertEquals("one retry 24 h after the clock moved back", 1, brokenCycles(plugin, updater, 5));
+    }
+
+    /** The app is killed mid-download and relaunched once the network is back: a new process, same storage. */
+    private RecordingUpdater relaunch(final TestClock clock) {
+        final RecordingUpdater restarted = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        restarted.retryClock = () -> new FailedActivationRetryPolicy.Instant(clock.wallMs, clock.monotonicMs, clock.bootId);
+        return restarted;
+    }
+
+    @Test
+    public void interruptedDownloadIsRetriedPromptlyAndNeverCapped() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final TestClock clock = installClock(updater);
+        updater.latestResponse.set(offer("2.0.0", "goodchecksum"));
+        updater.interruptNext.set(1);
+        invokeBackgroundDownload(createPlugin(updater));
+        assertEquals(1, updater.downloads.get());
+        assertNull("an interruption is not a failed activation", prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        // Relaunch on reconnect a minute later: retried right away and installed.
+        clock.advance(60_000L);
+        final RecordingUpdater restarted = relaunch(clock);
+        restarted.latestResponse.set(offer("2.0.0", "goodchecksum"));
+        assertEquals(1, cycle(createPlugin(restarted), restarted, false));
+        assertEquals(1, restarted.downloads.get());
+        assertEquals("2.0.0", restarted.getCurrentBundle().getVersionName());
+    }
+
+    @Test
+    public void interruptedDailyRetryIsRetriedPromptly() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        final TestClock clock = installClock(updater);
+        rollBackOnce(plugin, updater, "2.0.0", "slowchecksum");
+        clock.advance(24 * HOUR_MS);
+
+        updater.interruptNext.set(1);
+        invokeBackgroundDownload(plugin);
+        assertEquals(2, updater.downloads.get());
+
+        clock.advance(60_000L);
+        final RecordingUpdater restarted = relaunch(clock);
+        restarted.latestResponse.set(offer("2.0.0", "slowchecksum"));
+        assertEquals("the interrupted retry does not start a new 24 h wait", 1, cycle(createPlugin(restarted), restarted, false));
+        assertEquals(1, restarted.downloads.get());
+        assertEquals("2.0.0", restarted.getCurrentBundle().getVersionName());
+    }
+
+    @Test
+    public void newVersionOrChecksumIsNotCapped() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        installClock(updater);
+        rollBackOnce(plugin, updater, "2.0.0", "brokenchecksum");
+        updater.latestResponse.set(offer("2.0.0", "reuploaded"));
+        assertEquals(1, cycle(plugin, updater, true));
+        updater.latestResponse.set(offer("2.0.1", "newer"));
+        assertEquals(1, cycle(plugin, updater, false));
+        assertEquals(3, updater.downloads.get());
+        assertEquals("2.0.1", updater.getCurrentBundle().getVersionName());
+    }
+
+    @Test
+    public void integrityFailureStaysBlockedAfterTheDailyWindow() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        final TestClock clock = installClock(updater);
+        rollBackOnce(plugin, updater, "2.0.0", "brokenchecksum");
+        // The version also failed its checksum until the retry budget was spent.
+        updater.markIntegrityBlockedVersion("2.0.0");
+        for (int i = 0; i < CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES; i++) {
+            updater.incrementIncompleteDownloadRetryCount("2.0.0");
+        }
+        clock.advance(7 * 24 * HOUR_MS);
+        assertEquals(0, brokenCycles(plugin, updater, 10));
+        assertTrue(updater.isIntegrityBlockedVersion("2.0.0"));
     }
 
     private static void invokeCleanup(final CapacitorUpdaterPlugin plugin) throws Exception {

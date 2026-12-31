@@ -6279,7 +6279,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 let offeredChecksum = effectiveManifest == nil && !res.checksum.isEmpty
                     ? try? CryptoCipher.decryptChecksum(checksum: res.checksum, publicKey: self.implementation.publicKey)
                     : nil
-                if self.implementation.isFailedActivationOffer(version: latestVersionName, offeredChecksum: offeredChecksum) {
+                if self.implementation.shouldSkipFailedActivationOffer(version: latestVersionName, offeredChecksum: offeredChecksum) {
                     self.logger.info("Latest bundle \(latestVersionName) already failed to activate, skipping automatic download")
                     self.endBackGroundTaskWithNotif(
                         msg: "Latest version already failed to activate",

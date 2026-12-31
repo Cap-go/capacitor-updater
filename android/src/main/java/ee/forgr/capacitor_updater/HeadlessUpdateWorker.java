@@ -201,7 +201,7 @@ public class HeadlessUpdateWorker extends Worker {
             final JSONArray manifest = target.manifest;
             final String sessionKey = latest.get("sessionKey") instanceof String ? (String) latest.get("sessionKey") : "";
             final String checksum = latest.get("checksum") instanceof String ? (String) latest.get("checksum") : "";
-            if (updater.isFailedActivationOffer(version, offeredZipChecksum(manifest, checksum, sessionKey, updater.publicKey))) {
+            if (updater.shouldSkipFailedActivationOffer(version, offeredZipChecksum(manifest, checksum, sessionKey, updater.publicKey))) {
                 logger.info("Latest bundle " + version + " already failed to activate, skipping automatic download");
                 return "no_update";
             }

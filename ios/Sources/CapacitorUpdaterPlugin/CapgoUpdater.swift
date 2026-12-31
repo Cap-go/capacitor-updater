@@ -6195,24 +6195,34 @@ import UIKit
         !version.isEmpty && UserDefaults.standard.bool(forKey: self.integrityBlockedVersionKey(version: version))
     }
 
-    /// One persisted record of the last bundle rolled back for missing notifyAppReady (version + checksum).
-    /// A single key keeps storage bounded; a different offer, an explicit set/next/reset/setChannel or a
-    /// native app update clears it.
+    /// One persisted record of the last bundle rolled back for missing notifyAppReady:
+    /// [version, checksum, wall, monotonic, bootId]. A single key keeps storage bounded; a different offer, an explicit
+    /// set/next/reset/setChannel or a native app update clears it. Interrupted or failed downloads never write it.
     static let failedActivationKey = "capgo_failed_activation"
+    private static let failedActivationLock = NSLock()
+
+    /// Test seam: reads both clocks used by `FailedActivationRetryPolicy`.
+    internal var retryClock: () -> FailedActivationRetryPolicy.Instant = { FailedActivationRetryPolicy.Instant.current() }
 
     func markFailedActivation(bundle: BundleInfo) {
         let version = bundle.getVersionName()
         guard !version.isEmpty, !bundle.isBuiltin() else {
             return
         }
-        UserDefaults.standard.set([version, bundle.getChecksum()], forKey: Self.failedActivationKey)
+        self.writeFailedActivation(version: version, checksum: bundle.getChecksum(), at: self.retryClock())
+    }
+
+    private func writeFailedActivation(version: String, checksum: String, at instant: FailedActivationRetryPolicy.Instant) {
+        let record = [version, checksum, String(instant.wall), String(instant.monotonic), instant.bootId ?? ""]
+        UserDefaults.standard.set(record, forKey: Self.failedActivationKey)
         UserDefaults.standard.synchronize()
     }
 
     /// True when the automatic offer is the exact bundle that already failed activation. Any other offer
     /// clears the record so the next failure starts fresh. A nil/empty offered checksum matches on version.
+    /// This only matches; automatic updates use `shouldSkipFailedActivationOffer`, which also applies the daily retry.
     func isFailedActivationOffer(version: String, offeredChecksum: String?) -> Bool {
-        guard let record = UserDefaults.standard.stringArray(forKey: Self.failedActivationKey), record.count == 2 else {
+        guard let record = UserDefaults.standard.stringArray(forKey: Self.failedActivationKey), record.count >= 2 else {
             return false
         }
         let offered = offeredChecksum ?? ""
@@ -6222,6 +6232,39 @@ import UIKit
         }
         self.clearFailedActivation()
         return false
+    }
+
+    /// Gate used by automatic updates. Skips the exact bundle that failed activation, except once per
+    /// `FailedActivationRetryPolicy.retryInterval`: when the wait is over the record is cleared and the offer is
+    /// downloaded like any other. Clearing (instead of charging) means a daily retry whose download is interrupted is
+    /// retried promptly; only another real rollback records the bundle again.
+    func shouldSkipFailedActivationOffer(version: String, offeredChecksum: String?) -> Bool {
+        Self.failedActivationLock.lock()
+        defer { Self.failedActivationLock.unlock() }
+        guard self.isFailedActivationOffer(version: version, offeredChecksum: offeredChecksum),
+              let record = UserDefaults.standard.stringArray(forKey: Self.failedActivationKey) else {
+            return false
+        }
+        let now = self.retryClock()
+        switch FailedActivationRetryPolicy.decide(failedAt: Self.failedActivationTime(record), now: now) {
+        case .retry:
+            logger?.info("Bundle \(version) failed to activate more than 24 hours ago, allowing one automatic retry")
+            self.clearFailedActivation()
+            return false
+        case .waitRestartFromNow:
+            self.writeFailedActivation(version: record[0], checksum: record[1], at: now)
+            return true
+        case .wait:
+            return true
+        }
+    }
+
+    /// Nil for a record without a valid time (written before the daily retry existed): the wait starts now.
+    private static func failedActivationTime(_ record: [String]) -> FailedActivationRetryPolicy.Instant? {
+        guard record.count >= 4, let wall = TimeInterval(record[2]), let monotonic = TimeInterval(record[3]) else {
+            return nil
+        }
+        return FailedActivationRetryPolicy.Instant(wall: wall, monotonic: monotonic, bootId: record.count >= 5 ? record[4] : nil)
     }
 
     func clearFailedActivation() {

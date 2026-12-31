@@ -2145,4 +2145,202 @@ final class UpdateLifecycleTests: XCTestCase {
         _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(resetWhenUpdate: false, nativeBuildVersionChanged: true)
         XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
     }
+
+    // MARK: - Daily retry of a bundle that failed activation (FailedActivationRetryPolicy)
+
+    private static let hour: TimeInterval = 60 * 60
+    private static let t0: TimeInterval = 1_800_000_000
+
+    /// Injected clocks: wall time, monotonic time and boot id move independently, like on a device.
+    private final class TestClock {
+        var wall = UpdateLifecycleTests.t0
+        var monotonic = UpdateLifecycleTests.hour
+        var bootId: String? = "1"
+
+        func advance(_ seconds: TimeInterval) {
+            wall += seconds
+            monotonic += seconds
+        }
+
+        func reboot(wall: TimeInterval, bootId: String) {
+            self.wall = wall
+            self.monotonic = 60
+            self.bootId = bootId
+        }
+
+        var instant: FailedActivationRetryPolicy.Instant {
+            FailedActivationRetryPolicy.Instant(wall: wall, monotonic: monotonic, bootId: bootId)
+        }
+    }
+
+    private func installClock() -> TestClock {
+        let clock = TestClock()
+        updater.retryClock = { clock.instant }
+        return clock
+    }
+
+    private var dailyCycleId = 0
+
+    /// Runs broken auto-update cycles and returns how many downloads they made.
+    private func brokenDownloads(_ count: Int, checksum: String = "abc") -> Int {
+        let before = updater.downloadCalls
+        for _ in 0..<count {
+            dailyCycleId += 1
+            brokenCycle(plugin, updater, id: String(format: "day%07d", dailyCycleId), checksum: checksum)
+        }
+        return updater.downloadCalls - before
+    }
+
+    func testFailedActivationPolicySameBootUsesMonotonicClock() {
+        typealias Instant = FailedActivationRetryPolicy.Instant
+        let failed = Instant(wall: Self.t0, monotonic: 10 * Self.hour, bootId: "7")
+        XCTAssertEqual(FailedActivationRetryPolicy.decide(failedAt: failed, now: Instant(wall: Self.t0 + 23 * Self.hour, monotonic: 33 * Self.hour, bootId: "7")), .wait)
+        XCTAssertEqual(FailedActivationRetryPolicy.decide(failedAt: failed, now: Instant(wall: Self.t0 - 365 * 24 * Self.hour, monotonic: 34 * Self.hour, bootId: "7")), .retry)
+        XCTAssertEqual(FailedActivationRetryPolicy.decide(failedAt: failed, now: Instant(wall: Self.t0 + 365 * 24 * Self.hour, monotonic: 11 * Self.hour, bootId: "7")), .wait)
+        XCTAssertEqual(FailedActivationRetryPolicy.decide(failedAt: nil, now: failed), .waitRestartFromNow)
+        // Without boot ids, matching estimated boot times keep the monotonic clock.
+        let noBoot = Instant(wall: Self.t0, monotonic: 10 * Self.hour, bootId: nil)
+        XCTAssertEqual(FailedActivationRetryPolicy.decide(failedAt: noBoot, now: Instant(wall: Self.t0 + 24 * Self.hour, monotonic: 34 * Self.hour, bootId: nil)), .retry)
+        XCTAssertEqual(FailedActivationRetryPolicy.decide(failedAt: noBoot, now: Instant(wall: Self.t0 - Self.hour, monotonic: 30 * Self.hour, bootId: nil)), .waitRestartFromNow)
+    }
+
+    func testBrokenBundleIsRetriedOncePerDayOverAWeek() {
+        prepareAutoUpdateRollback()
+        let clock = installClock()
+        updater.latestResponse = latest(version: "2.0.0")
+        var perDay: [Int] = []
+        for _ in 0..<7 {
+            var day = 0
+            for _ in 0..<20 {
+                day += brokenDownloads(1)
+                clock.advance(Self.hour + 6 * 60)
+            }
+            perDay.append(day)
+        }
+        print("[10WH] ios broken bundle, 20 checks/day x 7 days: downloads per day=\(perDay) total=\(updater.downloadCalls) bytes=\(updater.downloadCalls * Self.bundleBytes)")
+        XCTAssertEqual(perDay, [1, 1, 1, 1, 1, 1, 1])
+    }
+
+    func testRealRollbackStaysCappedUntilTwentyFourHours() {
+        prepareAutoUpdateRollback()
+        let clock = installClock()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertEqual(brokenDownloads(1), 1)
+        clock.advance(24 * Self.hour - 1)
+        XCTAssertEqual(brokenDownloads(10), 0)
+        clock.advance(1)
+        XCTAssertEqual(brokenDownloads(10), 1, "one retry once the 24 h are over")
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"), "rolled back again: the wait restarts")
+    }
+
+    func testSlowDeviceRecoversOnTheDailyRetry() {
+        prepareAutoUpdateRollback()
+        let clock = installClock()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertEqual(brokenDownloads(1), 1)
+        clock.advance(24 * Self.hour)
+        updater.downloadedBundleValue = BundleInfo(id: "slow000001", version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "abc")
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 2)
+        XCTAssertEqual(updater.nextBundleValue?.getVersionName(), "2.0.0")
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+    }
+
+    func testClockSetIntoTheFutureAtFailureDoesNotBlockForever() {
+        prepareAutoUpdateRollback()
+        let clock = installClock()
+        clock.wall = Self.t0 + 10 * 24 * Self.hour
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertEqual(brokenDownloads(1), 1)
+
+        clock.reboot(wall: Self.t0, bootId: "2")
+        XCTAssertEqual(brokenDownloads(5), 0)
+        clock.advance(23 * Self.hour)
+        XCTAssertEqual(brokenDownloads(5), 0)
+        clock.advance(Self.hour)
+        XCTAssertEqual(brokenDownloads(5), 1, "the wait is bounded to 24 h after the correction")
+    }
+
+    func testClockMovedBackwardsDoesNotCauseARetryLoop() {
+        prepareAutoUpdateRollback()
+        let clock = installClock()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertEqual(brokenDownloads(1), 1)
+
+        // Same boot: wall clock jumps back three days, then forward two days. Only uptime counts.
+        clock.wall -= 3 * 24 * Self.hour
+        XCTAssertEqual(brokenDownloads(5), 0)
+        clock.wall += 5 * 24 * Self.hour
+        XCTAssertEqual(brokenDownloads(5), 0)
+
+        clock.reboot(wall: Self.t0 - 3 * 24 * Self.hour, bootId: "2")
+        for _ in 0..<10 {
+            XCTAssertEqual(brokenDownloads(1), 0)
+            clock.advance(Self.hour)
+        }
+        clock.advance(14 * Self.hour)
+        XCTAssertEqual(brokenDownloads(5), 1, "one retry 24 h after the clock moved back")
+    }
+
+    func testInterruptedDownloadIsRetriedPromptlyAndNeverCapped() {
+        prepareAutoUpdateRollback()
+        let clock = installClock()
+        updater.latestResponse = latest(version: "2.0.0")
+        updater.downloadError = URLError(.networkConnectionLost)
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 1)
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey), "an interruption is not a failed activation")
+
+        clock.advance(60)
+        updater.downloadError = nil
+        updater.downloadedBundleValue = BundleInfo(id: "net0000001", version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "abc")
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 2, "retried on reconnect, without waiting")
+        XCTAssertEqual(updater.nextBundleValue?.getVersionName(), "2.0.0")
+    }
+
+    func testInterruptedDailyRetryIsRetriedPromptly() {
+        prepareAutoUpdateRollback()
+        let clock = installClock()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertEqual(brokenDownloads(1), 1)
+        clock.advance(24 * Self.hour)
+
+        updater.downloadError = URLError(.timedOut)
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 2)
+
+        clock.advance(60)
+        updater.downloadError = nil
+        updater.downloadedBundleValue = BundleInfo(id: "net0000002", version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "abc")
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 3, "the interrupted retry does not start a new 24 h wait")
+        XCTAssertEqual(updater.nextBundleValue?.getVersionName(), "2.0.0")
+    }
+
+    func testNewVersionIsNotCappedWhileWaiting() {
+        prepareAutoUpdateRollback()
+        _ = installClock()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertEqual(brokenDownloads(1), 1)
+        updater.latestResponse = latest(version: "2.0.1")
+        updater.downloadedBundleValue = BundleInfo(id: "new0000001", version: "2.0.1", status: .PENDING, downloaded: Date(), checksum: "abc")
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 2)
+        XCTAssertEqual(updater.nextBundleValue?.getVersionName(), "2.0.1")
+    }
+
+    func testIntegrityFailureStaysBlockedAfterTheDailyWindow() {
+        prepareAutoUpdateRollback()
+        let clock = installClock()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertEqual(brokenDownloads(1), 1)
+        updater.markIntegrityBlockedVersion(version: "2.0.0")
+        for _ in 0..<CapgoUpdater.maxIncompleteDownloadRetries {
+            updater.incrementIncompleteDownloadRetryCount(version: "2.0.0")
+        }
+        clock.advance(7 * 24 * Self.hour)
+        XCTAssertEqual(brokenDownloads(10), 0)
+        XCTAssertTrue(updater.isIntegrityBlockedVersion(version: "2.0.0"))
+    }
 }

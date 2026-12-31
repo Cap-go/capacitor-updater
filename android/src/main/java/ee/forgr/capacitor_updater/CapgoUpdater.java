@@ -882,45 +882,127 @@ public class CapgoUpdater {
     }
 
     /**
-     * One persisted record ("version\nchecksum") of the last bundle rolled back for missing notifyAppReady. A single
-     * key keeps storage bounded; a different offer, an explicit set/next/reset/setChannel or a native app update
-     * clears it.
+     * One persisted record ("version\nchecksum\nwallMs\nmonotonicMs\nbootId") of the last bundle rolled back for
+     * missing notifyAppReady. A single key keeps storage bounded; a different offer, an explicit
+     * set/next/reset/setChannel or a native app update clears it. Interrupted or failed downloads never write it.
      */
     static final String FAILED_ACTIVATION_KEY = "capgo_failed_activation";
 
+    /** Test seam: reads both clocks used by {@link FailedActivationRetryPolicy}. */
+    interface RetryClock {
+        FailedActivationRetryPolicy.Instant now();
+    }
+
+    RetryClock retryClock = () ->
+        new FailedActivationRetryPolicy.Instant(System.currentTimeMillis(), SystemClock.elapsedRealtime(), this.bootId());
+
+    private String bootId() {
+        final Context context = this.context();
+        if (context == null) {
+            return null;
+        }
+        try {
+            final int count = android.provider.Settings.Global.getInt(
+                context.getContentResolver(),
+                android.provider.Settings.Global.BOOT_COUNT,
+                -1
+            );
+            return count < 0 ? null : Integer.toString(count);
+        } catch (final RuntimeException e) {
+            return null;
+        }
+    }
+
     void markFailedActivation(final BundleInfo bundle) {
-        final SharedPreferences.Editor prefsEditor = this.editPrefs();
-        if (prefsEditor == null || bundle == null || bundle.isBuiltin()) {
+        if (bundle == null || bundle.isBuiltin()) {
             return;
         }
         final String version = bundle.getVersionName();
         if (version == null || version.isEmpty()) {
             return;
         }
-        final String checksum = bundle.getChecksum() == null ? "" : bundle.getChecksum();
-        prefsEditor.putString(FAILED_ACTIVATION_KEY, version + "\n" + checksum);
+        this.writeFailedActivation(version, bundle.getChecksum() == null ? "" : bundle.getChecksum(), this.retryClock.now());
+    }
+
+    private void writeFailedActivation(final String version, final String checksum, final FailedActivationRetryPolicy.Instant at) {
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor == null) {
+            return;
+        }
+        final String record =
+            version + "\n" + checksum + "\n" + at.wallMs + "\n" + at.monotonicMs + "\n" + (at.bootId == null ? "" : at.bootId);
+        prefsEditor.putString(FAILED_ACTIVATION_KEY, record);
         prefsEditor.commit();
     }
 
     /**
      * True when the automatic offer is the exact bundle that already failed activation. Any other offer clears the
-     * record so the next failure starts fresh. A null/empty offered checksum matches on version.
+     * record so the next failure starts fresh. A null/empty offered checksum matches on version. This only matches;
+     * automatic updates use {@link #shouldSkipFailedActivationOffer}, which also applies the daily retry.
      */
     boolean isFailedActivationOffer(final String version, final String offeredChecksum) {
-        final String record = this.prefs == null ? null : this.prefs.getString(FAILED_ACTIVATION_KEY, null);
+        final String[] record = this.failedActivationRecord();
         if (record == null || version == null || version.isEmpty()) {
             return false;
         }
-        final int split = record.indexOf('\n');
-        final String failedVersion = split < 0 ? record : record.substring(0, split);
-        final String failedChecksum = split < 0 ? "" : record.substring(split + 1);
+        final String failedChecksum = record[1];
         final String offered = offeredChecksum == null ? "" : offeredChecksum;
         final boolean sameChecksum = failedChecksum.isEmpty() || offered.isEmpty() || failedChecksum.equalsIgnoreCase(offered);
-        if (failedVersion.equals(version) && sameChecksum) {
+        if (record[0].equals(version) && sameChecksum) {
             return true;
         }
         this.clearFailedActivation();
         return false;
+    }
+
+    /**
+     * Gate used by every automatic update path. Skips the exact bundle that failed activation, except once per
+     * {@link FailedActivationRetryPolicy#RETRY_INTERVAL_MS}: when the wait is over the record is cleared and the offer
+     * is downloaded like any other. Clearing (instead of charging) means a daily retry whose download is interrupted
+     * is retried promptly; only another real rollback records the bundle again.
+     */
+    boolean shouldSkipFailedActivationOffer(final String version, final String offeredChecksum) {
+        synchronized (FAILED_ACTIVATION_LOCK) {
+            if (!this.isFailedActivationOffer(version, offeredChecksum)) {
+                return false;
+            }
+            final String[] record = this.failedActivationRecord();
+            final FailedActivationRetryPolicy.Instant now = this.retryClock.now();
+            switch (FailedActivationRetryPolicy.decide(this.failedActivationTime(record), now)) {
+                case RETRY:
+                    logger.info("Bundle " + version + " failed to activate more than 24 hours ago, allowing one automatic retry");
+                    this.clearFailedActivation();
+                    return false;
+                case WAIT_RESTART_FROM_NOW:
+                    this.writeFailedActivation(record[0], record[1], now);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+    }
+
+    private static final Object FAILED_ACTIVATION_LOCK = new Object();
+
+    /** {version, checksum, wallMs, monotonicMs, bootId}; missing fields are empty strings. */
+    private String[] failedActivationRecord() {
+        final String raw = this.prefs == null ? null : this.prefs.getString(FAILED_ACTIVATION_KEY, null);
+        if (raw == null) {
+            return null;
+        }
+        final String[] parts = raw.split("\n", -1);
+        final String[] record = new String[] { "", "", "", "", "" };
+        System.arraycopy(parts, 0, record, 0, Math.min(parts.length, record.length));
+        return record;
+    }
+
+    /** Null for a record without a valid time (written before the daily retry existed): the wait starts now. */
+    private FailedActivationRetryPolicy.Instant failedActivationTime(final String[] record) {
+        try {
+            return new FailedActivationRetryPolicy.Instant(Long.parseLong(record[2]), Long.parseLong(record[3]), record[4]);
+        } catch (final NumberFormatException e) {
+            return null;
+        }
     }
 
     void clearFailedActivation() {
