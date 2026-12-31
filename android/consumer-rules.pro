@@ -44,5 +44,8 @@
     <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
+# WorkManager (via Room) builds WorkDatabase_Impl reflectively; Room's own rule keeps the class but not its no-arg constructor under R8 full mode.
+-keep class * extends androidx.room.RoomDatabase { <init>(); }
+
 # Used by Capacitor and androidx APIs that read annotations and generic types at runtime.
 -keepattributes *Annotation*, Signature
