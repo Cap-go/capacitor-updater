@@ -5936,7 +5936,7 @@ public class AndroidCoreHardeningTest {
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
         owner.noBackupDir = temporary.newFolder();
         File pending = new File(owner.noBackupDir, "capgo_pending_stats.json");
-        File blocked = new File(owner.noBackupDir, "capgo_pending_stats.json.tmp");
+        File blocked = CapgoUpdater.pendingStatsTempFile(owner.noBackupDir);
         try {
             owner.restoreAndClaimStatsOwnership();
             assertTrue(owner.pendingStatsActionsForTests().isEmpty());
@@ -5959,7 +5959,7 @@ public class AndroidCoreHardeningTest {
         try {
             owner.claimStatsOwnership();
             owner.enqueuePendingStatsEventForTests("foreground");
-            assertTrue(new File(dir, "capgo_pending_stats.json.tmp").mkdir());
+            assertTrue(CapgoUpdater.pendingStatsTempFile(dir).mkdir());
             owner.shutdown(true);
             owner.releaseStatsOwnership();
             next.restorePendingStats();
@@ -6619,7 +6619,7 @@ public class AndroidCoreHardeningTest {
     }
 
     private void failBothShutdownWrites(CapgoUpdater owner, File dir) throws Exception {
-        File tmp = new File(dir, "capgo_pending_stats.json.tmp");
+        File tmp = CapgoUpdater.pendingStatsTempFile(dir);
         assertTrue(tmp.mkdir());
         File blocker = new File(tmp, "block");
         assertTrue(blocker.createNewFile());
@@ -6644,7 +6644,7 @@ public class AndroidCoreHardeningTest {
             } else owner.shutdown(true);
             worker.enqueuePendingStatsEventForTests("headless");
             // The atomic writer removes this empty directory after the first failed open.
-            if (failFirstWrite) assertTrue(new File(dir, "capgo_pending_stats.json.tmp").mkdir());
+            if (failFirstWrite) assertTrue(CapgoUpdater.pendingStatsTempFile(dir).mkdir());
             worker.shutdownHeadless(false);
             next.restorePendingStats();
             assertEquals(List.of("foreground", "headless"), next.pendingStatsActionsForTests());

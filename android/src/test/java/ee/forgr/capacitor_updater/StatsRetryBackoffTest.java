@@ -12,7 +12,9 @@ import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -38,6 +40,7 @@ import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
 
 /** Drives the stats queue one simulated second at a time. */
 @RunWith(RobolectricTestRunner.class)
@@ -426,6 +429,7 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
+    @Config(sdk = 28)
     public void persistPendingStatsSkipsRedundantWritesAndRetriesFailures() throws Exception {
         final CapgoUpdater updater = newUpdater();
         updater.restorePendingStats();
@@ -483,6 +487,85 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
+    @Config(sdk = 24)
+    public void legacyAndroidPersistsWithoutNioAttributes() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"aaa\"}]");
+        updater.restorePendingStats();
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"bbb\"}]");
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void restoreDoesNotCacheAReplacementMadeAfterReading() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"original\"}]");
+        final File replacement = temporary.newFile();
+        Files.writeString(replacement.toPath(), "[]");
+        updater.afterPendingStatsReadForTests = () -> assertTrue(replacement.renameTo(pendingFile()));
+        updater.restorePendingStats();
+        assertEquals(List.of("original"), updater.pendingStatsActionsForTests());
+        assertEquals(List.of(), persistedActions());
+        updater.persistPendingStats();
+        assertEquals(List.of("original"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void writeDoesNotCacheAReplacementMadeAfterRename() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.restorePendingStats();
+        updater.enqueuePendingStatsEventForTests("original");
+        final File replacement = temporary.newFile();
+        Files.writeString(replacement.toPath(), "[]");
+        updater.afterPendingStatsRenameForTests = () -> assertTrue(replacement.renameTo(pendingFile()));
+        updater.persistPendingStats();
+        updater.afterPendingStatsRenameForTests = null;
+        assertEquals(List.of(), persistedActions());
+        updater.persistPendingStats();
+        assertEquals(List.of("original"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void equalSizeInPlaceRewriteWithinOneMillisecondInvalidatesStamp() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final Path path = pendingFile().toPath();
+        Files.writeString(path, "[{\"action\":\"aaa\"}]");
+        Files.setLastModifiedTime(path, FileTime.from(1000000100L, TimeUnit.MICROSECONDS));
+        final FileTime before = Files.getLastModifiedTime(path);
+        updater.restorePendingStats();
+        Files.writeString(path, "[{\"action\":\"bbb\"}]");
+        Files.setLastModifiedTime(path, FileTime.from(1000000900L, TimeUnit.MICROSECONDS));
+        final FileTime after = Files.getLastModifiedTime(path);
+        assertEquals(before.toMillis(), after.toMillis());
+        org.junit.Assume.assumeFalse("filesystem lacks sub-millisecond precision", before.equals(after));
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void equalSizeReplacementWithIdenticalTimeInvalidatesStampByIdentity() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final Path path = pendingFile().toPath();
+        Files.writeString(path, "[{\"action\":\"aaa\"}]");
+        final BasicFileAttributes before = Files.readAttributes(path, BasicFileAttributes.class);
+        org.junit.Assume.assumeNotNull(before.fileKey());
+        updater.restorePendingStats();
+        final File replacement = temporary.newFile();
+        Files.writeString(replacement.toPath(), "[{\"action\":\"bbb\"}]");
+        Files.setLastModifiedTime(replacement.toPath(), before.lastModifiedTime());
+        assertTrue(replacement.renameTo(pendingFile()));
+        assertEquals(before.lastModifiedTime(), Files.getLastModifiedTime(path));
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
     public void cachedEmptyOverwrittenExternallyIsCleared() throws Exception {
         final CapgoUpdater updater = newUpdater();
         updater.restorePendingStats();

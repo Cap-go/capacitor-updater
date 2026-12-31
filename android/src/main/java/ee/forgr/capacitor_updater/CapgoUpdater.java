@@ -37,6 +37,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -323,18 +324,29 @@ public class CapgoUpdater {
     private PendingStatsFileStamp lastPersistedStatsStamp = null;
     private PendingStatsFileStamp lastPersistedEmptyStamp = null;
 
+    Runnable afterPendingStatsReadForTests;
+    Runnable afterPendingStatsRenameForTests;
+
     private static final class PendingStatsFileStamp {
 
         final String path;
         final long writeGeneration;
         final long size;
-        final long lastModifiedMs;
+        final long lastModifiedNanos;
+        final Object fileKey;
 
-        PendingStatsFileStamp(final String path, final long writeGeneration, final long size, final long lastModifiedMs) {
+        PendingStatsFileStamp(
+            final String path,
+            final long writeGeneration,
+            final long size,
+            final long lastModifiedNanos,
+            final Object fileKey
+        ) {
             this.path = path;
             this.writeGeneration = writeGeneration;
             this.size = size;
-            this.lastModifiedMs = lastModifiedMs;
+            this.lastModifiedNanos = lastModifiedNanos;
+            this.fileKey = fileKey;
         }
 
         boolean matches(final PendingStatsFileStamp other) {
@@ -342,7 +354,8 @@ public class CapgoUpdater {
                 other != null &&
                 this.writeGeneration == other.writeGeneration &&
                 this.size == other.size &&
-                this.lastModifiedMs == other.lastModifiedMs &&
+                this.lastModifiedNanos == other.lastModifiedNanos &&
+                Objects.equals(this.fileKey, other.fileKey) &&
                 this.path.equals(other.path)
             );
         }
@@ -7182,7 +7195,9 @@ public class CapgoUpdater {
                 return;
             }
             try {
+                final PendingStatsFileStamp before = readPendingStatsFileStamp(file, pendingStatsWriteGeneration);
                 final String raw = readFileUtf8(file);
+                if (afterPendingStatsReadForTests != null) afterPendingStatsReadForTests.run();
                 final JSONArray arr = new JSONArray(raw);
                 boolean backupDeletedOrAbsent = true;
                 if (backup.exists() && !backup.delete()) {
@@ -7191,9 +7206,10 @@ public class CapgoUpdater {
                         logger.error("Failed to delete stats backup");
                     }
                 }
-                final PendingStatsFileStamp stamp = backupDeletedOrAbsent
-                    ? readPendingStatsFileStamp(file, pendingStatsWriteGeneration)
-                    : null;
+                final PendingStatsFileStamp stamp =
+                    backupDeletedOrAbsent && before != null && before.matches(readPendingStatsFileStamp(file, pendingStatsWriteGeneration))
+                        ? before
+                        : null;
                 boolean hadMalformed = false;
                 final int restoredCount;
                 synchronized (statsQueue) {
@@ -7213,16 +7229,16 @@ public class CapgoUpdater {
                         statsQueue.add(new QueuedStatsEvent(entry, null, true));
                     }
                     restoredCount = statsQueue.size();
-                    if (wasEmpty && !statsUnsaved && !hadMalformed && backupDeletedOrAbsent) {
+                    if (wasEmpty && !statsUnsaved && !hadMalformed && stamp != null) {
                         if (arr.length() == 0) {
                             markPendingStatsCleanEmptyLocked(stamp);
-                        } else if (arr.length() <= MAX_PENDING_STATS && stamp != null) {
+                        } else if (arr.length() <= MAX_PENDING_STATS) {
                             markPendingStatsCleanNonEmptyLocked(stamp);
                         } else {
                             clearPendingStatsDiskStateLocked();
                         }
-                    } else if (arr.length() > 0) {
-                        statsUnsaved = true;
+                    } else {
+                        if (arr.length() > 0) statsUnsaved = true;
                         clearPendingStatsDiskStateLocked();
                     }
                 }
@@ -7528,10 +7544,25 @@ public class CapgoUpdater {
     }
 
     private static PendingStatsFileStamp readPendingStatsFileStamp(final File file, final long writeGeneration) {
-        if (!file.isFile()) {
+        return readPendingStatsFileStamp(file, file, writeGeneration);
+    }
+
+    private static PendingStatsFileStamp readPendingStatsFileStamp(final File source, final File destination, final long writeGeneration) {
+        // Older Android releases lack NIO attributes. Keep persisting existing files there.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null;
+        try {
+            final BasicFileAttributes attrs = Files.readAttributes(source.toPath(), BasicFileAttributes.class);
+            if (!attrs.isRegularFile()) return null;
+            return new PendingStatsFileStamp(
+                destination.getAbsolutePath(),
+                writeGeneration,
+                attrs.size(),
+                attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS),
+                attrs.fileKey()
+            );
+        } catch (IOException | SecurityException | UnsupportedOperationException ignored) {
             return null;
         }
-        return new PendingStatsFileStamp(file.getAbsolutePath(), writeGeneration, file.length(), file.lastModified());
     }
 
     private void clearPendingStatsDiskStateLocked() {
@@ -7714,10 +7745,11 @@ public class CapgoUpdater {
                 } else {
                     arr = buildPendingStatsArray(combined);
                 }
+                final PendingStatsFileStamp written = writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
+                if (afterPendingStatsRenameForTests != null) afterPendingStatsRenameForTests.run();
+                pendingStatsWriteGeneration++;
+                writeSucceeded = true;
                 if (arr.length() == 0) {
-                    writeFileAtomically(file, "[]".getBytes(StandardCharsets.UTF_8));
-                    final long generation = ++pendingStatsWriteGeneration;
-                    writeSucceeded = true;
                     File backup = new File(file.getAbsolutePath() + ".bak");
                     if (backup.exists() && !backup.delete()) {
                         if (logger != null) {
@@ -7725,14 +7757,11 @@ public class CapgoUpdater {
                         }
                         clearPendingStatsDiskStateLocked();
                     } else {
-                        markPendingStatsCleanEmptyLocked(readPendingStatsFileStamp(file, generation));
+                        markPendingStatsCleanEmptyLocked(written);
                     }
                     return null;
                 }
-                writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
-                final long generation = ++pendingStatsWriteGeneration;
-                writeSucceeded = true;
-                markPendingStatsCleanNonEmptyLocked(readPendingStatsFileStamp(file, generation));
+                markPendingStatsCleanNonEmptyLocked(written);
                 return arr;
             } catch (Exception e) {
                 if (force && handoff == null && !combined.isEmpty()) shutdownStatsWriteFailed = true;
@@ -7769,16 +7798,24 @@ public class CapgoUpdater {
         }
     }
 
-    private void writeFileAtomically(final File file, final byte[] bytes) throws IOException {
-        final File tmp = new File(file.getAbsolutePath() + ".tmp");
+    static File pendingStatsTempFile(final File directory) {
+        // pendingStatsPersistLock serializes local writers. Other processes need separate staging files.
+        return new File(directory, PENDING_STATS_FILE + "." + PROCESS_ID + ".tmp");
+    }
+
+    private PendingStatsFileStamp writeFileAtomically(final File file, final byte[] bytes) throws IOException {
+        final File tmp = pendingStatsTempFile(file.getParentFile());
         File backup = null;
         try {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(bytes);
                 out.flush();
             }
+            // Rename preserves the staged inode and mtime. A subsequent stat of the destination
+            // could instead describe a replacement published by another process.
+            final PendingStatsFileStamp written = readPendingStatsFileStamp(tmp, file, pendingStatsWriteGeneration + 1);
             if (tmp.renameTo(file)) {
-                return;
+                return written;
             }
             if (file.exists()) {
                 backup = new File(file.getAbsolutePath() + ".bak");
@@ -7796,7 +7833,7 @@ public class CapgoUpdater {
                     }
                 }
                 backup = null;
-                return;
+                return written;
             }
             throw new IOException("Failed to persist " + file.getAbsolutePath());
         } finally {
