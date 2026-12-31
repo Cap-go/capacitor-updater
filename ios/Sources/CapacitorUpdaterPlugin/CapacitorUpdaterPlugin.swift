@@ -5870,8 +5870,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
         self.notifyBreakingEventsIfNeeded(response: res, version: res.version)
         if responseKind == "up_to_date" {
-            // The channel no longer offers the failed bundle: a later re-promotion may download it again.
-            self.implementation.clearFailedActivation()
+            self.implementation.clearFailedActivationOnUpToDate(error: backendError)
         }
 
         let isFailure = responseKind == "failed"
@@ -7362,7 +7361,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let backendError = res.error ?? ""
         let backendKind = res.kind ?? ""
         if !backendError.isEmpty || !backendKind.isEmpty {
-            self.notifyUpdateCheckResult(backendError: backendError, res: res, current: current)
+            let (responseKind, _, _) = self.notifyUpdateCheckResult(backendError: backendError, res: res, current: current)
+            if responseKind == "up_to_date" {
+                self.implementation.clearFailedActivationOnUpToDate(error: backendError)
+            }
             return
         }
 

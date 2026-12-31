@@ -519,6 +519,21 @@ public class FailedActivationLoopTest {
         invokeBackgroundDownload(plugin);
         assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
 
+        // A periodic check that sees up_to_date clears it too.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        plugin.runPeriodicUpdateCheck();
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        // A paused channel still targets the failed bundle: neither path clears it.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        final Map<String, Object> paused = new HashMap<>();
+        paused.put("kind", "up_to_date");
+        paused.put("error", "channel_paused");
+        updater.latestResponse.set(paused);
+        invokeBackgroundDownload(plugin);
+        plugin.runPeriodicUpdateCheck();
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+
         // A failed check keeps it.
         updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
         final Map<String, Object> failed = new HashMap<>();
@@ -640,8 +655,10 @@ public class FailedActivationLoopTest {
                     );
                     String line;
                     while ((line = reader.readLine()) != null && !line.isEmpty()) {}
-                    final String json =
-                        "{\"version\":\"" +
+                    final String offered = offeredVersion.get();
+                    final String json = offered.startsWith("kind:")
+                        ? "{\"kind\":\"up_to_date\",\"error\":\"" + offered.substring(5) + "\",\"message\":\"none\"}"
+                        : "{\"version\":\"" +
                         offeredVersion.get() +
                         "\",\"url\":\"http://127.0.0.1:" +
                         port +
@@ -817,8 +834,13 @@ public class FailedActivationLoopTest {
                 assertEquals(0, launchUpdater.incompleteDownloadRetryCount("2.0.0"));
 
                 // Shipping fixed version 2.0.1 immediately recovers via headless worker.
-                // The channel moving back to builtin clears the record in the headless worker too.
-                offeredVersion.set(BundleInfo.ID_BUILTIN);
+                // A paused channel still targets the failed bundle: the headless worker keeps the record.
+                offeredVersion.set("kind:channel_paused");
+                assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
+                assertNotNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+                // Capgo answers an up-to-date device with kind up_to_date and no version: the headless worker clears it.
+                offeredVersion.set("kind:no_new_version_available");
                 assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
                 assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
 

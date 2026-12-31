@@ -2385,6 +2385,21 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.latestResponse = upToDate
         plugin.backgroundDownload()
         XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        // A periodic check that sees up_to_date clears it too.
+        updater.markFailedActivation(bundle: pendingBundle())
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        // A paused channel still targets the failed bundle: neither path clears it.
+        updater.markFailedActivation(bundle: pendingBundle())
+        let paused = AppVersion()
+        paused.kind = "up_to_date"
+        paused.error = "channel_paused"
+        updater.latestResponse = paused
+        plugin.backgroundDownload()
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
     }
 
     func testFailedActivationMatchingRules() {

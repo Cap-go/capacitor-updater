@@ -923,6 +923,19 @@ public class CapgoUpdater {
         return false;
     }
 
+    static final String CHANNEL_PAUSED_ERROR = "channel_paused";
+
+    /**
+     * An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
+     * download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
+     */
+    void clearFailedActivationOnUpToDate(final String error) {
+        if (CHANNEL_PAUSED_ERROR.equals(error)) {
+            return;
+        }
+        this.clearFailedActivation();
+    }
+
     void clearFailedActivation() {
         if (this.prefs == null || !this.prefs.contains(FAILED_ACTIVATION_KEY)) {
             return;

@@ -8141,6 +8141,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         logger.info("Update check blocked with error: " + error);
                     } else {
                         logger.info("No new version available");
+                        if ("up_to_date".equals(kind)) {
+                            this.implementation.clearFailedActivationOnUpToDate(error);
+                        }
                     }
                 } else if (jsRes.has("version")) {
                     String newVersion = jsRes.getString("version");
@@ -10344,8 +10347,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                         if ("up_to_date".equals(kind)) {
                             logger.info("No new version available");
-                            // The channel no longer offers the failed bundle: a later re-promotion may download it again.
-                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
+                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivationOnUpToDate(error);
                         } else if ("blocked".equals(kind)) {
                             logger.info("Update check blocked with error: " + error);
                         } else {

@@ -6263,6 +6263,17 @@ import UIKit
         return false
     }
 
+    static let channelPausedError = "channel_paused"
+
+    /// An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
+    /// download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
+    func clearFailedActivationOnUpToDate(error: String?) {
+        if error == Self.channelPausedError {
+            return
+        }
+        self.clearFailedActivation()
+    }
+
     func clearFailedActivation() {
         guard UserDefaults.standard.object(forKey: Self.failedActivationKey) != nil else {
             return
