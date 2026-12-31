@@ -1,6 +1,0 @@
-appId: app.capgo.updater
----
-- stopApp
-- launchApp:
-    arguments:
-      isE2E: true

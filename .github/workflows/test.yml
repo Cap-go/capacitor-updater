@@ -15,7 +15,6 @@ on:
 
 env:
   BUN_VERSION: 1.4.2
-  MAESTRO_VERSION: cli-2.4.0
   CAPGO_MAESTRO_DEVICE_BASE_URL: http://127.0.0.1:3192
 
 permissions: {}
@@ -29,7 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # iOS wiring runs in build_ios; a macOS slot here only queues behind the org-wide macOS limit.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out
@@ -51,15 +51,9 @@ jobs:
       - name: Check plugin wiring
         if: runner.os != 'Windows'
         run: bun run check:wiring
-      - name: Check Maestro teardown handling
+      - name: Check iOS CI helpers
         if: runner.os != 'Windows'
-        run: |
-          python3 scripts/maestro/test-run-maestro.py
-          bash scripts/maestro/test-server-lifecycle.sh
-          python3 scripts/maestro/test-device-animations.py
-          python3 scripts/maestro/test-ios-flow-artifacts.py
-          python3 scripts/maestro/test-android-queued-recovery.py
-          python3 scripts/ci/test-strip-ios-runtime-perf-checker.py
+        run: python3 scripts/ci/test-strip-ios-runtime-perf-checker.py
       - name: Check plugin wiring (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -131,10 +125,6 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
           dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
           dependency-cache-path: node_modules
-      - name: Check plugin wiring
-        run: bun run check:wiring
-      - name: Check Cap 9 deprecated APIs
-        run: bun run check:cap9-deprecated
       - name: Setup Java and Gradle dependency cache
         id: android_gradle
         uses: ./.github/actions/setup-android-gradle
@@ -148,11 +138,7 @@ jobs:
       - name: Verify Android plugin compiles with shakeMenu enabled
         working-directory: android
         run: ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true
-      - name: Verify packed package in example app (Android)
-        shell: bash
-        run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
-      # This job resolves the plugin and the example app (build, test, release), so its Gradle home covers
-      # every Android job. Only main saves; pull requests restore main's entry read-only.
+      # Only main saves the Gradle home; pull requests restore main's entry read-only.
       - name: Stop Gradle daemons before caching
         if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
         working-directory: android
@@ -168,8 +154,33 @@ jobs:
             ~/.gradle/wrapper/dists
             ~/.m2/repository/org/robolectric
           key: ${{ steps.android_gradle.outputs.cache-key }}
+
+  # Split from build_android so the unit tests and the packed example app build run in parallel.
+  verify_packed_android:
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
+          dependency-cache-path: node_modules
+      - name: Setup Java and Gradle dependency cache
+        uses: ./.github/actions/setup-android-gradle
+      - name: Build plugin bundle
+        run: bun run build
+      - name: Verify packed package in example app (Android)
+        shell: bash
+        run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
       - name: Decrypt bundles freshly encrypted by the latest Capgo CLI
-        # The committed fixtures ran above; also check compatibility with the current CLI release.
+        # The committed fixtures ran in build_android; also check compatibility with the current CLI release.
         run: |
           bun add --no-save @capgo/cli@latest
           bunx --no-install capgo --version
@@ -240,10 +251,6 @@ jobs:
           key: ${{ runner.os }}-ios-device-${{ hashFiles('Package.swift', 'Package.resolved', 'ios/Sources/**', 'ios/Tests/**') }}
           restore-keys: |
             ${{ runner.os }}-ios-device-
-      - name: Check plugin wiring
-        run: bun run check:wiring
-      - name: Check Cap 9 deprecated APIs
-        run: bun run check:cap9-deprecated
       - name: Build plugin bundle
         id: build_code
         run: bun run build
@@ -284,6 +291,8 @@ jobs:
       - name: Verify packed package in example app (iOS)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 bash ./.github/scripts/verify-packed-example.sh ios
+      - name: Test the stripped default build on Mac Catalyst
+        run: bash scripts/ci/test-ios-stripped-shake.sh
 
   test_ios_build:
     permissions:
@@ -383,31 +392,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests
-          # Interleave core tests across three shards to leave room for simulator startup and result finalization.
-          - shard: core-a
+          # Four shards keep the macOS job count low (the org shares a handful of concurrent macOS runners).
+          # Each pairs one CapacitorUpdaterTests core slice (select_cmd) with other test classes (select).
+          - shard: core-a-delta
             parallel_testing: '0'
             select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh a
-          - shard: core-b
+            # PopulateDeltaCacheTests and its companions need long IO; keep them beside the smallest core slice.
+            select: -only-testing:CapacitorUpdaterPluginTests/PopulateDeltaCacheTests -only-testing:CapacitorUpdaterPluginTests/IoBufferSizeTests -only-testing:CapacitorUpdaterPluginTests/ManifestConcurrencyTests -only-testing:CapacitorUpdaterPluginTests/StreamDecodeTests -only-testing:CapacitorUpdaterPluginTests/ImmutableCacheLinkTests
+          - shard: core-b-rest-a
             parallel_testing: '0'
             select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh b
-          - shard: core-c
-            parallel_testing: '0'
-            select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh c
-          # PopulateDeltaCacheTests and its companion classes in PopulateDeltaCacheTests.swift need long IO and can push a single "rest" shard past the 5 minute cap; run them alone.
-          - shard: delta
-            parallel_testing: '0'
-            select: -only-testing:CapacitorUpdaterPluginTests/PopulateDeltaCacheTests -only-testing:CapacitorUpdaterPluginTests/IoBufferSizeTests -only-testing:CapacitorUpdaterPluginTests/ManifestConcurrencyTests -only-testing:CapacitorUpdaterPluginTests/StreamDecodeTests -only-testing:CapacitorUpdaterPluginTests/ImmutableCacheLinkTests
-          - shard: rest-a
-            parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/BuiltinHashesTests
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
-          - shard: rest-b
+          - shard: core-c-rest-b
             parallel_testing: '0'
+            select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh c
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/CliCryptoFixtureTests
               -only-testing:CapacitorUpdaterPluginTests/HttpsOnlyBuiltinMinimumTests
@@ -416,16 +419,13 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ManifestCacheCleanupTests
               -only-testing:CapacitorUpdaterPluginTests/PendingDeleteStoreTests
               -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
-          - shard: rest-c
+          - shard: rest-c-d
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/NativeContractTests
               -only-testing:CapacitorUpdaterPluginTests/NetworkTransportTests
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
               -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
-          - shard: rest-d
-            parallel_testing: '0'
-            select: >-
               -only-testing:CapacitorUpdaterPluginTests/SessionKeyRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/StatsRetryBackoffTests
               -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
@@ -470,7 +470,7 @@ jobs:
           fi
           echo "CAPGO_IOS_XCTESTRUN=${xctestrun_files[0]}" >> "$GITHUB_ENV"
       - name: Extract fresh Capgo CLI fixtures
-        if: matrix.shard == 'rest-b'
+        if: matrix.shard == 'core-c-rest-b'
         run: tar -xzf "$RUNNER_TEMP/ios-native-test-products/ios-native-cli-fixtures.tar.gz" -C "$GITHUB_WORKSPACE"
       - name: Select iOS simulator destination
         run: |
@@ -478,26 +478,29 @@ jobs:
           echo "CAPGO_IOS_TEST_DESTINATION=$destination" >> "$GITHUB_ENV"
       - name: Run iOS native tests (${{ matrix.shard }})
         id: test_ios
+        env:
+          SELECT_CMD: ${{ matrix.select_cmd }}
+          SELECT: ${{ matrix.select }}
         run: |
           set -euo pipefail
-          if [[ -n "${{ matrix.select_cmd }}" ]]; then
-            select_args=()
+          select_args=()
+          if [[ -n "$SELECT_CMD" ]]; then
             select_cmd_output=""
-            if ! select_cmd_output=$(./${{ matrix.select_cmd }}); then
-              echo "select_cmd failed: ./${{ matrix.select_cmd }}"
+            if ! select_cmd_output=$(./$SELECT_CMD); then
+              echo "select_cmd failed: ./$SELECT_CMD"
               exit 1
             fi
             while IFS= read -r arg; do
               [[ -n "$arg" ]] && select_args+=("$arg")
             done <<< "$select_cmd_output"
-            if [[ ${#select_args[@]} -eq 0 ]]; then
-              echo "select_cmd produced no -only-testing arguments"
-              exit 1
-            fi
-            CAPGO_IOS_TEST_ACTION=test-without-building ./scripts/test-ios.sh "${select_args[@]}"
-          else
-            CAPGO_IOS_TEST_ACTION=test-without-building ./scripts/test-ios.sh ${{ matrix.select }}
           fi
+          read -r -a extra_args <<< "$SELECT"
+          select_args+=(${extra_args[@]+"${extra_args[@]}"})
+          if [[ ${#select_args[@]} -eq 0 ]]; then
+            echo "Shard selected no -only-testing arguments"
+            exit 1
+          fi
+          CAPGO_IOS_TEST_ACTION=test-without-building ./scripts/test-ios.sh "${select_args[@]}"
       - name: Upload failed iOS native test results
         if: failure() && steps.test_ios.outcome == 'failure'
         timeout-minutes: 1
@@ -508,742 +511,6 @@ jobs:
           include-hidden-files: true
           retention-days: 7
           if-no-files-found: warn
-
-  maestro_web_assets:
-    permissions:
-      contents: read
-      actions: write
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    name: Build Maestro web assets
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
-          dependency-cache-path: |
-            node_modules
-            example-app/node_modules
-          install-example: 'true'
-      - name: Build reusable Maestro web assets
-        run: bun scripts/maestro/build-bundles.mjs all
-      - name: Upload reusable Maestro web assets (attempt 1)
-        id: upload_maestro_web_assets_1
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-web-assets
-          path: |
-            dist
-            .maestro-artifacts
-          include-hidden-files: true
-          if-no-files-found: error
-      - name: Wait before retrying Maestro web assets upload
-        if: steps.upload_maestro_web_assets_1.outcome == 'failure'
-        run: sleep 15
-      - name: Upload reusable Maestro web assets (attempt 2)
-        if: steps.upload_maestro_web_assets_1.outcome == 'failure'
-        id: upload_maestro_web_assets_2
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-web-assets
-          overwrite: true
-          path: |
-            dist
-            .maestro-artifacts
-          include-hidden-files: true
-          if-no-files-found: error
-      - name: Wait before final Maestro web assets upload
-        if: steps.upload_maestro_web_assets_1.outcome == 'failure' && steps.upload_maestro_web_assets_2.outcome == 'failure'
-        run: sleep 15
-      - name: Upload reusable Maestro web assets (attempt 3)
-        if: steps.upload_maestro_web_assets_1.outcome == 'failure' && steps.upload_maestro_web_assets_2.outcome == 'failure'
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-web-assets
-          overwrite: true
-          path: |
-            dist
-            .maestro-artifacts
-          include-hidden-files: true
-          if-no-files-found: error
-
-  maestro_android_apps:
-    permissions:
-      contents: read
-      actions: write
-    needs: maestro_web_assets
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    name: Build Android Maestro app / ${{ matrix.scenario }}
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario:
-          - deferred
-          - always
-          - at-install
-          - on-launch
-          - manual-zip
-          - manual-zip-no-persist
-          - manual-zip-config-guards
-          - manual-manifest
-          - edge-deferred
-          - edge-direct
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
-          dependency-cache-path: |
-            node_modules
-            example-app/node_modules
-          install-example: 'true'
-      - name: Setup Java and Gradle dependency cache
-        id: android_gradle
-        uses: ./.github/actions/setup-android-gradle
-      - name: Download reusable Maestro web assets (attempt 1)
-        id: download_maestro_web_assets_1
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Wait before retrying Maestro web assets download
-        if: steps.download_maestro_web_assets_1.outcome == 'failure'
-        run: sleep 15
-      - name: Download reusable Maestro web assets (attempt 2)
-        if: steps.download_maestro_web_assets_1.outcome == 'failure'
-        id: download_maestro_web_assets_2
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Wait before final Maestro web assets download
-        if: steps.download_maestro_web_assets_1.outcome == 'failure' && steps.download_maestro_web_assets_2.outcome == 'failure'
-        run: sleep 15
-      - name: Download reusable Maestro web assets (attempt 3)
-        if: steps.download_maestro_web_assets_1.outcome == 'failure' && steps.download_maestro_web_assets_2.outcome == 'failure'
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Build Android app
-        run: bun scripts/maestro/prepare-android-scenario.mjs "${{ matrix.scenario }}"
-      - name: Upload Android app (attempt 1)
-        id: upload_android_app_1
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-android-app-${{ matrix.scenario }}
-          path: example-app/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-      - name: Wait before retrying Android app upload
-        if: steps.upload_android_app_1.outcome == 'failure'
-        run: sleep 15
-      - name: Upload Android app (attempt 2)
-        if: steps.upload_android_app_1.outcome == 'failure'
-        id: upload_android_app_2
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-android-app-${{ matrix.scenario }}
-          overwrite: true
-          path: example-app/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-      - name: Wait before final Android app upload
-        if: steps.upload_android_app_1.outcome == 'failure' && steps.upload_android_app_2.outcome == 'failure'
-        run: sleep 15
-      - name: Upload Android app (attempt 3)
-        if: steps.upload_android_app_1.outcome == 'failure' && steps.upload_android_app_2.outcome == 'failure'
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-android-app-${{ matrix.scenario }}
-          overwrite: true
-          path: example-app/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-  maestro_ios_apps:
-    permissions:
-      contents: read
-      actions: write
-    needs: maestro_web_assets
-    timeout-minutes: 10
-    runs-on: macOS-latest
-    name: Build iOS Maestro apps
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
-          dependency-cache-path: |
-            node_modules
-            example-app/node_modules
-          install-example: 'true'
-      - name: Download reusable Maestro web assets (attempt 1)
-        id: download_maestro_web_assets_1
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Wait before retrying Maestro web assets download
-        if: steps.download_maestro_web_assets_1.outcome == 'failure'
-        run: sleep 15
-      - name: Download reusable Maestro web assets (attempt 2)
-        if: steps.download_maestro_web_assets_1.outcome == 'failure'
-        id: download_maestro_web_assets_2
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Wait before final Maestro web assets download
-        if: steps.download_maestro_web_assets_1.outcome == 'failure' && steps.download_maestro_web_assets_2.outcome == 'failure'
-        run: sleep 15
-      - name: Download reusable Maestro web assets (attempt 3)
-        if: steps.download_maestro_web_assets_1.outcome == 'failure' && steps.download_maestro_web_assets_2.outcome == 'failure'
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Cache SwiftPM and DerivedData (Capacitor 9 builds from source)
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/Library/Caches/org.swift.swiftpm
-            ${{ runner.temp }}/maestro-ios-derived
-          key: ${{ runner.os }}-cap9-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
-          restore-keys: |
-            ${{ runner.os }}-cap9-ios-
-      - name: Build iOS apps
-        run: |
-          set -euo pipefail
-          artifact_root="$RUNNER_TEMP/maestro-ios-apps"
-          archive_root="$RUNNER_TEMP/maestro-ios-archives"
-          derived_data_path="$RUNNER_TEMP/maestro-ios-derived"
-          # Keep in sync with the maestro_ios_example_app and maestro_ios_live_update matrices.
-          scenarios=(
-            always
-            on-launch
-            manual-zip
-            manual-zip-no-persist
-            manual-zip-config-guards
-          )
-
-          # Keep derived data: the cache step restores it so Capacitor 9 SwiftPM sources are not rebuilt.
-          rm -rf "$artifact_root" "$archive_root"
-          mkdir -p "$artifact_root" "$archive_root"
-
-          for scenario in "${scenarios[@]}"; do
-            bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
-            xcodebuild \
-              -project example-app/ios/App/App.xcodeproj \
-              -scheme App \
-              -configuration Debug \
-              -destination "generic/platform=iOS Simulator" \
-              -derivedDataPath "$derived_data_path" \
-              build
-            mkdir -p "$artifact_root/$scenario"
-            ditto "$derived_data_path/Build/Products/Debug-iphonesimulator/App.app" "$artifact_root/$scenario/App.app"
-            # Ship one archive per scenario, including the web fixtures needed by the fake server.
-            tar -czf "$archive_root/$scenario.tar.gz" \
-              -C "$RUNNER_TEMP" "maestro-ios-apps/$scenario/App.app" \
-              -C "$GITHUB_WORKSPACE" dist .maestro-artifacts
-          done
-      - name: Upload iOS app (always)
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-ios-app-always
-          path: ${{ runner.temp }}/maestro-ios-archives/always.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-      - name: Upload iOS app (on-launch)
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-ios-app-on-launch
-          path: ${{ runner.temp }}/maestro-ios-archives/on-launch.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-      - name: Upload iOS app (manual-zip)
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-ios-app-manual-zip
-          path: ${{ runner.temp }}/maestro-ios-archives/manual-zip.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-      - name: Upload iOS app (manual-zip-no-persist)
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-ios-app-manual-zip-no-persist
-          path: ${{ runner.temp }}/maestro-ios-archives/manual-zip-no-persist.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-      - name: Upload iOS app (manual-zip-config-guards)
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-ios-app-manual-zip-config-guards
-          path: ${{ runner.temp }}/maestro-ios-archives/manual-zip-config-guards.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-
-  maestro_android_example_app:
-    permissions:
-      contents: read
-      actions: write
-    needs:
-      - maestro_web_assets
-      - maestro_android_apps
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    name: Android example app Maestro smoke / ${{ matrix.scenario }}
-    env:
-      CAPGO_MAESTRO_SUCCESS_MARKER: ${{ github.workspace }}/maestro-android-smoke.pass
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario:
-          - manual-zip
-          - manual-zip-no-persist
-          - manual-zip-config-guards
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
-          dependency-cache-path: |
-            node_modules
-            example-app/node_modules
-          install-example: 'true'
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-      - name: Setup Maestro
-        uses: ./.github/actions/setup-maestro
-        with:
-          maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Download reusable Maestro web assets
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Download Android app
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-android-app-${{ matrix.scenario }}
-          path: example-app/android/app/build/outputs/apk/debug
-      - name: Enable KVM group perms
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: Clear Android SDK temp cache
-        shell: bash
-        run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
-      # Same emulator teardown hazard as the live update job: bound the step below the job cap
-      # and let the success marker decide the result.
-      - name: Run Maestro smoke tests
-        id: maestro_smoke_flow_1
-        timeout-minutes: 10
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 30
-          arch: x86_64
-          profile: pixel_7
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -no-metrics
-          script: >-
-            CAPGO_MAESTRO_SKIP_BUILD=1
-            CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
-            CAPGO_MAESTRO_TIMEOUT_SECONDS=600
-            CAPGO_MAESTRO_TEST_RETRIES=2
-            CAPGO_MAESTRO_APP_UI_TIMEOUT_SECONDS=150
-            CAPGO_MAESTRO_APP_LAUNCH_RETRIES=2
-            MAESTRO_DRIVER_STARTUP_TIMEOUT=300000
-            CAPGO_MAESTRO_SMOKE_SCENARIO=${{ matrix.scenario }}
-            bun run test:maestro:android && : > "$CAPGO_MAESTRO_SUCCESS_MARKER"
-      - name: Clear Android SDK temp cache (retry)
-        if: steps.maestro_smoke_flow_1.outcome == 'failure'
-        shell: bash
-        run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
-      - name: Run Maestro smoke tests (retry after emulator SDK flake)
-        if: steps.maestro_smoke_flow_1.outcome == 'failure'
-        timeout-minutes: 10
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 30
-          arch: x86_64
-          profile: pixel_7
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -no-metrics
-          script: >-
-            CAPGO_MAESTRO_SKIP_BUILD=1
-            CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
-            CAPGO_MAESTRO_TIMEOUT_SECONDS=600
-            CAPGO_MAESTRO_TEST_RETRIES=2
-            CAPGO_MAESTRO_APP_UI_TIMEOUT_SECONDS=150
-            CAPGO_MAESTRO_APP_LAUNCH_RETRIES=2
-            MAESTRO_DRIVER_STARTUP_TIMEOUT=300000
-            CAPGO_MAESTRO_SMOKE_SCENARIO=${{ matrix.scenario }}
-            bun run test:maestro:android && : > "$CAPGO_MAESTRO_SUCCESS_MARKER"
-      - name: Verify smoke scenario passed
-        run: |
-          if [[ ! -f "$CAPGO_MAESTRO_SUCCESS_MARKER" ]]; then
-            echo "Android smoke Maestro scenario '${{ matrix.scenario }}' did not pass."
-            exit 1
-          fi
-          echo "Android smoke Maestro scenario '${{ matrix.scenario }}' passed."
-      - name: Upload Maestro artifacts
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-results-android-${{ matrix.scenario }}
-          path: maestro-results
-
-  maestro_ios_example_app:
-    permissions:
-      contents: read
-      actions: write
-    needs: maestro_ios_apps
-    timeout-minutes: 10
-    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
-    env:
-      CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
-      CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
-      CAPGO_MAESTRO_BOOT_VERIFY_SLEEP_SECONDS: '1'
-    name: iOS example app Maestro smoke / ${{ matrix.scenario }}
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario:
-          - manual-zip
-          - manual-zip-no-persist
-          - manual-zip-config-guards
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      # Start XCTest only once, in the real flow.
-      - name: Boot iOS simulator in background
-        env:
-          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
-        run: ./scripts/maestro/ios-ci-bootstrap.sh start
-      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
-      - name: Setup Maestro
-        uses: ./.github/actions/setup-maestro
-        with:
-          maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Confirm Maestro installation
-        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
-      - name: Download iOS app and web assets
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-ios-app-${{ matrix.scenario }}
-          path: .
-      - name: Extract iOS app
-        env:
-          MAESTRO_APP_SCENARIO: ${{ matrix.scenario }}
-        run: |
-          tar -xzf "$MAESTRO_APP_SCENARIO.tar.gz" -C .
-      - name: Wait for the iOS simulator to boot
-        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
-      - name: Run Maestro smoke tests
-        run: >-
-          CAPGO_MAESTRO_SKIP_BUILD=1
-          CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
-          CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1
-          CAPGO_MAESTRO_IOS_APP_PATH=maestro-ios-apps/${{ matrix.scenario }}/App.app
-          CAPGO_MAESTRO_SMOKE_SCENARIO=${{ matrix.scenario }}
-          CAPGO_MAESTRO_TEST_RETRIES=2
-          CAPGO_MAESTRO_IOS_REINSTALL_ON_RETRY=1
-          CAPGO_MAESTRO_TIMEOUT_SECONDS=300
-          CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45
-          CAPGO_MAESTRO_FAST_SERVER_POLL=1
-          MAESTRO_DRIVER_STARTUP_TIMEOUT=90000
-          ./scripts/test-maestro-ios.sh
-      - name: Upload Maestro artifacts
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-results-ios-${{ matrix.scenario }}
-          path: maestro-results-ios
-
-  maestro_ios_live_update:
-    permissions:
-      contents: read
-      actions: write
-    needs: maestro_ios_apps
-    timeout-minutes: 10
-    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
-    env:
-      CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
-    name: iOS example app Maestro live update / ${{ matrix.scenario }}
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario:
-          - always
-          - on-launch
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      # Start XCTest only once, in the real flow.
-      - name: Boot iOS simulator in background
-        env:
-          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          # First-boot Health and indexing services can starve the XCTest launch.
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
-          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
-        run: ./scripts/maestro/ios-ci-bootstrap.sh start
-      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
-      - name: Setup Maestro
-        uses: ./.github/actions/setup-maestro
-        with:
-          maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Confirm Maestro installation
-        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
-      - name: Extract live update driver during simulator boot
-        run: |
-          driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
-          bash scripts/maestro/start-ios-live-driver.sh --extract "$driver_dir"
-          echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
-      - name: Download iOS app and web assets
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-ios-app-${{ matrix.scenario }}
-          path: .
-      - name: Extract iOS app
-        env:
-          MAESTRO_APP_SCENARIO: ${{ matrix.scenario }}
-        run: |
-          tar -xzf "$MAESTRO_APP_SCENARIO.tar.gz" -C .
-      - name: Run live update Maestro flows
-        env:
-          CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
-        run: |
-          set -euo pipefail
-          CAPGO_MAESTRO_SKIP_BUILD=1 \
-          CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1 \
-          CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1 \
-          CAPGO_MAESTRO_IOS_APP_PATH=maestro-ios-apps/${{ matrix.scenario }}/App.app \
-          CAPGO_MAESTRO_RESULTS_DIR=maestro-results-ios-live-update/${{ matrix.scenario }} \
-          CAPGO_MAESTRO_TIMEOUT_SECONDS=420 \
-          CAPGO_MAESTRO_TEST_RETRIES=1 \
-          CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45 \
-          CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
-          MAESTRO_DRIVER_STARTUP_TIMEOUT=90000 \
-          ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
-      - name: Preserve simulator startup diagnostics
-        if: failure() || cancelled()
-        run: |
-          results="maestro-results-ios-live-update/${{ matrix.scenario }}"
-          log="$RUNNER_TEMP/capgo-maestro-ios-bootstrap/bootstrap.log"
-          if [[ -f "$log" ]]; then
-            mkdir -p "$results"
-            cp "$log" "$results/bootstrap.log"
-          fi
-      - name: Upload live update Maestro artifacts
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-results-ios-live-update-${{ matrix.scenario }}
-          path: maestro-results-ios-live-update/${{ matrix.scenario }}
-
-  # Built separately from maestro_ios_apps so both builds stay under the 10 minute job cap.
-  maestro_ios_edge_apps:
-    permissions:
-      contents: read
-      actions: write
-    needs: maestro_web_assets
-    timeout-minutes: 10
-    runs-on: macOS-latest
-    name: Build iOS Maestro edge case apps
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
-          dependency-cache-path: |
-            node_modules
-            example-app/node_modules
-          install-example: 'true'
-      - name: Download reusable Maestro web assets
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Cache SwiftPM and DerivedData (Capacitor 9 builds from source)
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/Library/Caches/org.swift.swiftpm
-            ${{ runner.temp }}/maestro-ios-derived
-          key: ${{ runner.os }}-cap9-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
-          restore-keys: |
-            ${{ runner.os }}-cap9-ios-
-      - name: Build iOS apps
-        run: |
-          set -euo pipefail
-          artifact_root="$RUNNER_TEMP/maestro-ios-edge-apps"
-          derived_data_path="$RUNNER_TEMP/maestro-ios-derived"
-          scenarios=(
-            edge-deferred
-            edge-direct
-          )
-
-          # Keep derived data: the cache step restores it so Capacitor 9 SwiftPM sources are not rebuilt.
-          rm -rf "$artifact_root"
-          mkdir -p "$artifact_root"
-
-          for scenario in "${scenarios[@]}"; do
-            bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
-            xcodebuild \
-              -project example-app/ios/App/App.xcodeproj \
-              -scheme App \
-              -configuration Debug \
-              -destination "generic/platform=iOS Simulator" \
-              -derivedDataPath "$derived_data_path" \
-              build
-            mkdir -p "$artifact_root/$scenario"
-            ditto "$derived_data_path/Build/Products/Debug-iphonesimulator/App.app" "$artifact_root/$scenario/App.app"
-            # Ship one archive per scenario, including the web fixtures needed by the fake server.
-            tar -czf "$artifact_root/$scenario.tar.gz" \
-              -C "$RUNNER_TEMP" "maestro-ios-edge-apps/$scenario/App.app" \
-              -C "$GITHUB_WORKSPACE" dist .maestro-artifacts
-          done
-      - name: Upload iOS apps
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-ios-edge-apps
-          path: ${{ runner.temp }}/maestro-ios-edge-apps/*.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-
-  maestro_ios_edge_cases:
-    permissions:
-      contents: read
-      actions: write
-    needs:
-      - maestro_ios_edge_apps
-    timeout-minutes: 10
-    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
-    env:
-      CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
-    name: iOS example app Maestro edge case / ${{ matrix.scenario }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - scenario: edge-network-drop
-            app: edge-deferred
-            edge_case_retries: 1
-          - scenario: edge-kill-download
-            app: edge-deferred
-            edge_case_retries: 1
-          - scenario: edge-corrupt-bundle
-            app: edge-deferred
-            edge_case_retries: 1
-          - scenario: edge-offline-check
-            app: edge-deferred
-            edge_case_retries: 1
-          - scenario: edge-direct-network-drop
-            app: edge-direct
-            edge_case_retries: 1
-    steps:
-      - name: Check out
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      # Start XCTest only once, in the real flow.
-      - name: Boot iOS simulator in background
-        env:
-          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          # Check UI services before starting the recovery driver.
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
-          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
-        run: ./scripts/maestro/ios-ci-bootstrap.sh start
-      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
-      - name: Setup Maestro
-        uses: ./.github/actions/setup-maestro
-        with:
-          maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Confirm Maestro installation
-        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
-      - name: Extract edge recovery driver during simulator boot
-        run: |
-          driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
-          bash scripts/maestro/start-ios-live-driver.sh --extract "$driver_dir"
-          echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
-      - name: Download iOS apps and web assets
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-ios-edge-apps
-          path: maestro-ios-edge-apps
-      - name: Extract selected iOS app
-        env:
-          APP_SCENARIO: ${{ matrix.app }}
-        run: |
-          tar -xzf "maestro-ios-edge-apps/$APP_SCENARIO.tar.gz" -C .
-      - name: Run edge case Maestro flows
-        env:
-          CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
-        run: |
-          set -euo pipefail
-          CAPGO_MAESTRO_SKIP_BUILD=1 \
-          CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1 \
-          CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1 \
-          CAPGO_MAESTRO_IOS_APP_PATH=maestro-ios-edge-apps/${{ matrix.app }}/App.app \
-          CAPGO_MAESTRO_RESULTS_DIR=maestro-results-ios-live-update/${{ matrix.scenario }} \
-          CAPGO_MAESTRO_TIMEOUT_SECONDS=300 \
-          CAPGO_MAESTRO_EDGE_CASE_RETRIES=${{ matrix.edge_case_retries }} \
-          CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45 \
-          CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
-          MAESTRO_DRIVER_STARTUP_TIMEOUT=120000 \
-          ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
-      - name: Upload edge case Maestro artifacts
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-results-ios-edge-${{ matrix.scenario }}
-          path: maestro-results-ios-live-update/${{ matrix.scenario }}
 
   web:
     permissions:
@@ -1263,8 +530,6 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
           dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
           dependency-cache-path: node_modules
-      - name: Check plugin wiring
-        run: bun run check:wiring
       - name: Check Cap 9 deprecated APIs
         run: bun run check:cap9-deprecated
       - name: Self-test LTS constraint restore
@@ -1279,199 +544,118 @@ jobs:
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 bash ./.github/scripts/verify-packed-example.sh web
 
-  maestro_android_scenarios:
+  # Driverless device E2E (scripts/e2e): the app reports its state to the fake Capgo server and
+  # runs queued commands, so no UI automation driver runs on the device and nothing retries.
+  e2e_android:
     permissions:
       contents: read
-      actions: read
-    needs:
-      - maestro_web_assets
-      - maestro_android_apps
     timeout-minutes: 10
     runs-on: ubuntu-latest
-    name: maestro_android / ${{ matrix.scenario }}
-    env:
-      CAPGO_MAESTRO_SUCCESS_MARKER: ${{ github.workspace }}/maestro-android-live-update.pass
+    name: e2e android / ${{ matrix.shard }}
     strategy:
       fail-fast: false
       matrix:
-        scenario:
-          - deferred
-          - always
-          - at-install
-          - on-launch
-          - manual-zip-config-guards
-          - manual-manifest
-        # Edge cases share one app build per app scenario and inject failures via the fake server.
         include:
-          - scenario: edge-network-drop
-            app: edge-deferred
-          - scenario: edge-kill-download
-            app: edge-deferred
-          - scenario: edge-corrupt-bundle
-            app: edge-deferred
-          - scenario: edge-offline-check
-            app: edge-deferred
-          - scenario: edge-direct-network-drop
-            app: edge-direct
+          - shard: live
+            apps: deferred always at-install on-launch
+            scenarios: deferred always at-install on-launch
+          - shard: manual
+            apps: manual-zip manual-manifest manual-zip-config-guards manual-zip-no-persist
+            scenarios: manual-zip manual-manifest manual-zip-config-guards smoke-manual-zip smoke-manual-zip-no-persist smoke-manual-zip-config-guards
+          - shard: edge
+            apps: edge-deferred edge-direct
+            scenarios: edge-network-drop edge-kill-download edge-corrupt-bundle edge-offline-check edge-direct-network-drop
     steps:
-      - name: Check out
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          install-dependencies: 'false'
-          setup-node: 'false'
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-      - name: Setup Maestro
-        uses: ./.github/actions/setup-maestro
-        with:
-          maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Download reusable Maestro web assets (attempt 1)
-        id: download_maestro_web_assets_1
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Wait before retrying Maestro web assets download
-        if: steps.download_maestro_web_assets_1.outcome == 'failure'
-        run: sleep 15
-      - name: Download reusable Maestro web assets (attempt 2)
-        if: steps.download_maestro_web_assets_1.outcome == 'failure'
-        id: download_maestro_web_assets_2
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Wait before final Maestro web assets download
-        if: steps.download_maestro_web_assets_1.outcome == 'failure' && steps.download_maestro_web_assets_2.outcome == 'failure'
-        run: sleep 15
-      - name: Download reusable Maestro web assets (attempt 3)
-        if: steps.download_maestro_web_assets_1.outcome == 'failure' && steps.download_maestro_web_assets_2.outcome == 'failure'
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Download Android app (attempt 1)
-        id: download_android_app_1
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-android-app-${{ matrix.app || matrix.scenario }}
-          path: example-app/android/app/build/outputs/apk/debug
-      - name: Wait before retrying Android app download
-        if: steps.download_android_app_1.outcome == 'failure'
-        run: sleep 15
-      - name: Download Android app (attempt 2)
-        if: steps.download_android_app_1.outcome == 'failure'
-        id: download_android_app_2
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-android-app-${{ matrix.app || matrix.scenario }}
-          path: example-app/android/app/build/outputs/apk/debug
-      - name: Wait before final Android app download
-        if: steps.download_android_app_1.outcome == 'failure' && steps.download_android_app_2.outcome == 'failure'
-        run: sleep 15
-      - name: Download Android app (attempt 3)
-        if: steps.download_android_app_1.outcome == 'failure' && steps.download_android_app_2.outcome == 'failure'
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-android-app-${{ matrix.app || matrix.scenario }}
-          path: example-app/android/app/build/outputs/apk/debug
-      - name: Enable KVM group perms
+      - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Clear Android SDK temp cache
-        shell: bash
-        run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
-      - name: Run live update Maestro flow
-        id: maestro_live_flow_1
-        timeout-minutes: ${{ matrix.scenario == 'edge-corrupt-bundle' && 9 || 8 }}
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@v2
+      - name: Restore emulator system image
+        uses: actions/cache@v6
         with:
-          api-level: 30
-          arch: x86_64
-          profile: pixel_7
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -no-metrics
-          script: >-
-            CAPGO_MAESTRO_SKIP_BUILD=1
-            CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
-            MAESTRO_FLOW_TIMEOUT_SECONDS=300
-            CAPGO_MAESTRO_FLOW_RETRIES=2
-            CAPGO_MAESTRO_SPLIT_RETRIES=2
-            CAPGO_MAESTRO_UI_STATE_TIMEOUT_SECONDS=180
-            CAPGO_MAESTRO_DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS=180
-            bash ./scripts/maestro/run-android-live-update-ci.sh "${{ matrix.scenario }}"
-      - name: Detect live update success marker after first attempt
-        id: maestro_live_marker_1
-        if: always() && steps.maestro_live_flow_1.outcome != 'skipped'
-        run: |
-          if [[ -f "$CAPGO_MAESTRO_SUCCESS_MARKER" ]]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Clear Android SDK temp cache (retry)
-        if: steps.maestro_live_flow_1.outcome == 'failure' && steps.maestro_live_marker_1.outputs.present != 'true'
-        shell: bash
-        run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
-      - name: Run live update Maestro flow (retry after emulator SDK flake)
-        if: steps.maestro_live_flow_1.outcome == 'failure' && steps.maestro_live_marker_1.outputs.present != 'true'
-        timeout-minutes: ${{ matrix.scenario == 'edge-corrupt-bundle' && 9 || 8 }}
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@v2
+          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
+          key: android-system-image-30-default-x86_64-v1
+      - name: Start emulator in background
+        run: bash scripts/e2e/android-start-emulator.sh
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
         with:
-          api-level: 30
-          arch: x86_64
-          profile: pixel_7
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -no-metrics
-          script: >-
-            CAPGO_MAESTRO_SKIP_BUILD=1
-            CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
-            MAESTRO_FLOW_TIMEOUT_SECONDS=300
-            CAPGO_MAESTRO_FLOW_RETRIES=2
-            CAPGO_MAESTRO_SPLIT_RETRIES=2
-            CAPGO_MAESTRO_UI_STATE_TIMEOUT_SECONDS=180
-            CAPGO_MAESTRO_DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS=180
-            bash ./scripts/maestro/run-android-live-update-ci.sh "${{ matrix.scenario }}"
-      - name: Verify live update scenario passed
-        run: |
-          if [[ ! -f "$CAPGO_MAESTRO_SUCCESS_MARKER" ]]; then
-            echo "Android live update Maestro scenario '${{ matrix.scenario }}' did not pass."
-            exit 1
-          fi
-          echo "Android live update Maestro scenario '${{ matrix.scenario }}' passed."
-      - name: Upload fake Capgo server log
-        if: always()
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
+          dependency-cache-path: |
+            node_modules
+            example-app/node_modules
+          install-example: 'true'
+      - name: Setup Java and Gradle dependency cache
+        uses: ./.github/actions/setup-android-gradle
+      - name: Build OTA bundles
+        run: bun scripts/maestro/build-bundles.mjs all
+      - name: Build apps (${{ matrix.apps }})
+        run: bun scripts/e2e/build-apps.mjs android "$RUNNER_TEMP/e2e-apps" ${{ matrix.apps }}
+      - name: Run E2E scenarios
+        run: node scripts/e2e/run.mjs --platform android --apps "$RUNNER_TEMP/e2e-apps" --results e2e-results ${{ matrix.scenarios }}
+      - name: Upload results
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: maestro-android-server-log-${{ matrix.scenario }}
-          path: .maestro-artifacts/fake-capgo-server.log
-          if-no-files-found: ignore
+          name: e2e-android-${{ matrix.shard }}
+          path: |
+            e2e-results
+            ${{ runner.temp }}/emulator.log
 
-  maestro_android:
-    if: always()
-    needs:
-      - maestro_android_scenarios
-    # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
+  e2e_ios:
+    permissions:
+      contents: read
     timeout-minutes: 10
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
+    name: e2e ios / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: live
+            apps: always on-launch manual-zip
+            scenarios: always on-launch smoke-manual-zip manual-zip
+          - shard: edge
+            apps: edge-deferred edge-direct
+            scenarios: edge-network-drop edge-kill-download edge-corrupt-bundle edge-offline-check edge-direct-network-drop
     steps:
-      - name: Fail when any live update scenario fails
-        run: |
-          if [[ "${{ needs.maestro_android_scenarios.result }}" != "success" ]]; then
-            echo "One or more Android live update Maestro scenarios failed."
-            exit 1
-          fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Start booting a simulator
+        run: echo "CAPGO_E2E_IOS_UDID=$(bash scripts/e2e/ios-boot-simulator.sh)" >> "$GITHUB_ENV"
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
+          dependency-cache-path: |
+            node_modules
+            example-app/node_modules
+          install-example: 'true'
+      - name: Cache SwiftPM and DerivedData
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            .e2e-ios-derived
+          key: ${{ runner.os }}-e2e-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-ios-
+      - name: Build OTA bundles
+        run: bun scripts/maestro/build-bundles.mjs all
+      - name: Build apps (${{ matrix.apps }})
+        run: bun scripts/e2e/build-apps.mjs ios "$RUNNER_TEMP/e2e-apps" ${{ matrix.apps }}
+      - name: Run E2E scenarios
+        run: node scripts/e2e/run.mjs --platform ios --apps "$RUNNER_TEMP/e2e-apps" --results e2e-results ${{ matrix.scenarios }}
+      - name: Upload results
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-ios-${{ matrix.shard }}
+          path: e2e-results

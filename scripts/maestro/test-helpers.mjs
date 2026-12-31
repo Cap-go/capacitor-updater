@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
@@ -242,26 +242,8 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 200));
   await launch(baseline + 1);
   assert.equal((await relaunch).latestLaunchMs, baseline + 1, 'Only the new process releases the cold-launch wait');
-  const conditions = new Map([
-    ['downloads.aborted >= 1', { bundleDownloads: { aborted: 1 } }],
-    ['downloads.ranged >= 1', { bundleDownloads: { ranged: 1 } }],
-    ['downloads.dropped >= 1', { bundleDownloads: { dropped: 1 } }],
-    ['downloads.inFlight >= 1', { bundleDownloads: { inFlight: 1 } }],
-    ['downloads.faulted >= 1', { bundleDownloads: { faulted: 1 } }],
-    ['downloads.served >= 1', { bundleDownloads: { served: 1 } }],
-    ['downloads.started === 0', { bundleDownloads: { started: 0 } }],
-    ['debug.updateFaults >= 1', { updateFaults: 1 }],
-    ['(stats.checksum_fail ?? 0) >= 1', { statsActionCounts: { checksum_fail: 1 } }],
-    ['(stats.update_check_error ?? 0) >= 1', { statsActionCounts: { update_check_error: 1 } }],
-  ]);
-  const conditionScript = path.join(dir, 'server-condition.mjs');
-  for (const [condition, debug] of conditions) {
-    assert.equal(spawnSync(process.execPath, [conditionScript, JSON.stringify({ debug }), condition]).status, 0, condition);
-    assert.equal(spawnSync(process.execPath, [conditionScript, '{}', condition]).status, 1, condition);
-  }
-  assert.equal(spawnSync(process.execPath, [conditionScript, '{}', 'process.exit(0)']).status, 2);
   console.log(
-    'Maestro helper regression checks passed (Node server, ZIP, Range, corruption recovery, manifest, condition allowlist).',
+    'Fake server regression checks passed (Node server, ZIP, Range, corruption recovery, manifest).',
   );
 } finally {
   if (server?.exitCode === null) {

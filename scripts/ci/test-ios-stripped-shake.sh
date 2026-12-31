@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # The simulator shards enable all features. Exercise the checked-in defaults
-# once in the standalone macOS wiring job without booting another simulator.
-if [[ "${GITHUB_JOB:-}" != check_wiring || "${RUNNER_OS:-}" != macOS ]]; then
-  echo "Skipping stripped shake test: runs only in the macOS check_wiring job."
+# once in the verify_packed_ios job without booting another simulator.
+if [[ "${GITHUB_JOB:-}" != verify_packed_ios || "${RUNNER_OS:-}" != macOS ]]; then
+  echo "Skipping stripped shake test: runs only in the verify_packed_ios job."
   exit 0
 fi
 

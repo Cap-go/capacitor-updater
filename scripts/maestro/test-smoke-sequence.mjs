@@ -148,6 +148,7 @@ function bootHarness(overrides = {}) {
     attachMaestroDeepLinks: async () => {
       context.deepLinksAttached = true;
     },
+    runE2ECommandLoop: async () => {},
     console: {
       error: (_, error) => {
         context.bootError = error;
