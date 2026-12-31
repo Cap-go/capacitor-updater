@@ -108,11 +108,12 @@ final class AsyncBundleDeletionTests: XCTestCase {
 
         XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
         let trashURL = try XCTUnwrap(gate.trashURL)
-        XCTAssertTrue(trashURL.lastPathComponent.hasPrefix(CapgoUpdater.trashPrefix))
+        XCTAssertEqual(trashURL.deletingLastPathComponent().lastPathComponent, CapgoUpdater.trashDirectoryName)
+        XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(trashURL.lastPathComponent))
         XCTAssertTrue(fileManager.fileExists(atPath: trashURL.appendingPathComponent("index.html").path))
         XCTAssertTrue(CapgoUpdater.isTrashPathInFlight(trashURL))
         for listed in updater.list(raw: false) {
-            XCTAssertFalse(listed.getId().hasPrefix(CapgoUpdater.trashPrefix))
+            XCTAssertNotEqual(listed.getId(), CapgoUpdater.trashDirectoryName)
         }
 
         gate.release()
@@ -160,12 +161,17 @@ final class AsyncBundleDeletionTests: XCTestCase {
 
         let noCloudDir = updater.bundleTrashParentDirectory()
         try fileManager.createDirectory(at: noCloudDir, withIntermediateDirectories: true)
-        let orphanBundleTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)\(UUID().uuidString)")
-        let orphanCacheTrash = cachesDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)\(UUID().uuidString)")
-        // App-owned neighbors that only share the prefix must survive the sweep.
-        let appOwnedNeighbor = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)app-owned")
+        let orphanBundleTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashDirectoryName)/\(UUID().uuidString)")
+        let orphanCacheTrash = cachesDir.appendingPathComponent("\(CapgoUpdater.trashDirectoryName)/\(UUID().uuidString)")
+        // App-owned neighbors outside the dedicated trash directory must survive, even when same-shaped.
+        let appOwnedNeighbor = noCloudDir.appendingPathComponent("capgo_trash_\(UUID().uuidString)")
+        let appOwnedUUIDNeighbor = noCloudDir.appendingPathComponent(UUID().uuidString)
         try fileManager.createDirectory(at: appOwnedNeighbor, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: appOwnedNeighbor) }
+        try fileManager.createDirectory(at: appOwnedUUIDNeighbor, withIntermediateDirectories: true)
+        defer {
+            try? fileManager.removeItem(at: appOwnedNeighbor)
+            try? fileManager.removeItem(at: appOwnedUUIDNeighbor)
+        }
         try fileManager.createDirectory(at: orphanBundleTrash, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: orphanCacheTrash, withIntermediateDirectories: true)
         try Data("stale".utf8).write(to: orphanBundleTrash.appendingPathComponent("stale.js"))
@@ -188,6 +194,7 @@ final class AsyncBundleDeletionTests: XCTestCase {
         XCTAssertFalse(fileManager.fileExists(atPath: orphanBundleTrash.path))
         XCTAssertFalse(fileManager.fileExists(atPath: orphanCacheTrash.path))
         XCTAssertTrue(fileManager.fileExists(atPath: appOwnedNeighbor.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: appOwnedUUIDNeighbor.path))
         XCTAssertTrue(fileManager.fileExists(atPath: activeTrash.path))
 
         gate.release()
@@ -394,7 +401,7 @@ extension AsyncBundleDeletionTests {
         try fileManager.createDirectory(at: noCloudDir, withIntermediateDirectories: true)
 
         // Simulate a process kill mid-unlink: a renamed-aside trash folder with a partially deleted tree.
-        let partialTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)\(UUID().uuidString)")
+        let partialTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashDirectoryName)/\(UUID().uuidString)")
         try fileManager.createDirectory(at: partialTrash.appendingPathComponent("assets/js"), withIntermediateDirectories: true)
         try fileManager.createDirectory(at: partialTrash.appendingPathComponent("assets/empty-dir"), withIntermediateDirectories: true)
         try Data("left".utf8).write(to: partialTrash.appendingPathComponent("assets/js/left.js"))
@@ -406,7 +413,7 @@ extension AsyncBundleDeletionTests {
         defer { try? fileManager.removeItem(at: partialTrash) }
 
         for listed in updater.list(raw: true) {
-            XCTAssertFalse(listed.getId().hasPrefix(CapgoUpdater.trashPrefix))
+            XCTAssertNotEqual(listed.getId(), CapgoUpdater.trashDirectoryName)
         }
         updater.cleanupOrphanedTempFolders(threadToCheck: nil)
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
@@ -419,11 +426,28 @@ extension AsyncBundleDeletionTests {
         XCTAssertTrue(fileManager.fileExists(atPath: outsideFile.path))
     }
 
-    func testUpdaterTrashFolderNameRequiresUUIDSuffix() {
-        XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName("\(CapgoUpdater.trashPrefix)\(UUID().uuidString)"))
-        XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName("\(CapgoUpdater.trashPrefix)\(UUID().uuidString.lowercased())"))
-        XCTAssertFalse(CapgoUpdater.isUpdaterTrashFolderName("\(CapgoUpdater.trashPrefix)app-owned"))
-        XCTAssertFalse(CapgoUpdater.isUpdaterTrashFolderName(CapgoUpdater.trashPrefix))
+    func testDrainReservationIsPublishedBeforeRenameAndReleasedOnFailure() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+        let id = uniqueBundleId()
+        _ = try createBundle(updater, id: id, fileCount: 5)
+        var pendingDuringRename = false
+        CapgoUpdater.asyncDeleteRenameOverrideForTesting = { _, _ in
+            pendingDuringRename = CapgoUpdater.hasPendingBundleDeletions()
+            errno = EXDEV
+            return -1
+        }
+        XCTAssertTrue(updater.delete(id: id))
+        XCTAssertTrue(pendingDuringRename, "low-space checks must see the reservation while the tree is moved")
+        XCTAssertFalse(CapgoUpdater.hasPendingBundleDeletions(), "a failed rename must release the reservation")
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 1))
+    }
+
+    func testUpdaterTrashFolderNameRequiresUUID() {
+        XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(UUID().uuidString))
+        XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(UUID().uuidString.lowercased()))
+        XCTAssertFalse(CapgoUpdater.isUpdaterTrashFolderName("app-owned"))
+        XCTAssertFalse(CapgoUpdater.isUpdaterTrashFolderName("capgo_trash_\(UUID().uuidString)"))
         XCTAssertFalse(CapgoUpdater.isUpdaterTrashFolderName("other_\(UUID().uuidString)"))
     }
 }

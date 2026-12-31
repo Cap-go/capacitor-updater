@@ -129,12 +129,13 @@ public class CapgoUpdater {
     private static final Object pendingDeleteLock = new Object();
     private static final String bundleDirectory = "versions";
     private static final String TEMP_UNZIP_PREFIX = "capgo_unzip_";
-    static final String TRASH_PREFIX = "capgo_trash_";
+    /** Dedicated updater-owned trash directory created next to the deleted tree (same volume for atomic rename). */
+    static final String TRASH_DIRECTORY_NAME = "capgo_trash";
     private static final java.util.regex.Pattern TRASH_NAME_PATTERN = java.util.regex.Pattern.compile(
-        "capgo_trash_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
     );
 
-    /** Only {@code capgo_trash_<uuid>} names are updater-owned; app folders that merely share the prefix are kept. */
+    /** Only UUID-named children of {@link #TRASH_DIRECTORY_NAME} are swept; nothing outside it is ever touched. */
     static boolean isUpdaterTrashFolderName(final String name) {
         return name != null && TRASH_NAME_PATTERN.matcher(name).matches();
     }
@@ -932,9 +933,9 @@ public class CapgoUpdater {
         }
         if (hasPendingBundleDeletions()) {
             drainPendingBundleDeletions();
-            return this.documentsDir.getUsableSpace() >= DownloadService.MIN_ZIP_FREE_BYTES;
         }
-        return false;
+        // Always re-sample: the last unlink may have finished between the first reading and the pending check.
+        return this.documentsDir.getUsableSpace() >= DownloadService.MIN_ZIP_FREE_BYTES;
     }
 
     int chargeIncompleteDownloadRetry(final String version, final boolean admittedRetry) {
@@ -2372,11 +2373,14 @@ public class CapgoUpdater {
             final long zipLength = zipFile != null && zipFile.exists() ? zipFile.length() : 0L;
             final long lowSpaceThreshold = Math.max(DownloadService.MIN_ZIP_FREE_BYTES, zipLength > 0L ? zipLength * 4L : 0L);
             // Zero usable bytes must still drain: async trash may be about to release the needed blocks.
-            if (usableSpace >= 0 && usableSpace < lowSpaceThreshold && hasPendingBundleDeletions()) {
-                drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
-                if (stopped != null && stopped.getAsBoolean()) {
-                    throw new CancellationException();
+            if (usableSpace >= 0 && usableSpace < lowSpaceThreshold) {
+                if (hasPendingBundleDeletions()) {
+                    drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+                    if (stopped != null && stopped.getAsBoolean()) {
+                        throw new CancellationException();
+                    }
                 }
+                // Always re-sample on the low-space path: an unlink may have finished after the first reading.
                 usableSpace = this.documentsDir.getUsableSpace();
             }
             if (usableSpace > 0) {
@@ -4889,15 +4893,34 @@ public class CapgoUpdater {
             return;
         }
 
-        final String trashName = TRASH_PREFIX + java.util.UUID.randomUUID().toString();
-        final File trashDir = new File(trashParent, trashName);
-        final String trashKey = canonicalTrashKey(trashParent, trashName);
+        final File trashRoot = new File(trashParent, TRASH_DIRECTORY_NAME);
+        if (!trashRoot.isDirectory() && !trashRoot.mkdir() && !trashRoot.isDirectory()) {
+            deleteDirectorySynchronously(file, threadToCheck);
+            return;
+        }
+        if (isSymbolicLinkEntry(trashRoot)) {
+            deleteDirectorySynchronously(file, threadToCheck);
+            return;
+        }
+        final String trashName = java.util.UUID.randomUUID().toString();
+        final File trashDir = new File(trashRoot, trashName);
+        final String trashKey = canonicalTrashKey(trashRoot, trashName);
 
-        // Register before rename so a concurrent orphan sweep skips this actively deleting folder.
+        // Register before rename so a concurrent orphan sweep skips this actively deleting folder, and reserve the
+        // drain slot before rename so a concurrent low-space check never misses blocks held by the moved tree.
         inFlightTrashPaths.add(trashKey);
+        synchronized (asyncDeleteWaitLock) {
+            pendingAsyncDeleteCount++;
+        }
         final boolean renamed = renameForAsyncDelete(file, trashDir);
         if (!renamed) {
             inFlightTrashPaths.remove(trashKey);
+            synchronized (asyncDeleteWaitLock) {
+                pendingAsyncDeleteCount = Math.max(0, pendingAsyncDeleteCount - 1);
+                if (pendingAsyncDeleteCount == 0) {
+                    asyncDeleteWaitLock.notifyAll();
+                }
+            }
             if (!file.exists()) {
                 return;
             }
@@ -4908,9 +4931,6 @@ public class CapgoUpdater {
             return;
         }
 
-        synchronized (asyncDeleteWaitLock) {
-            pendingAsyncDeleteCount++;
-        }
         try {
             asyncDeleteExecutor.execute(() -> {
                 ON_ASYNC_DELETE_THREAD.set(Boolean.TRUE);
@@ -5117,18 +5137,31 @@ public class CapgoUpdater {
             return;
         }
 
-        this.sweepOrphanedFoldersInDirectory(this.documentsDir, true, threadToCheck);
+        this.sweepOrphanedFoldersInDirectory(this.documentsDir, true, false, threadToCheck);
+        this.sweepTrashDirectory(new File(this.documentsDir, TRASH_DIRECTORY_NAME), threadToCheck);
 
         final Context currentContext = this.context();
         if (currentContext != null) {
             final File cacheDir = currentContext.getCacheDir();
             if (cacheDir != null && !sameDirectoryPath(cacheDir, this.documentsDir)) {
-                this.sweepOrphanedFoldersInDirectory(cacheDir, false, threadToCheck);
+                this.sweepTrashDirectory(new File(cacheDir, TRASH_DIRECTORY_NAME), threadToCheck);
             }
         }
     }
 
-    private void sweepOrphanedFoldersInDirectory(final File directory, final boolean includeTempUnzip, final Thread threadToCheck) {
+    private void sweepTrashDirectory(final File trashRoot, final Thread threadToCheck) {
+        if (!trashRoot.isDirectory() || isSymbolicLinkEntry(trashRoot)) {
+            return;
+        }
+        this.sweepOrphanedFoldersInDirectory(trashRoot, false, true, threadToCheck);
+    }
+
+    private void sweepOrphanedFoldersInDirectory(
+        final File directory,
+        final boolean includeTempUnzip,
+        final boolean includeTrash,
+        final Thread threadToCheck
+    ) {
         final File[] entries = directory.listFiles();
         if (entries == null) {
             return;
@@ -5147,7 +5180,7 @@ public class CapgoUpdater {
 
             final String folderName = entry.getName();
             final boolean isTempUnzip = includeTempUnzip && folderName.startsWith(TEMP_UNZIP_PREFIX);
-            final boolean isTrash = isUpdaterTrashFolderName(folderName);
+            final boolean isTrash = includeTrash && isUpdaterTrashFolderName(folderName);
 
             if (!isTempUnzip && !isTrash) {
                 continue;

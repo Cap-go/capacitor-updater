@@ -241,11 +241,14 @@ public class DownloadService extends Worker {
      */
     static long checkZipSpaceWithDrain(File directory, long requiredBytes, java.util.function.BooleanSupplier stopped) {
         long availableSpace = directory.getUsableSpace();
-        if (requiredBytes > 0 && availableSpace < requiredBytes && CapgoUpdater.hasPendingBundleDeletions()) {
-            CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
-            if (stopped != null && stopped.getAsBoolean()) {
-                throw new DownloadRetryException("download_stopped");
+        if (requiredBytes > 0 && availableSpace < requiredBytes) {
+            if (CapgoUpdater.hasPendingBundleDeletions()) {
+                CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+                if (stopped != null && stopped.getAsBoolean()) {
+                    throw new DownloadRetryException("download_stopped");
+                }
             }
+            // Always re-sample on the low-space path: an unlink may have finished after the first reading.
             availableSpace = directory.getUsableSpace();
         }
         return availableSpace;
