@@ -42,7 +42,8 @@ runs:
           !~/.gradle/caches/modules-2/gc.properties
           ~/.gradle/wrapper/dists
           ~/.m2/repository/org/robolectric
-        key: ${{ runner.os }}-gradle-deps-v2-${{ inputs.cache-scope }}-${{ hashFiles('android/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'example-app/android/*.gradle', 'example-app/android/app/*.gradle', 'example-app/android/gradle/wrapper/gradle-wrapper.properties', 'bun.lock', 'example-app/bun.lock') }}
+        # The plugin scope only hashes the plugin's Gradle inputs, so example app changes do not rotate it.
+        key: ${{ runner.os }}-gradle-deps-v2-${{ inputs.cache-scope }}-${{ inputs.cache-scope == 'plugin' && hashFiles('android/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'bun.lock') || hashFiles('android/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'example-app/android/*.gradle', 'example-app/android/app/*.gradle', 'example-app/android/gradle/wrapper/gradle-wrapper.properties', 'bun.lock', 'example-app/bun.lock') }}
         restore-keys: |
           ${{ runner.os }}-gradle-deps-v2-${{ inputs.cache-scope }}-
           ${{ runner.os }}-gradle-deps-v1-

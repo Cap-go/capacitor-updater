@@ -3353,6 +3353,8 @@ async function runSelfTestAsync() {
   for (const [name, stepName] of [
     ['Bump version and create tag', 'Tag existing version on LTS branches'],
     ['test / build_android', 'Build and test Android plugin'],
+    ['test / verify_packed_android', 'Verify packed package in example app (Android)'],
+    ['test / verify_packed_ios', 'Verify packed package in example app (iOS)'],
     ['test / test_ios / core-a', 'Run iOS tests'],
     ['test / maestro_android / deferred', 'Run Maestro'],
     ['test / iOS example app Maestro smoke / manual-zip', 'Install dependencies'],
