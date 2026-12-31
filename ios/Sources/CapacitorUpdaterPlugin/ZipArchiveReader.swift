@@ -273,20 +273,29 @@ final class ZipArchiveReader {
             }
             return
         }
+        // Clamp ZIP64 sizes before conversion and keep both pointers valid for empty streams.
+        let sourceCapacity = max(1, Int(min(UInt64(bufferSize), entry.compressedSize)))
+        let destinationCapacity = max(1, Int(min(UInt64(bufferSize), entry.uncompressedSize)))
         if let scratch,
-           scratch.readBufferCapacity >= bufferSize,
-           scratch.inflateBufferCapacity >= bufferSize {
-            let buffers = DeflateBuffers(read: scratch.readBuffer, inflate: scratch.inflateBuffer, bufferSize: bufferSize)
+           scratch.readBufferCapacity >= sourceCapacity,
+           scratch.inflateBufferCapacity >= destinationCapacity {
+            let buffers = DeflateBuffers(
+                read: scratch.readBuffer, inflate: scratch.inflateBuffer,
+                sourceCapacity: sourceCapacity, destinationCapacity: destinationCapacity
+            )
             try inflateStreaming(entry, dataOffset: dataOffset, buffers: buffers) { ptr, count in
                 try autoreleasepool { try consumer(Data(bytes: ptr, count: count)) }
             }
             return
         }
-        let sourceBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        let sourceBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: sourceCapacity)
         defer { sourceBuffer.deallocate() }
-        let destinationBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        let destinationBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: destinationCapacity)
         defer { destinationBuffer.deallocate() }
-        let buffers = DeflateBuffers(read: sourceBuffer, inflate: destinationBuffer, bufferSize: bufferSize)
+        let buffers = DeflateBuffers(
+            read: sourceBuffer, inflate: destinationBuffer,
+            sourceCapacity: sourceCapacity, destinationCapacity: destinationCapacity
+        )
         try inflateStreaming(entry, dataOffset: dataOffset, buffers: buffers) { ptr, count in
             try autoreleasepool { try consumer(Data(bytes: ptr, count: count)) }
         }

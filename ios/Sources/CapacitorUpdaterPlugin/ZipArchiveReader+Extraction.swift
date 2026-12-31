@@ -42,7 +42,8 @@ extension ZipArchiveReader {
     struct DeflateBuffers {
         let read: UnsafeMutablePointer<UInt8>
         let inflate: UnsafeMutablePointer<UInt8>
-        let bufferSize: Int
+        let sourceCapacity: Int
+        let destinationCapacity: Int
     }
 
     static func writeAllDescriptor(_ outFd: Int32, ptr: UnsafeRawPointer, count: Int) throws {
@@ -127,7 +128,7 @@ extension ZipArchiveReader {
         var finished = false
         while !finished {
             if stream.pointee.src_size == 0 && remaining > 0 {
-                let chunk = Int(min(UInt64(buffers.bufferSize), remaining))
+                let chunk = Int(min(UInt64(buffers.sourceCapacity), remaining))
                 try ZipBytes.readExactly(handle: fileHandle, into: buffers.read, at: cursor, count: chunk, eofError: .truncatedEntryData)
                 stream.pointee.src_ptr = UnsafePointer(buffers.read)
                 stream.pointee.src_size = chunk
@@ -135,9 +136,9 @@ extension ZipArchiveReader {
                 remaining -= UInt64(chunk)
             }
             stream.pointee.dst_ptr = buffers.inflate
-            stream.pointee.dst_size = buffers.bufferSize
+            stream.pointee.dst_size = buffers.destinationCapacity
             let status = compression_stream_process(stream, remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
-            let produced = buffers.bufferSize - stream.pointee.dst_size
+            let produced = buffers.destinationCapacity - stream.pointee.dst_size
             if produced > 0 {
                 let (nextProduced, addOverflow) = producedTotal.addingReportingOverflow(UInt64(produced))
                 guard !addOverflow, nextProduced <= entry.uncompressedSize else { throw ZipError.corruptedEntryData }
@@ -207,7 +208,8 @@ extension ZipArchiveReader {
         let buffers = DeflateBuffers(
             read: scratch.readBuffer,
             inflate: scratch.inflateBuffer,
-            bufferSize: scratch.bufferSize
+            sourceCapacity: scratch.bufferSize,
+            destinationCapacity: scratch.bufferSize
         )
         try inflateStreaming(entry, dataOffset: dataOffset, buffers: buffers) { ptr, count in
             try Self.writeAllDescriptor(outFd, ptr: ptr, count: count)
