@@ -318,6 +318,32 @@ final class ZipResumeTests: XCTestCase {
         }
     }
 
+    func testInterruptedRangeRejectionsRestartOnceFromZero() throws {
+        updater.downloadInactivityTimeoutOverride = 1
+        let body = files.body
+        let headers = ["Content-Range": "bytes */1000", "Content-Type": "application/octet-stream"]
+        let errorBody = Data(repeating: 1, count: 32_768)
+        let responses: [LoopbackHTTPServer.Response] = [
+            .init(status: 416, body: errorBody, headers: headers, truncateBodyAt: 16_384),
+            .init(status: 416, body: errorBody, headers: headers, chunkSize: 16_384, chunkDelay: 3)
+        ]
+        for response in responses {
+            let before = server.requests.count
+            server.respond { $0.headers["range"] == nil ? .init(status: 200, body: body) : response }
+            try plantPartial(body.prefix(1_500_000))
+            assertInstalled(try download())
+            XCTAssertEqual(Array(sentRanges().dropFirst(before)), ["bytes=1500000-", nil])
+        }
+    }
+
+    func testRejectedRangeWithRetryAfterDiscardsPartialWithoutRestart() throws {
+        try plantPartial(files.body.prefix(1_500_000))
+        server.respond { _ in .init(status: 416, body: Data(), headers: ["Retry-After": "120"]) }
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 416) }
+        XCTAssertEqual(sentRanges(), ["bytes=1500000-"])
+        XCTAssertTrue(partials().isEmpty)
+    }
+
     func testMalformedContentRangesRestartOnce() throws {
         let body = files.body
         let end = body.count - 1

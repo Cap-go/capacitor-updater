@@ -6270,6 +6270,7 @@ import UIKit
         var keepsPartial = false
         /// HTTP exclusions still apply if reading the response body fails.
         var blocksInlineRetry = false
+        var deferCleanRestart = false
     }
 
     /// Downloads a zip to `privatePath`, continuing what an earlier attempt at the same bytes left on disk.
@@ -6312,7 +6313,7 @@ import UIKit
                 transfer.sha256 = CryptoCipher.calcChecksum(filePath: partial)
                 transfer.resumeRejected = transfer.sha256?.lowercased() != wireSha256.lowercased()
             }
-            if transfer.resumeRejected && !didCleanRestart {
+            if transfer.resumeRejected && !didCleanRestart && !transfer.deferCleanRestart && !isZipTransferCancelled {
                 didCleanRestart = true
                 logger.warn("Could not resume the bundle download, restarting it from zero")
                 removeFileIfPresent(at: partial)
@@ -6465,6 +6466,23 @@ import UIKit
             // URLSession may defer delivering the status and Retry-After until more body bytes arrive.
             transfer.blocksInlineRetry = true
         }
+        // A 416 rejects the requested offset even when its error body never finishes.
+        if let response = result.response, response.statusCode == 416, existingBytes > 0 {
+            transfer.deferCleanRestart = Self.hasRetryAfterHeader(response)
+            let total = Self.parseContentRange(response.value(forHTTPHeaderField: "Content-Range"))?.total
+            if total == existingBytes {
+                // All bytes may already be on disk. The caller still verifies the full checksum.
+                transfer.resumed = true
+            } else {
+                transfer.resumeRejected = true
+                transfer.error = NSError(
+                    domain: "DownloadError",
+                    code: 416,
+                    userInfo: [NSLocalizedDescriptionKey: "Download request failed with status code 416"]
+                )
+            }
+            return transfer
+        }
         if result.timedOut {
             transfer.keepsPartial = true
             transfer.error = NSError(
@@ -6478,15 +6496,6 @@ import UIKit
             transfer.keepsPartial = !(error is POSIXError)
             transfer.error = error as NSError
         } else if let statusCode = result.response?.statusCode, statusCode < 200 || statusCode >= 300 {
-            if statusCode == 416 && existingBytes > 0 {
-                let total = Self.parseContentRange(result.response?.value(forHTTPHeaderField: "Content-Range"))?.total
-                if total == existingBytes {
-                    // Every byte had already arrived before the last attempt ended; the caller's checksum decides.
-                    transfer.resumed = true
-                    return transfer
-                }
-                transfer.resumeRejected = true
-            }
             logger.error("Download failed")
             transfer.keepsPartial = Self.isTemporaryHTTPFailure(statusCode)
             transfer.error = NSError(
