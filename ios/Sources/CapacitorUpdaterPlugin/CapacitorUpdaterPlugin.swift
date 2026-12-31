@@ -400,6 +400,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let splashscreenTimeoutStateLock = NSLock()
     private var splashscreenTimeoutGeneration = 0
     private var splashscreenTimedOut = false
+    /// True while a shown splash still counts down to its timeout.
+    private var splashscreenTimeoutPending = false
+    /// Splash generation of each running update check that planned a direct update.
+    private var launchCheckGenerations: [Int] = []
     private var autoSplashscreenTimedOut: Bool {
         get {
             splashscreenTimeoutStateLock.lock()
@@ -462,11 +466,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private final class InFlightVersionDownload {
         let version: String
         let descriptor: VersionDownloadDescriptor
-        let sourceIdentity: String
+        let sourceIdentity: DownloadSourceIdentity
         let group = DispatchGroup()
         var result: Result<BundleInfo, Error>?
 
-        init(version: String, descriptor: VersionDownloadDescriptor, sourceIdentity: String) {
+        init(version: String, descriptor: VersionDownloadDescriptor, sourceIdentity: DownloadSourceIdentity) {
             self.version = version
             self.descriptor = descriptor
             self.sourceIdentity = sourceIdentity
@@ -869,6 +873,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             nativeBuildVersionChanged: nativeBuildVersionChanged
         )
 
+        self.shareLaunchStateWithDownloads()
         // Downloads (including shake-menu / CapgoUpdater entry points) wait on this gate.
         self.implementation.beforeDownload = { [weak self] in
             try self?.waitForCleanupIfNeeded()
@@ -2131,14 +2136,37 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return .zip(expectedChecksum: expectedZipChecksum, sessionKey: normalizedSessionKey)
     }
 
-    private static func downloadSourceIdentity(url: URL?, manifestEntries: [ManifestEntry]?) -> String {
-        if let manifestEntries = manifestEntries {
-            let urls = manifestEntries
-                .map { "\($0.file_name ?? "")=\($0.download_url ?? "")" }
-                .sorted()
-            return "manifest:\(urls.joined(separator: "\n"))"
+    /// Only matching waiters need the source after a failure. Share the leader's sorted
+    /// identity across waiters without holding downloadLock or retaining the plugin.
+    private final class DownloadSourceIdentity {
+        private let lock = NSLock()
+        private let compute: () -> String
+        private var cached: String?
+
+        init(compute: @escaping () -> String) {
+            self.compute = compute
         }
-        return "zip:\(url?.absoluteString ?? "")"
+
+        var value: String {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached { return cached }
+            let identity = compute()
+            cached = identity
+            return identity
+        }
+    }
+
+    private static func downloadSourceIdentity(url: URL?, manifestEntries: [ManifestEntry]?) -> DownloadSourceIdentity {
+        DownloadSourceIdentity {
+            if let manifestEntries = manifestEntries {
+                let urls = manifestEntries
+                    .map { "\($0.file_name ?? "")=\($0.download_url ?? "")" }
+                    .sorted()
+                return "manifest:\(urls.joined(separator: "\n"))"
+            }
+            return "zip:\(url?.absoluteString ?? "")"
+        }
     }
 
     private func recordCompletedDownloadFingerprint(bundleId: String, fingerprint: CompletedDownloadFingerprint) {
@@ -2308,7 +2336,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func coalesceVersionDownload(
         version: String,
         descriptor: VersionDownloadDescriptor,
-        sourceIdentity: String,
+        sourceIdentity: DownloadSourceIdentity,
         work: () throws -> BundleInfo
     ) throws -> (bundle: BundleInfo, coalesced: Bool) {
         let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2322,7 +2350,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.downloadLock.lock()
             if let existing = self.inFlightDownloadsByVersion[key] {
                 let matchesFlight = existing.version == version && existing.descriptor == descriptor
-                let matchesSource = existing.sourceIdentity == sourceIdentity
                 self.downloadLock.unlock()
                 if matchesFlight {
                     self.logger.info("Coalescing concurrent download for version \(key)")
@@ -2337,7 +2364,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         case let .success(bundle):
                             return (bundle, true)
                         case let .failure(error):
-                            if !matchesSource && !retriedAfterDifferentSourceFailure {
+                            if !retriedAfterDifferentSourceFailure && existing.sourceIdentity.value != sourceIdentity.value {
                                 retriedAfterDifferentSourceFailure = true
                                 continue
                             }
@@ -3262,7 +3289,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let sessionKey = call.getString("sessionKey", "")
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let res = self.implementation.missingBundleFilesResult(manifest: manifest, sessionKey: sessionKey)
             self.resolveCall(call, data: res)
         }
@@ -3286,7 +3313,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let version = call.getString("version")
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let res = self.implementation.getBundleDownloadSize(updateUrl: updateUrl, version: version, manifest: manifest)
             self.resolveCall(call, data: res)
         }
@@ -3482,7 +3509,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func unsetChannel(_ call: CAPPluginCall) {
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate", false)
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let configDefaultChannel = self.configuredDefaultChannel()
             var localPersistenceFailed = false
             let res = self.implementation.unsetChannel(
@@ -3543,7 +3570,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate") ?? false
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let (res, persisted) = self.setChannelWithLockedPersistence(channel: channel)
             if res.error != "" {
                 // Fire channelPrivate event if channel doesn't allow self-assignment
@@ -3589,7 +3616,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func getChannel(_ call: CAPPluginCall) {
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let configDefaultChannel = self.configuredDefaultChannel()
             var localPersistenceFailed = false
             let res = self.implementation.getChannel(
@@ -3621,7 +3648,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func listChannels(_ call: CAPPluginCall) {
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let res = self.implementation.listChannels()
             if res.error != "" {
                 self.rejectCall(call, message: res.error, code: "LISTCHANNELS_FAILED", data: [
@@ -4908,7 +4935,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         splashscreenTimeoutStateLock.lock()
         defer { splashscreenTimeoutStateLock.unlock() }
         splashscreenTimedOut = true
+        splashscreenTimeoutPending = false
         splashscreenTimeoutGeneration += 1
+    }
+
+    private func setSplashscreenTimeoutPending(_ pending: Bool) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        splashscreenTimeoutPending = pending
     }
 
     private func getSplashscreenTimeoutGeneration() -> Int {
@@ -4922,6 +4956,35 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { splashscreenTimeoutStateLock.unlock() }
         // A later lifecycle cycle may clear the flag, but cannot revive an expired download.
         return !splashscreenTimedOut && splashscreenTimeoutGeneration == timeoutGeneration
+    }
+
+    /// Records a check whose direct update holds the launch. Pair with `endLaunchCheck`.
+    private func beginLaunchCheck(timeoutGeneration: Int) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        launchCheckGenerations.append(timeoutGeneration)
+    }
+
+    private func endLaunchCheck(timeoutGeneration: Int) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        if let index = launchCheckGenerations.firstIndex(of: timeoutGeneration) {
+            launchCheckGenerations.remove(at: index)
+        }
+    }
+
+    func shareLaunchStateWithDownloads() {
+        self.implementation.isLaunchWaitingForUpdate = { [weak self] in self?.isLaunchWaitingForUpdate() ?? false }
+    }
+
+    /// True while a splash counts down, or a direct update that may still install waits on an update check, including
+    /// one that joined another download. A splash shown again counts even if the running check started before it.
+    /// Manifest retries read it to keep their waits short; it never changes launch state.
+    func isLaunchWaitingForUpdate() -> Bool {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        return splashscreenTimeoutPending
+            || (!splashscreenTimedOut && launchCheckGenerations.contains(splashscreenTimeoutGeneration))
     }
 
     private func scheduleSplashscreenTimeout() {
@@ -4944,6 +5007,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             self.autoSplashscreenTimeoutWorkItem = workItem
             self.splashscreenTimeoutArmedAt = self.splashscreenUptime()
+            self.setSplashscreenTimeoutPending(true)
             DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
         }
 
@@ -4970,6 +5034,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let workItem = self.autoSplashscreenTimeoutWorkItem, let budget = self.splashscreenTimeoutRemaining else { return false }
         workItem.cancel()
         self.autoSplashscreenTimeoutWorkItem = nil
+        // A paused timer does not count down: manifest retries may wait again until the next foreground re-arms it.
+        self.setSplashscreenTimeoutPending(false)
         let remaining = budget - (self.splashscreenUptime() - self.splashscreenTimeoutArmedAt)
         self.splashscreenTimeoutRemaining = remaining
         guard remaining <= 0 else { return false }
@@ -4982,6 +5048,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.splashscreenTimeoutRemaining = nil
             self.autoSplashscreenTimeoutWorkItem?.cancel()
             self.autoSplashscreenTimeoutWorkItem = nil
+            self.setSplashscreenTimeoutPending(false)
         }
 
         if Thread.isMainThread {
@@ -6049,7 +6116,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .unavailable
         }
 
+        if plannedDirectUpdate {
+            self.beginLaunchCheck(timeoutGeneration: timeoutGeneration)
+        }
         self.runBackgroundDownloadWork {
+            defer {
+                if plannedDirectUpdate {
+                    self.endLaunchCheck(timeoutGeneration: timeoutGeneration)
+                }
+            }
             #if CAPGO_UPDATER_PREVIEW
             if self.shouldBlockAutoUpdateForPreviewSession() {
                 self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId)
