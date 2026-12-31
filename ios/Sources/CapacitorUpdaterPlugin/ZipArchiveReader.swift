@@ -381,9 +381,12 @@ final class ZipArchiveReader {
         }
         defer { compression_stream_destroy(stream) }
 
-        let sourceBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        // Keep both pointers valid even for an empty stream. Clamp ZIP64 sizes before converting to Int.
+        let sourceCapacity = max(1, Int(min(UInt64(bufferSize), compressedSize)))
+        let destinationCapacity = max(1, Int(min(UInt64(bufferSize), expectedSize)))
+        let sourceBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: sourceCapacity)
         defer { sourceBuffer.deallocate() }
-        let destinationBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        let destinationBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: destinationCapacity)
         defer { destinationBuffer.deallocate() }
 
         var remaining = compressedSize
@@ -395,7 +398,7 @@ final class ZipArchiveReader {
         while !finished {
             try autoreleasepool {
                 if stream.pointee.src_size == 0 && remaining > 0 {
-                    let chunkSize = Int(min(UInt64(bufferSize), remaining))
+                    let chunkSize = Int(min(UInt64(sourceCapacity), remaining))
                     try ZipBytes.readExactly(
                         handle: fileHandle, into: sourceBuffer, at: offset + (compressedSize - remaining),
                         count: chunkSize, eofError: .truncatedEntryData
@@ -406,10 +409,10 @@ final class ZipArchiveReader {
                 }
 
                 stream.pointee.dst_ptr = destinationBuffer
-                stream.pointee.dst_size = bufferSize
+                stream.pointee.dst_size = destinationCapacity
                 let flags = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
                 let status = compression_stream_process(stream, flags)
-                let produced = bufferSize - stream.pointee.dst_size
+                let produced = destinationCapacity - stream.pointee.dst_size
                 if produced > 0 {
                     let (nextProduced, overflow) = producedTotal.addingReportingOverflow(UInt64(produced))
                     guard !overflow, nextProduced <= expectedSize else {
