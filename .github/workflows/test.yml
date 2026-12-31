@@ -404,6 +404,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/BuiltinHashesTests
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
+              -only-testing:CapacitorUpdaterPluginTests/ChannelPickerTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
           - shard: rest-b
