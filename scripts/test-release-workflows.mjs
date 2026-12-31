@@ -403,10 +403,10 @@ if (process.platform !== 'win32') {
     const bot = 'github-actions[bot]';
     const stepRun = (name) => bump.jobs['bump-version'].steps.find((step) => step.name === name).run;
     const shell = (cwd, script, env = {}) => {
-      const result = spawnSync('bash', ['-e', '-c', script], {
+      const result = spawnSync('/bin/bash', ['-e', '-c', script], {
         cwd,
         env: {
-          PATH: process.env.PATH,
+          PATH: '/usr/bin:/bin',
           HOME: sandbox,
           GIT_AUTHOR_NAME: 'dev',
           GIT_COMMITTER_NAME: 'dev',
@@ -463,7 +463,7 @@ if (process.platform !== 'win32') {
       // Counting from the previous tag needs it in the history of this one.
       return [
         next,
-        shell(remote, `git ls-tree --name-only ${next} | grep '^[A-Z]$' | tr -d '\\n'`),
+        shell(remote, String.raw`git ls-tree --name-only ${next} | grep '^[A-Z]$' | tr -d '\n'`),
         shell(remote, `git describe --tags --abbrev=0 ${next}^`),
       ];
     };
