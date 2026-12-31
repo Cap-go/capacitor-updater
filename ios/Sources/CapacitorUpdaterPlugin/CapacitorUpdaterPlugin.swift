@@ -378,9 +378,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var autoSplashscreenLoader = false
     private var autoSplashscreenTimeout = 10000
     private var autoSplashscreenTimeoutWorkItem: DispatchWorkItem?
-    /// Foreground seconds left before the splashscreen times out, nil when no splashscreen is waiting. Main thread only.
+    /// Foreground seconds left in the current splashscreen cycle, nil when none is open. Main thread only.
+    /// A cycle opens with the first show (or launch timer) and closes when the splashscreen is told to hide or times out.
     private var splashscreenTimeoutRemaining: TimeInterval?
     private var splashscreenTimeoutArmedAt: TimeInterval = 0
+    /// Same clock as the dispatch timer. Tests replace it.
+    var splashscreenUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var splashscreenLoaderView: UIActivityIndicatorView?
     private var splashscreenLoaderContainer: UIView?
     #if CAPGO_UPDATER_PREVIEW
@@ -4526,7 +4529,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func performHideSplashscreen() {
+    func performHideSplashscreen() {
+        self.splashscreenTimeoutRemaining = nil
         self.removeSplashscreenLoader()
         self.splashscreenRetryWorkItem?.cancel()
         self.splashscreenRetryWorkItem = nil
@@ -4548,8 +4552,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func performShowSplashscreen() {
-        self.cancelSplashscreenTimeout()
+    func performShowSplashscreen() {
+        // Showing it again while the same cycle is open keeps the time already spent.
         self.autoSplashscreenTimedOut = false
         self.splashscreenRetryWorkItem?.cancel()
         self.splashscreenRetryWorkItem = nil
@@ -4927,22 +4931,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let scheduleTimeout = { [weak self] in
             guard let self = self else { return }
-            self.pauseSplashscreenTimeout()
+            guard !self.pauseSplashscreenTimeout() else { return }
+            self.autoSplashscreenTimeoutWorkItem?.cancel()
+            self.autoSplashscreenTimeoutWorkItem = nil
             let remaining = self.splashscreenTimeoutRemaining ?? Double(self.autoSplashscreenTimeout) / 1000
             self.splashscreenTimeoutRemaining = remaining
-            // Time in the background does not count (as on Android): the next foreground starts the timer.
+            // Time in the background does not count: the next foreground starts the timer.
             guard !self.appInBackground else { return }
 
             let workItem = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.splashscreenTimeoutRemaining = nil
-                self.autoSplashscreenTimeoutWorkItem = nil
-                self.recordSplashscreenTimeout()
-                self.logger.info("autoSplashscreen timeout reached, hiding splashscreen")
-                self.hideSplashscreen()
+                self?.expireSplashscreenTimeout()
             }
             self.autoSplashscreenTimeoutWorkItem = workItem
-            self.splashscreenTimeoutArmedAt = ProcessInfo.processInfo.systemUptime
+            self.splashscreenTimeoutArmedAt = self.splashscreenUptime()
             DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
         }
 
@@ -4955,12 +4956,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func pauseSplashscreenTimeout() {
-        guard let workItem = self.autoSplashscreenTimeoutWorkItem else { return }
+    private func expireSplashscreenTimeout() {
+        self.autoSplashscreenTimeoutWorkItem = nil
+        self.recordSplashscreenTimeout()
+        self.logger.info("autoSplashscreen timeout reached, hiding splashscreen")
+        self.hideSplashscreen()
+    }
+
+    /// Stops the timer of an open cycle and keeps the time left. With none left the timer is only late (busy main thread):
+    /// expires right here, so a download finishing next cannot reload, and returns true.
+    @discardableResult
+    private func pauseSplashscreenTimeout() -> Bool {
+        guard let workItem = self.autoSplashscreenTimeoutWorkItem, let budget = self.splashscreenTimeoutRemaining else { return false }
         workItem.cancel()
         self.autoSplashscreenTimeoutWorkItem = nil
-        let elapsed = ProcessInfo.processInfo.systemUptime - self.splashscreenTimeoutArmedAt
-        self.splashscreenTimeoutRemaining = self.splashscreenTimeoutRemaining.map { max(0, $0 - elapsed) }
+        let remaining = budget - (self.splashscreenUptime() - self.splashscreenTimeoutArmedAt)
+        self.splashscreenTimeoutRemaining = remaining
+        guard remaining <= 0 else { return false }
+        self.expireSplashscreenTimeout()
+        return true
     }
 
     private func cancelSplashscreenTimeout() {

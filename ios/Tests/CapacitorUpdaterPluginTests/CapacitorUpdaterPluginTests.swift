@@ -3512,6 +3512,7 @@ class CapacitorUpdaterTests: XCTestCase {
     func testSplashTimeoutDoesNotRunInBackground() throws {
         let (testPlugin, _) = try makeSplashTimeoutPlugin(mode: "always")
         defer { clearDelayStorage() }
+        testPlugin.triggerHideSplashscreenForTesting() // Closes the launch cycle and its 5 s budget.
         testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 100)
 
         testPlugin.appMovedToBackground()
@@ -3524,6 +3525,7 @@ class CapacitorUpdaterTests: XCTestCase {
     func testSplashTimeoutStillExpiresInForeground() throws {
         let (testPlugin, _) = try makeSplashTimeoutPlugin(mode: "always")
         defer { clearDelayStorage() }
+        testPlugin.triggerHideSplashscreenForTesting() // Closes the launch cycle and its 5 s budget.
         testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 100)
         testPlugin.appMovedToBackground()
         testPlugin.markForegroundForTesting()
