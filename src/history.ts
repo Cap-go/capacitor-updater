@@ -586,8 +586,12 @@ if (isBrowser) {
         return;
       }
       if (!featureActive && pendingNativeFlag) {
-        const acceptedState = cloneHistoryState(history.state);
         pendingTouched = true;
+        if (!pendingHadSavedHistory) {
+          pendingHistory = applyNavigationToStack(pendingHistory, normalized, replace);
+          return;
+        }
+        const acceptedState = cloneHistoryState(history.state);
         const result = applyNavigationWithMeta(pendingHistory, normalized, replace, acceptedState);
         pendingHistory = result.history;
         updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
@@ -895,6 +899,9 @@ if (isBrowser) {
       }, 0);
     };
 
+    // Fresh startup commits only URLs when authorized. Only saved history needs state for replay.
+    const readStartupState = () => (pendingNativeFlag && !pendingHadSavedHistory ? undefined : history.state);
+
     const reconcileStartupPopstate = (
       normalized: string,
       hasEventState: boolean,
@@ -902,6 +909,11 @@ if (isBrowser) {
       currentState: unknown,
       isPendingStartup: boolean,
     ): void => {
+      if (isPendingStartup && !pendingHadSavedHistory) {
+        pendingTouched = true;
+        pendingHistory = applyPopstateToStack(pendingHistory, normalized);
+        return;
+      }
       const acceptedPopState = cloneHistoryState(currentState);
       if (isPendingStartup) {
         pendingTouched = true;
@@ -1013,7 +1025,7 @@ if (isBrowser) {
         }
         return false;
       }
-      const preState = history.state;
+      const preState = readStartupState();
       const isPendingStartup = !featureActive && pendingNativeFlag;
       if (trackPhysicalUntilRestore) {
         let traversed = false;
@@ -1109,7 +1121,7 @@ if (isBrowser) {
       const isPendingStartup = !featureActive && pendingNativeFlag;
       const shouldTrackStartupPopstate = isPendingStartup || !hasRestored;
       if (shouldTrackStartupPopstate) {
-        reconcileStartupPopstate(normalized, hasEventState, eventState, history.state, isPendingStartup);
+        reconcileStartupPopstate(normalized, hasEventState, eventState, readStartupState(), isPendingStartup);
         return;
       }
       restoredEntryCount = 0;
@@ -1269,6 +1281,7 @@ if (isBrowser) {
       clearPendingRewind();
       setFeatureActive(false);
       if (wasPending) {
+        clearStartupMetadata();
         unpatchHistory();
         clearStored();
       }

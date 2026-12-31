@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import { CapacitorUpdaterWeb } from '../src/web';
 
@@ -379,7 +379,27 @@ async function withWebViewStatsHarness(
   }
 }
 
+// A native subscription retry from a previous browser can otherwise run during
+// withQueuedTimeouts and enter the next test's retry or rewind queue.
+const realSetTimeout = globalThis.setTimeout;
+const browserTimers = new Set<ReturnType<typeof setTimeout>>();
+
+beforeEach(() => {
+  globalThis.setTimeout = new Proxy(realSetTimeout, {
+    apply(target, thisArg, args) {
+      const timer = Reflect.apply(target, thisArg, args);
+      browserTimers.add(timer);
+      return timer;
+    },
+  });
+});
+
 afterEach(() => {
+  globalThis.setTimeout = realSetTimeout;
+  for (const timer of browserTimers) {
+    clearTimeout(timer);
+  }
+  browserTimers.clear();
   restoreGlobals();
 });
 
@@ -1305,6 +1325,44 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       console.info = origInfo;
     }
   });
+
+  for (const enabled of [true, false]) {
+    it(`buffers only URLs through fresh iOS listener retries and traversal (enabled=${enabled})`, async () => {
+      const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
+      installIosUpdater(env);
+      let reads = 0;
+      let currentState: unknown = null;
+      Object.defineProperty(env.history, 'state', {
+        get() {
+          reads++;
+          return currentState;
+        },
+        set(value) {
+          currentState = value;
+        },
+      });
+
+      await withQueuedTimeouts(async (retries) => {
+        await loadHistoryFresh();
+        env.history.pushState({ page: 1 }, '', '/one');
+        env.history.replaceState({ page: 2 }, '', '/two');
+        const { getCallback } = captureKeepUrlPathListener(env);
+        retries.shift()!();
+        env.history.pushState({ page: 3 }, '', '/three');
+        env.history.go(-1);
+        expect(currentState).toEqual({ page: 2 });
+        expect(reads).toBe(0);
+        expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+
+        getCallback()!({ enabled });
+        const stored = env.sessionStorage.getItem('__capgo_history_stack__');
+        expect(JSON.parse(stored ?? 'null')).toEqual(
+          enabled ? { stack: ['/fresh', '/two', '/three'], index: 1 } : null,
+        );
+        expect(env.goCalls).toEqual([-1]);
+      });
+    });
+  }
 
   it('buffers startup navigation before native keepUrlPathAfterReload flag arrives on iOS', async () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
