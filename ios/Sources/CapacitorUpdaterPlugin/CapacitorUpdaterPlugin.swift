@@ -2746,6 +2746,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.nextBundleLock.unlock()
 
         if self.reloadCurrentBundle() {
+            self.implementation.confirmedPageBundleId = nil
             #if CAPGO_UPDATER_PREVIEW
             self.showPreviewSessionNoticeIfNeeded()
             #endif
@@ -2924,9 +2925,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         logger.info("Setting next active id \(id)")
         self.nextBundleLock.lock()
+        let current = self.implementation.getCurrentBundle()
         let didSetNext = self.implementation.setNextBundle(next: id)
         if didSetNext {
             self.queuedBundleGeneration &+= 1
+            if current.getId() == id && current.getStatus() == BundleStatus.SUCCESS.storedValue {
+                self.implementation.confirmedPageBundleId = id
+                // Reloads outside the plugin (JavaScript, WebKit) are only seen through navigation tracking.
+                DispatchQueue.main.async { _ = self.installNavigationCommitProxyIfNeeded(webView: self.bridge?.webView) }
+            }
         }
         self.nextBundleLock.unlock()
         if !didSetNext {
@@ -4042,6 +4049,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func handleWebContentProcessDidTerminate() {
+        self.implementation.confirmedPageBundleId = nil
         readyGuardLock.lock()
         if readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted {
             pendingReloadNavigation = nil
@@ -4055,6 +4063,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func handleNavigationCommittedToken(_ navigation: AnyObject?) {
+        self.implementation.confirmedPageBundleId = nil
         readyGuardLock.lock()
         if readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted {
             if acceptNextCommitAfterTermination {
@@ -4072,6 +4081,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func handleKvoIsLoadingChange(oldValue: Bool?, newValue: Bool?, estimatedProgress: Double) {
+        if newValue == true { self.implementation.confirmedPageBundleId = nil }
         readyGuardLock.lock()
         defer { readyGuardLock.unlock() }
         guard readyGuardArmed && readyNavigationKvoTracked && !readyNavigationCommitted else {
@@ -4371,7 +4381,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         logger.info("Current bundle is: \(current.toString())")
 
-        if BundleStatus.SUCCESS.storedValue != current.getStatus() {
+        let isConfirmedPage = current.getStatus() == BundleStatus.PENDING.storedValue
+            && self.implementation.confirmedPageBundleId == current.getId()
+        if BundleStatus.SUCCESS.storedValue != current.getStatus() && !isConfirmedPage {
             logger.error("notifyAppReady was not called, roll back current bundle: \(current.toString())")
             logger.error("Did you forget to call 'notifyAppReady()' in your Capacitor App code?")
             self.implementation.setError(bundle: current)

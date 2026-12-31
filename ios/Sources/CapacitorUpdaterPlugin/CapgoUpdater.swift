@@ -2737,7 +2737,16 @@ import UIKit
         return latest
     }
 
+    private var storedConfirmedPageBundleId: String?
+    /// The running bundle when `next()` marked it PENDING after its loaded page had already confirmed it.
+    /// In memory only, and cleared by every activation and page load, so a new page must confirm again.
+    var confirmedPageBundleId: String? {
+        get { nextBundleLock.withLock { storedConfirmedPageBundleId } }
+        set { nextBundleLock.withLock { storedConfirmedPageBundleId = newValue } }
+    }
+
     private func setCurrentBundle(bundle: String) {
+        self.confirmedPageBundleId = nil
         UserDefaults.standard.set(bundle, forKey: self.CAP_SERVER_PATH)
         UserDefaults.standard.synchronize()
         logger.info("Current bundle set to: \((bundle ).isEmpty ? BundleInfo.ID_BUILTIN : bundle)")
@@ -5994,8 +6003,6 @@ import UIKit
             try self.requireVersionNotBelowBuiltin(bundle.getVersionName())
             let bundleDir = try self.getBundleDirectory(id: bundle.getId())
             self.setCurrentBundle(bundle: bundleDir.path)
-            // A bundle queued while it was running and confirmed is still SUCCESS: its new page must confirm again.
-            self.setBundleStatus(id: bundle.getId(), status: BundleStatus.PENDING)
             return true
         } catch {
             return false
@@ -7269,13 +7276,7 @@ import UIKit
         }
         UserDefaults.standard.synchronize()
         nextBundleLock.unlock()
-        // The running bundle already called notifyAppReady and its page does not reload here, so nothing
-        // would confirm it again: PENDING would make the next readiness check roll back a good bundle.
-        let isConfirmedCurrent = nextId == self.getCurrentBundleId()
-            && self.getBundleInfo(id: nextId).getStatus() == BundleStatus.SUCCESS.storedValue
-        if !isConfirmedCurrent {
-            self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
-        }
+        self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
         self.sendStats(action: "set_next", versionName: newBundle.getVersionName(), oldVersionName: self.getCurrentBundle().getVersionName())
         self.notifyListeners("setNext", ["bundle": newBundle.toJSON()])
         return true
