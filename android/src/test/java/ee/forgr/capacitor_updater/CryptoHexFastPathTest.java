@@ -48,7 +48,7 @@ public class CryptoHexFastPathTest {
     }
 
     @Test
-    public void isHexStringAndIsSha256HexMatchRegexParity() {
+    public void isSha256HexMatchesRegexParity() {
         final String validLower64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         final String validUpper64 = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
         final String validMixed64 = "0123456789abcdef0123456789ABCDEF9876543210fedcba9876543210FEDCBA";
@@ -96,10 +96,8 @@ public class CryptoHexFastPathTest {
         }
 
         for (final String sample : samples) {
-            final boolean expectedHex = sample != null && sample.matches(REGEX);
             final boolean expectedSha256 = sample != null && sample.length() == 64 && sample.matches(REGEX);
 
-            assertEquals("isHexString parity mismatch for: " + sample, expectedHex, CryptoCipher.isHexString(sample));
             assertEquals("CryptoCipher.isSha256Hex parity mismatch for: " + sample, expectedSha256, CryptoCipher.isSha256Hex(sample));
             assertEquals("DownloadService.isSha256Hex parity mismatch for: " + sample, expectedSha256, DownloadService.isSha256Hex(sample));
         }
@@ -107,7 +105,6 @@ public class CryptoHexFastPathTest {
         assertTrue(CryptoCipher.isSha256Hex(validLower64));
         assertTrue(CryptoCipher.isSha256Hex(validUpper64));
         assertTrue(CryptoCipher.isSha256Hex(validMixed64));
-        assertTrue(CryptoCipher.isHexString(validHex512));
         assertFalse(CryptoCipher.isSha256Hex(validHex512));
     }
 
