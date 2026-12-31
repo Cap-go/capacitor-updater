@@ -9668,6 +9668,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (this.shouldInterruptAppReadyCheck(existingCheck, currentThread)) {
                 existingCheck.interrupt();
             }
+            // Builtin pages supersede the previous watchdog, but checkRevert never rolls them back.
+            if (BundleInfo.ID_BUILTIN.equals(bundleId)) {
+                this.appReadyCheck = null;
+                return;
+            }
             this.appReadyCheck = startNewThread(new DeferredNotifyAppReadyCheck(waitTimeMs, bundleId, generation));
         } catch (final Exception e) {
             logger.error("Failed to start " + DeferredNotifyAppReadyCheck.class.getName() + " " + e.getMessage());
