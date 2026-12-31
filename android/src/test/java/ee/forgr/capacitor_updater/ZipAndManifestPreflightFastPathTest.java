@@ -52,6 +52,7 @@ public class ZipAndManifestPreflightFastPathTest {
                 walk.sorted(Comparator.reverseOrder()).forEach((p) -> p.toFile().delete());
             }
         }
+        DownloadService.setHttpsOnly(true);
     }
 
     private CapgoUpdater newUpdater(File documentsDir) {
@@ -234,6 +235,8 @@ public class ZipAndManifestPreflightFastPathTest {
         String destName,
         JSONArray manifest
     ) throws Exception {
+        DownloadService.setLogger(mock(Logger.class));
+        DownloadService.setHttpsOnly(false);
         DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
         doReturn(context).when(worker).getApplicationContext();
         doReturn(requestId).when(worker).getId();
@@ -246,7 +249,7 @@ public class ZipAndManifestPreflightFastPathTest {
             .when(worker)
             .getInputData();
         doReturn(false).when(worker).isStopped();
-        doReturn(null).when(worker).setProgressAsync(any());
+        doReturn(DownloadProgressTest.ProgressWrite.done()).when(worker).setProgressAsync(any());
         Method method = DownloadService.class.getDeclaredMethod(
             "handleManifestDownload",
             String.class,

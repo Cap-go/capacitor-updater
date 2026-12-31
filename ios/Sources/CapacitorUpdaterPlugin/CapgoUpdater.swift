@@ -3199,7 +3199,11 @@ import UIKit
         return prefix
     }
 
-    func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]? = nil) -> Bool {
+    func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String) -> Bool {
+        builtinFileMatches(builtinFilePath, expectedHash: expectedHash, hashes: nil)
+    }
+
+    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]?) -> Bool {
         let basePrefix = normalizedBuiltinBasePrefix()
         let filePath = Self.standardizedPathFast(builtinFilePath)
         if filePath.utf8.starts(with: basePrefix.utf8) {

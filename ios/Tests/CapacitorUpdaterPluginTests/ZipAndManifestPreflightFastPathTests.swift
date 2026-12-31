@@ -203,14 +203,14 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
             ManifestEntry(file_name: "caf\u{e9}.js", file_hash: "h2", download_url: "https://example.com/cafe.js"),
             ManifestEntry(file_name: "Stra\u{df}e.js", file_hash: "h3", download_url: "https://example.com/strasse.js")
         ]
-        let descriptor = try plugin.validateAndBuildDownloadDescriptor(
+        let validated = try plugin.validateAndBuildDownloadDescriptor(
             url: nil,
             version: "99.0.0",
             sessionKey: "",
             expectedZipChecksum: "",
             manifestEntries: entries
         )
-        guard case let .manifest(builtEntries, _) = descriptor else {
+        guard case let .manifest(builtEntries, _) = validated.descriptor else {
             return XCTFail("Expected manifest descriptor")
         }
         XCTAssertEqual(builtEntries.map(\.targetPath), [

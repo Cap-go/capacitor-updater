@@ -2025,7 +2025,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return manifestEntries
     }
 
-    private struct ValidatedDownloadDescriptor {
+    struct ValidatedDownloadDescriptor {
         let descriptor: VersionDownloadDescriptor
         let validatedManifest: [ManifestEntry]?
     }
