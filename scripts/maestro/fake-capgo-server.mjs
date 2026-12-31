@@ -960,7 +960,7 @@ async function handleChannel(request, requestUrl, method) {
 // and long-polls for commands, so the runner drives it with no UI automation driver on the device.
 // One app runs against one server, so this state is global and reset by the runner per scenario.
 const e2eLeaseMs = 3000;
-const e2eCommandWaitMs = 20000;
+const e2eCommandWaitMs = Number(process.env.CAPGO_E2E_COMMAND_WAIT_MS ?? 20000);
 const e2eChannel = {
   report: { seq: 0, boot: null, text: '', snapshot: null, receivedAtMs: 0 },
   boots: [],
@@ -982,10 +982,19 @@ function resetE2EChannel() {
   notifyE2EWaiters();
 }
 
+// Commands go only to the newest WebView (the last boot id to report for the first time); a late report
+// from a page that is already gone does not make it current again. A page that died (reload, kill, reinstall)
+// can leave its long poll open through adb reverse; it must never take a command meant for the
+// live page. A command leased to a page that has since been replaced goes back to pending.
 function takeE2ECommand(boot) {
+  if (!boot || boot !== e2eChannel.boots.at(-1)) {
+    return null;
+  }
   const now = Date.now();
   const command = e2eChannel.commands.find(
-    (entry) => entry.state === 'pending' || (entry.state === 'leased' && now - entry.leasedAtMs > e2eLeaseMs),
+    (entry) =>
+      entry.state === 'pending' ||
+      (entry.state === 'leased' && (entry.boot !== boot || now - entry.leasedAtMs > e2eLeaseMs)),
   );
   if (!command) {
     return null;
@@ -993,7 +1002,20 @@ function takeE2ECommand(boot) {
   command.state = 'leased';
   command.leasedAtMs = now;
   command.boot = boot;
+  setTimeout(notifyE2EWaiters, e2eLeaseMs + 10).unref?.();
   return command;
+}
+
+function hasE2ECommandFor(boot) {
+  if (!boot || boot !== e2eChannel.boots.at(-1)) {
+    return false;
+  }
+  const now = Date.now();
+  return e2eChannel.commands.some(
+    (entry) =>
+      entry.state === 'pending' ||
+      (entry.state === 'leased' && (entry.boot !== boot || now - entry.leasedAtMs > e2eLeaseMs)),
+  );
 }
 
 async function handleE2ERoute(request, requestUrl, method, pathname) {
@@ -1044,7 +1066,7 @@ async function handleE2ERoute(request, requestUrl, method, pathname) {
     if (!command) {
       await new Promise((resolve) => {
         const waiter = () => {
-          if (e2eChannel.commands.some((entry) => entry.state === 'pending')) {
+          if (hasE2ECommandFor(boot)) {
             done();
           }
         };

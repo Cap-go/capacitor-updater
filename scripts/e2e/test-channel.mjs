@@ -9,7 +9,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const port = 39000 + Math.floor(Math.random() * 1000);
 const base = `http://127.0.0.1:${port}`;
 const server = spawn(process.execPath, [path.join(root, 'scripts/maestro/fake-capgo-server.mjs')], {
-  env: { ...process.env, CAPGO_MAESTRO_PORT: String(port) },
+  env: { ...process.env, CAPGO_MAESTRO_PORT: String(port), CAPGO_E2E_COMMAND_WAIT_MS: '5000' },
   stdio: 'ignore',
 });
 
@@ -44,12 +44,28 @@ try {
   assert.deepEqual(delivered, { id, kind: 'action', value: 'reload-app' });
   assert.equal((await getJson(`/api/control/e2e/command-state?id=${id}`)).state, 'leased');
 
-  // An unacked lease (the WebView reloaded first) is handed to the next poller after it expires.
-  await sleep(3100);
-  const redelivered = await (await fetch(`${base}/api/control/e2e/command?boot=c`)).json();
+  // A page that is not the latest reporter (a dead WebView whose poll is still open) never gets a command.
+  const stalePoll = fetch(`${base}/api/control/e2e/command?boot=a`);
+  // The WebView reloaded before acking: the new page reports, and gets the command at once.
+  const livePoll = fetch(`${base}/api/control/e2e/command?boot=c`);
+  await sleep(50);
+  await post('/api/control/e2e/report', { boot: 'c', text: 'Harness: ready', snapshot: { x: 3 } });
+  const redelivered = await (await livePoll).json();
   assert.equal(redelivered.id, id);
   await post(`/api/control/e2e/ack?id=${id}`);
   assert.equal((await getJson(`/api/control/e2e/command-state?id=${id}`)).state, 'acked');
+
+  // An unacked lease on the live page is offered again to its next poll once the lease expires.
+  const second = fetch(`${base}/api/control/e2e/command?boot=c`);
+  await sleep(50);
+  const { id: id2 } = await (await post('/api/control/e2e/command', { kind: 'run', value: 'refresh-state' })).json();
+  assert.equal((await (await second).json()).id, id2);
+  const waitingAgain = fetch(`${base}/api/control/e2e/command?boot=c`);
+  const started = Date.now();
+  assert.equal((await (await waitingAgain).json()).id, id2);
+  assert.ok(Date.now() - started >= 2900, 'lease redelivery happened before the lease expired');
+  await post(`/api/control/e2e/ack?id=${id2}`);
+  assert.equal((await stalePoll).status, 204);
 
   // Reset clears reports and commands for the next scenario.
   await post('/api/control/e2e/reset');
