@@ -177,6 +177,48 @@ public class DownloadProgressTest {
         assertEquals("Nothing may be written after the stop", List.of(10), sent);
     }
 
+    @Test
+    public void stoppingCancelsCallsWhileAProgressWriteIsStillBeingQueued() throws Exception {
+        DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
+        CountDownLatch queueing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        doAnswer((call) -> {
+            queueing.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            return ProgressWrite.done();
+        })
+            .when(worker)
+            .setProgressAsync(any(Data.class));
+        okhttp3.Call http = mock(okhttp3.Call.class);
+        doAnswer((call) -> {
+            cancelled.countDown();
+            return null;
+        })
+            .when(http)
+            .cancel();
+        Field calls = DownloadService.class.getDeclaredField("activeCalls");
+        calls.setAccessible(true);
+        calls.set(worker, new java.util.HashSet<>(List.of(http)));
+
+        CompletableFuture<Void> writer = CompletableFuture.runAsync(() -> {
+            try {
+                progress(worker, 10);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertTrue(queueing.await(5, TimeUnit.SECONDS));
+        CompletableFuture<Void> stop = CompletableFuture.runAsync(worker::onStopped);
+        try {
+            assertTrue("The stop waited for the progress write", cancelled.await(5, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+        }
+        writer.get(5, TimeUnit.SECONDS);
+        stop.get(5, TimeUnit.SECONDS);
+    }
+
     private enum Exit {
         SUCCESS,
         RETRY,
