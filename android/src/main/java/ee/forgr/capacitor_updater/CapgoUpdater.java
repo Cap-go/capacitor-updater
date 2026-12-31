@@ -5233,27 +5233,27 @@ public class CapgoUpdater {
         final boolean includeTrash,
         final Thread threadToCheck
     ) {
-        final File[] entries = directory.listFiles();
+        final String[] entries = directory.list();
         if (entries == null) {
             return;
         }
 
-        for (final File entry : entries) {
+        for (final String folderName : entries) {
             // Check if thread was interrupted (cancelled)
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
                 logger.warn("cleanupOrphanedTempFolders was cancelled");
                 return;
             }
 
-            if (!entry.isDirectory() || isSymbolicLinkEntry(entry)) {
-                continue;
-            }
-
-            final String folderName = entry.getName();
             final boolean isTempUnzip = includeTempUnzip && folderName.startsWith(TEMP_UNZIP_PREFIX);
             final boolean isTrash = includeTrash && isUpdaterTrashFolderName(folderName);
 
             if (!isTempUnzip && !isTrash) {
+                continue;
+            }
+
+            final File entry = new File(directory, folderName);
+            if (!entry.isDirectory() || isSymbolicLinkEntry(entry)) {
                 continue;
             }
 

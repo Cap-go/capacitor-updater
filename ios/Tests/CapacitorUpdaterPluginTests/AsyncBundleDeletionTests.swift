@@ -94,11 +94,22 @@ final class AsyncBundleDeletionTests: XCTestCase {
         let bundleDir = try createBundle(updater, id: id, fileCount: 35)
         defer { try? fileManager.removeItem(at: bundleDir) }
 
+        let pending = PendingDeleteStore(defaults: .standard)
+        let otherId = uniqueBundleId()
+        pending.insert(id)
+        pending.insert(otherId)
+        defer {
+            pending.remove(id)
+            pending.remove(otherId)
+        }
+
         let gate = UnlinkGate()
         gate.install()
         defer { gate.release() }
 
         XCTAssertTrue(updater.delete(id: id))
+        XCTAssertFalse(pending.ids().contains(id))
+        XCTAssertTrue(pending.ids().contains(otherId))
         XCTAssertFalse(fileManager.fileExists(atPath: bundleDir.path))
         XCTAssertNil(UserDefaults.standard.object(forKey: "\(id)_info"))
         XCTAssertNil(updater.getBundleInfoByVersionName(version: "1.0.35"))
@@ -121,6 +132,7 @@ final class AsyncBundleDeletionTests: XCTestCase {
         XCTAssertFalse(CapgoUpdater.hasPendingBundleDeletions())
         XCTAssertFalse(fileManager.fileExists(atPath: trashURL.path))
         XCTAssertFalse(CapgoUpdater.isTrashPathInFlight(trashURL))
+        XCTAssertTrue(pending.ids().contains(otherId))
     }
 
     func testCleanupDeltaCacheRenamesAsideAndAllowsImmediateRecreate() throws {
