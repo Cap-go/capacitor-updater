@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -44,15 +45,19 @@ public class AesDecryptBufferTest {
     @Test
     public void decryptAesFileRoundTripsPadBoundaryAndAsyncSizes() throws Exception {
         final Path dir = Files.createTempDirectory("capgo-aes-sizes");
-        final SecretKeySpec key = new SecretKeySpec(KEY_BYTES, "AES");
-        for (final int size : new int[] { 1, 15, 16, 17, 2048, 8192, 256 * 1024, 512 * 1024 + 1 }) {
-            final byte[] plain = plain(size);
-            final File file = dir.resolve("cipher-" + size + ".bin").toFile();
-            Files.write(file.toPath(), encrypt(plain));
-            final MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            CryptoCipher.decryptAesFile(file, file, key, IV, false, null, digest);
-            assertArrayEquals(plain, Files.readAllBytes(file.toPath()));
-            assertEquals(CryptoCipher.calcChecksum(file), CryptoCipher.digestToHex(digest));
+        try {
+            final SecretKeySpec key = new SecretKeySpec(KEY_BYTES, "AES");
+            for (final int size : new int[] { 1, 15, 16, 17, 2048, 8192, 256 * 1024, 512 * 1024 + 1 }) {
+                final byte[] plain = plain(size);
+                final File file = dir.resolve("cipher-" + size + ".bin").toFile();
+                Files.write(file.toPath(), encrypt(plain));
+                final MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                CryptoCipher.decryptAesFile(file, file, key, IV, false, null, digest);
+                assertArrayEquals(plain, Files.readAllBytes(file.toPath()));
+                assertEquals(CryptoCipher.calcChecksum(file), CryptoCipher.digestToHex(digest));
+            }
+        } finally {
+            deleteRecursively(dir);
         }
     }
 
@@ -69,19 +74,23 @@ public class AesDecryptBufferTest {
     @Test
     public void shortAndCorruptCiphertextStillFail() throws Exception {
         final Path dir = Files.createTempDirectory("capgo-aes-corrupt");
-        final SecretKeySpec key = new SecretKeySpec(KEY_BYTES, "AES");
-        final byte[] valid = encrypt("capgo-aes-buffer".getBytes(StandardCharsets.UTF_8));
-        final byte[][] bad = new byte[][] { Arrays.copyOf(valid, 8), Arrays.copyOf(valid, valid.length + 3), flipLast(valid) };
-        for (final byte[] cipherBytes : bad) {
-            final File file = Files.createTempFile(dir, "cipher", ".bin").toFile();
-            Files.write(file.toPath(), cipherBytes);
-            try {
-                CryptoCipher.decryptAesFile(file, key, IV);
-                fail("short or corrupt AES ciphertext must be rejected");
-            } catch (IOException e) {
-                assertTrue(e.getMessage().contains("AES file decryption failed"));
+        try {
+            final SecretKeySpec key = new SecretKeySpec(KEY_BYTES, "AES");
+            final byte[] valid = encrypt("capgo-aes-buffer".getBytes(StandardCharsets.UTF_8));
+            final byte[][] bad = new byte[][] { Arrays.copyOf(valid, 8), Arrays.copyOf(valid, valid.length + 3), flipLast(valid) };
+            for (final byte[] cipherBytes : bad) {
+                final File file = Files.createTempFile(dir, "cipher", ".bin").toFile();
+                Files.write(file.toPath(), cipherBytes);
+                try {
+                    CryptoCipher.decryptAesFile(file, key, IV);
+                    fail("short or corrupt AES ciphertext must be rejected");
+                } catch (IOException e) {
+                    assertTrue(e.getMessage().contains("AES file decryption failed"));
+                }
+                assertArrayEquals(cipherBytes, Files.readAllBytes(file.toPath()));
             }
-            assertArrayEquals(cipherBytes, Files.readAllBytes(file.toPath()));
+        } finally {
+            deleteRecursively(dir);
         }
     }
 
@@ -148,6 +157,23 @@ public class AesDecryptBufferTest {
             plain[i] = (byte) (i * 31);
         }
         return plain;
+    }
+
+    private static void deleteRecursively(final Path dir) throws IOException {
+        if (!Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            walk
+                .sorted((left, right) -> right.compareTo(left))
+                .forEach(path -> {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException ignored) {
+                        path.toFile().deleteOnExit();
+                    }
+                });
+        }
     }
 
     private static byte[] flipLast(final byte[] data) {

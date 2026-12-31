@@ -674,7 +674,7 @@ public class CryptoCipher {
         BooleanSupplier shouldStop,
         MessageDigest plaintext
     ) throws IOException, GeneralSecurityException {
-        final int bufSize = inputLength >= 0 ? ioBufferBytes(inputLength) : ioBufferBytes();
+        final int bufSize = ioBufferBytes(inputLength);
         byte[] inBuf = new byte[bufSize];
         final boolean useAsyncWriter = inputLength > ASYNC_DECRYPT_THRESHOLD_BYTES;
         if (useAsyncWriter) {
