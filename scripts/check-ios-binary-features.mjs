@@ -63,12 +63,15 @@ function importedCall(name) {
   return { label: name, absentNeedle: name, presentNeedle: name, surface: 'importCall' };
 }
 
+// Stripped builds retain warning-only bridge methods for existing OTA bundles.
+const REQUIRED_SETTERS = [pluginHandler('setShakeMenu'), pluginHandler('setShakeChannelSelector')];
+
 const OPTIONAL_FEATURE_GROUPS = {
   shakeMenu: [
     definedSymbol('ThreeFingerPinchGestureRecognizer'),
     definedSymbol('handleShakeMenuPinch'),
-    pluginHandler('setShakeMenu'),
-    pluginHandler('setShakeChannelSelector'),
+    definedSymbol('syncShakeMenuGestureRecognizer'),
+    definedSymbol('motionEnded'),
   ],
   preview: [
     pluginHandler('startPreviewSession'),
@@ -196,6 +199,16 @@ export function evaluateBinaryFeatureSurfaces({
     };
   }
 
+  const missingSetters = REQUIRED_SETTERS.filter((spec) => !matchesPresentSpec(spec, presentSurfaces));
+  if (missingSetters.length > 0) {
+    const missing = missingSetters.map((spec) => spec.label);
+    return {
+      ok: false,
+      missing,
+      errorMessage: `[check-ios-binary-features] FAIL: missing gesture setters: ${missing.join(', ')}`,
+    };
+  }
+
   if (expectedMode === 'absent') {
     const expectedAbsent = Object.entries(OPTIONAL_FEATURE_GROUPS)
       .filter(([key]) => !strippedFlags[key])
@@ -249,6 +262,8 @@ export function evaluateBinaryFeatureSurfaces({
 
 function runSelfTest() {
   const fullDefined = [
+    '0000 T _$s22CapacitorUpdaterPluginAAC29syncShakeMenuGestureRecognizeryyF',
+    '0000 T _$s22CapacitorUpdaterPluginAAC11motionEndedyyF',
     '0001 t _$s22CapacitorUpdaterPlugin33ThreeFingerPinchGestureRecognizerC',
     '0002 T _$s22CapacitorUpdaterPluginAAC20handleShakeMenuPinch',
     '0003 T _$s22CapacitorUpdaterPluginAAC12setShakeMenuyySo13CAPPluginCallCF',
@@ -328,18 +343,24 @@ function runSelfTest() {
   assert.equal(missingCcCryptImport.ok, false, 'string literal alone must not satisfy imported CCCrypt');
   assert.deepEqual(missingCcCryptImport.missing, ['CCCrypt']);
 
-  const absentLeak = evaluateBinaryFeatureSurfaces({
-    definedSymbols: '',
+  const stripped = {
+    definedSymbols: fullDefined.split('\n').filter((line) => line.includes('setShake')).join('\n'),
     undefinedSymbols: '',
-    stringsDump: 'setShakeMenu',
+    stringsDump: 'setShakeMenu setShakeChannelSelector',
     dataSelrefs: '',
     dataConstSelrefs: '',
     expectedMode: 'absent',
     strippedFlags: allOff,
     objectCount: 1,
-  });
+  };
+  assert.equal(evaluateBinaryFeatureSurfaces(stripped).ok, true);
+  assert.deepEqual(evaluateBinaryFeatureSurfaces({ ...stripped, definedSymbols: '' }).missing, [
+    'setShakeMenu',
+    'setShakeChannelSelector',
+  ]);
+  const absentLeak = evaluateBinaryFeatureSurfaces({ ...stripped, stringsDump: 'handleShakeMenuPinch' });
   assert.equal(absentLeak.ok, false, 'absent mode must still fail if optional symbol leaks into strings');
-  assert.deepEqual(absentLeak.unexpectedFound, ['setShakeMenu']);
+  assert.deepEqual(absentLeak.unexpectedFound, ['handleShakeMenuPinch']);
 
   console.log('[check-ios-binary-features] Self-test passed.');
 }

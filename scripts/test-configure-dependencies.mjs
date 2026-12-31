@@ -42,21 +42,21 @@ const TEST_KEY = '-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-
 function testReadFeatureFlags() {
   const flags = (options, major) => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: options } }), major);
 
-  // No config from the CLI: keep the checked-in state, which never drops a feature an app may use.
-  assert.deepEqual(readFeatureFlags(undefined), DEFAULT_FEATURE_FLAGS);
-  assert.deepEqual(readFeatureFlags(''), DEFAULT_FEATURE_FLAGS);
+  // Running the hook without config differs from skipping it entirely.
+  assert.deepEqual(readFeatureFlags(undefined), { ...DEFAULT_FEATURE_FLAGS, shakeMenu: false });
+  assert.deepEqual(readFeatureFlags(''), { ...DEFAULT_FEATURE_FLAGS, shakeMenu: false });
   assert.equal(DEFAULT_FEATURE_FLAGS.shakeMenu, true);
   assert.equal(DEFAULT_FEATURE_FLAGS.encryption, true);
   assert.equal(DEFAULT_FEATURE_FLAGS.autoSplashscreen, true);
 
-  // Default config keeps gesture support enabled (unchanged v8 default); stripShakeMenu: true opts out.
-  assert.deepEqual(readFeatureFlags('{}'), { ...NONE, shakeMenu: true });
-  assert.deepEqual(flags({}), { ...NONE, shakeMenu: true });
+  // Sync strips gestures unless an option requires them.
+  assert.deepEqual(readFeatureFlags('{}'), NONE);
+  assert.deepEqual(flags({}), NONE);
   assert.deepEqual(flags({ stripShakeMenu: true }), NONE);
-  assert.equal(flags({ shakeMenu: false, allowShakeChannelSelector: false }).shakeMenu, true);
+  assert.equal(flags({ shakeMenu: false, allowShakeChannelSelector: false }).shakeMenu, false);
   assert.equal(flags({ stripShakeMenu: true, shakeMenu: false, allowShakeChannelSelector: false }).shakeMenu, false);
   assert.equal(flags({ stripShakeMenu: false }).shakeMenu, true);
-  for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview']) {
+  for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview', 'keepShakeMenu']) {
     assert.equal(flags({ [key]: true }).shakeMenu, true);
     assert.equal(flags({ stripShakeMenu: true, [key]: true }).shakeMenu, true);
   }
@@ -67,13 +67,11 @@ function testReadFeatureFlags() {
   assert.deepEqual(flags({ allowPreview: true }), { ...NONE, shakeMenu: true, preview: true });
   assert.deepEqual(flags({ allowModifyUrl: true, allowModifyAppId: true }), {
     ...NONE,
-    shakeMenu: true,
     allowModifyUrl: true,
     allowModifyAppId: true,
   });
   assert.deepEqual(flags({ autoSplashscreen: true, publicKey: TEST_KEY }), {
     ...NONE,
-    shakeMenu: true,
     autoSplashscreen: true,
     encryption: true,
   });
@@ -84,10 +82,14 @@ function testReadFeatureFlags() {
   // Capacitor 5 never runs plugin hooks: the LTS cascade calls this script, which must keep
   // gestures, encryption and autoSplashscreen compiled for existing apps.
   assert.deepEqual(flags({ allowPreview: true, allowModifyUrl: true, allowModifyAppId: true }, 5), allFeatures);
+  assert.deepEqual(readFeatureFlags(undefined, 5), DEFAULT_FEATURE_FLAGS);
+  assert.deepEqual(flags({ stripShakeMenu: true }, 5), DEFAULT_FEATURE_FLAGS);
   assert.deepEqual(flags({}, 5), { ...NONE, shakeMenu: true, autoSplashscreen: true, encryption: true });
-  assert.deepEqual(flags({}, 6), { ...NONE, shakeMenu: true });
-  assert.deepEqual(flags({}, 8), { ...NONE, shakeMenu: true });
+  assert.deepEqual(flags({}, 6), NONE);
+  assert.deepEqual(flags({}, 8), NONE);
 
+  assert.throws(() => flags({ keepShakeMenu: 'true' }), /CapacitorUpdater\.keepShakeMenu must be a boolean/);
+  assert.throws(() => flags({ stripShakeMenu: 0 }), /CapacitorUpdater\.stripShakeMenu must be a boolean/);
   assert.throws(() => readFeatureFlags('{not-json'), /CAPACITOR_CONFIG is not valid JSON/);
   assert.throws(
     () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { shakeMenu: 'true' } } })),
@@ -202,12 +204,47 @@ function testCheckedInDefaults() {
   assert.match(gradleProps, /capgoUpdater\.shakeMenu\.include=true/);
 }
 
+function testGestureConfig() {
+  const tmpDir = makeTempFixture();
+  const config = (options) => JSON.stringify({ plugins: { CapacitorUpdater: options } });
+  function check(input, keep) {
+    const flags = readFeatureFlags(input);
+    assert.equal(flags.shakeMenu, keep, input);
+    configureDependencies(tmpDir, flags);
+    const pkg = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
+    const podspec = fs.readFileSync(path.join(tmpDir, 'CapgoCapacitorUpdater.podspec'), 'utf8');
+    const gradle = fs.readFileSync(path.join(tmpDir, 'android', 'gradle.properties'), 'utf8');
+    assert.equal(pkg.includes('"ShakeMenu.swift"'), !keep, input);
+    assert.equal(pkg.split('.define("CAPGO_UPDATER_SHAKE_MENU")').length - 1, keep ? 2 : 0, input);
+    assert.equal(podspec.includes('ShakeMenu.swift'), !keep, input);
+    assert.equal(podspec.includes('CAPGO_UPDATER_SHAKE_MENU'), keep, input);
+    assert.equal(gradle.includes(`capgoUpdater.shakeMenu.include=${keep}`), true, input);
+  }
+  try {
+    for (const input of [undefined, '', '{}', '{"appId":"test"}', config({}), config({ stripShakeMenu: true })]) {
+      check(input, false);
+    }
+    for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview', 'keepShakeMenu']) {
+      check(config({ [key]: true }), true);
+      check(config({ [key]: false }), false);
+    }
+    check(config({ stripShakeMenu: false }), true);
+    check(config({ stripShakeMenu: true, keepShakeMenu: true }), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function testConfigureRoundTrip() {
   const tmpDir = makeTempFixture();
   try {
-    if (legacyCli) configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS);
+    assert.deepEqual(configureDependencies(tmpDir, stripped), [
+      'Package.swift',
+      'CapgoCapacitorUpdater.podspec',
+      'android/gradle.properties',
+    ]);
     // Reapplying defaults should be a no-op.
-    assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
+    assert.deepEqual(configureDependencies(tmpDir, stripped), []);
 
     // Web platform should never modify native files
     assert.deepEqual(
@@ -226,7 +263,6 @@ function testConfigureRoundTrip() {
       [],
     );
 
-    configureDependencies(tmpDir, stripped);
     // Enable shakeMenu only on iOS
     const wroteIos = configureDependencies(
       tmpDir,
@@ -296,7 +332,7 @@ function testConfigureRoundTrip() {
     assert.deepEqual(configureDependencies(tmpDir, allFlags), []);
 
     // Reset back to defaults
-    const wroteReset = configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS);
+    const wroteReset = configureDependencies(tmpDir, stripped);
     assert.deepEqual(wroteReset, ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties']);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -306,6 +342,7 @@ function testConfigureRoundTrip() {
 testReadFeatureFlags();
 testReadPluginMajor();
 testCheckedInDefaults();
+testGestureConfig();
 testHardlinkIsolation();
 testConfigureRoundTrip();
 console.log('configure-dependencies tests OK.');
