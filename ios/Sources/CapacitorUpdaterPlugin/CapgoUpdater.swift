@@ -709,7 +709,9 @@ import UIKit
             return request
         }
         var request = request
-        request.assumesHTTP3Capable = true
+        if #available(iOS 14.5, *) {
+            request.assumesHTTP3Capable = true
+        }
         return request
     }
 
@@ -1218,7 +1220,8 @@ import UIKit
         if let schemeError = checkAllowedScheme(request.url) {
             return DownloadRequestResult(fileURL: nil, response: nil, error: schemeError, timedOut: false)
         }
-        if resumeData == nil,
+        // Streaming needs a per-task delegate. Before iOS 15 callers get a regular downloaded file instead.
+        if #available(iOS 15.0, *), resumeData == nil,
            let plan = Thread.current.threadDictionary[Self.streamingTransferPlanKey] as? StreamingTransferPlan {
             return performStreamingDataRequest(request, plan: plan, label: label, onProgress: onProgress)
         }
@@ -1269,7 +1272,7 @@ import UIKit
         let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
         let downloadTask = resumeData.map { self.urlSession.downloadTask(withResumeData: $0, completionHandler: completion) }
             ?? self.urlSession.downloadTask(with: request, completionHandler: completion)
-        if secureDownload {
+        if secureDownload, #available(iOS 15.0, *) {
             downloadTask.delegate = self.downloadMetricsDelegate
         }
         let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
@@ -2270,6 +2273,7 @@ import UIKit
         min(Self.maxDownloadResourceTimeout, downloadOverallTimeoutOverride ?? Self.maxDownloadResourceTimeout)
     }
 
+    @available(iOS 15.0, *)
     private func performStreamingDataRequest(
         _ request: URLRequest,
         plan: StreamingTransferPlan,
