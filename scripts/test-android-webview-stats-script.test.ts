@@ -26,7 +26,7 @@ function extractAndroidWebViewStatsScript(): string {
 
 type Listener = (event: Record<string, unknown>) => void;
 
-function createReporterHarness() {
+function createReporterHarness(href = 'https://localhost/home', previousHref?: string) {
   const script = extractAndroidWebViewStatsScript();
   const winListeners: Record<string, Listener[]> = {};
   const docListeners: Record<string, Listener[]> = {};
@@ -53,7 +53,10 @@ function createReporterHarness() {
       (docListeners[type] ||= []).push(fn);
     },
   };
-  const locationObj = { href: 'https://localhost/home' };
+  const locationObj = { href };
+  if (previousHref) {
+    store['CapacitorUpdater.webViewSession'] = JSON.stringify({ active: true, href: previousHref });
+  }
   const navigatorObj = { userAgent: 'Mozilla/5.0 Android' };
   const localStorageObj = {
     getItem(key: string) {
@@ -88,6 +91,39 @@ function createReporterHarness() {
 }
 
 describe('Android buildWebViewStatsReporterScript()', () => {
+  const origin = 'https://example.test';
+  const prefix = origin + '/' + 'a'.repeat(2030 - origin.length - 2) + '/';
+  const segment = '00000000-0000-4000-8000-000000000000';
+  const exact = origin + '/' + 'b'.repeat(2048 - origin.length - 1);
+
+  it.each([
+    ['split identifier', prefix + segment, prefix],
+    ['long query', origin + '/page?' + 'q'.repeat(3000) + '#part', origin + '/page'],
+    ['fragment first', origin + '/page#part?query', origin + '/page'],
+    ['exact limit', exact + '?query', exact],
+    ['slash just outside limit', exact + '/next', exact],
+    ['slash at limit', exact.slice(0, -1) + '/next', exact.slice(0, -1) + '/'],
+    ['long first segment', exact + 'x', origin + '/'],
+    ['long authority', 'https://' + 'a'.repeat(2050), ''],
+    ['long network authority', '//' + 'a'.repeat(2050) + '/next', ''],
+    ['no path boundary', 'a'.repeat(2050), ''],
+  ])('bounds all URL fields without partial segments (%s)', (_, input, expected) => {
+    const { winListeners, reported } = createReporterHarness(input, input);
+    winListeners.error[0]({ filename: input, message: 'test' });
+    expect(reported).toHaveLength(2);
+    expect(reported[0].previous_href).toBe(expected);
+    expect(reported[1].href).toBe(expected);
+    expect(reported[1].source).toBe(expected);
+  });
+
+  it('deduplicates using the original source before bounding URLs', () => {
+    const { winListeners, reported } = createReporterHarness();
+    for (const suffix of ['a', 'b', 'a']) {
+      winListeners.error[0]({ filename: prefix + segment + suffix, message: 'test' });
+    }
+    expect(reported.map((payload) => payload.source)).toEqual([prefix, prefix]);
+  });
+
   it('deduplicates on full unclipped payload before clipping message and stack', () => {
     const { winListeners, reported } = createReporterHarness();
     const onRejection = winListeners.unhandledrejection[0];

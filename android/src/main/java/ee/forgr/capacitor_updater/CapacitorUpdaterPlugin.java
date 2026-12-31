@@ -3519,6 +3519,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return value.substring(0, end);
     }
 
+    // Bound URLs at path boundaries so native redaction always sees complete segments.
     static String buildWebViewStatsReporterScript() {
         return (
             "(function(){" +
@@ -3527,6 +3528,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             "var maxReports=20,sentReports=0,queue=[],seen={};" +
             "var sessionKey='CapacitorUpdater.webViewSession';" +
             "var sessionId=String(Date.now())+'-'+Math.random().toString(36).slice(2);" +
+            "function boundedUrl(value){" +
+            "var end=value.search(/[?#]/);if(end>=0){value=value.slice(0,end);}" +
+            "if(value.length<=2048||value.charAt(2048)==='/'){return value.slice(0,2048);}" +
+            "var prefix=value.slice(0,value.lastIndexOf('/',2047)+1);" +
+            "return prefix==='//'||prefix.endsWith('://')?'':prefix;}" +
             "function c(value,limit){return value.length>limit?value.slice(0,limit):value;}" +
             "function s(value){try{if(value===undefined){return '';}if(value===null){return 'null';}if(typeof value==='string'){return value;}if(value&&typeof value.message==='string'){return value.message;}return String(value);}catch(_){return '';}}" +
             "function stack(value){try{return value&&value.stack?String(value.stack):'';}catch(_){return '';}}" +
@@ -3534,7 +3540,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             "function updater(){var cap=window.Capacitor;if(!cap||!cap.Plugins){return null;}return cap.Plugins.CapacitorUpdater||null;}" +
             "function flush(){var plugin=updater();if(!plugin||typeof plugin.reportWebViewError!=='function'){return false;}while(queue.length){var payload=queue.shift();try{var result=plugin.reportWebViewError(payload);if(result&&typeof result.catch==='function'){result.catch(function(){});}}catch(_){}}return true;}" +
             "var retries=0;function scheduleFlush(){if(flush()){return;}if(retries++<40){setTimeout(scheduleFlush,250);}}" +
-            "function send(payload){try{if(sentReports>=maxReports){return;}var key=h([payload.type,payload.message,payload.source,payload.line,payload.column,payload.tag_name,payload.stack]);if(seen[key]){return;}seen[key]=true;if(payload.message){payload.message=c(payload.message,2048);}if(payload.source){payload.source=c(payload.source,2048);}if(payload.stack){payload.stack=c(payload.stack,4096);}if(payload.tag_name){payload.tag_name=c(payload.tag_name,2048);}if(payload.previous_href){payload.previous_href=c(payload.previous_href,2048);}if(payload.previous_session_id){payload.previous_session_id=c(payload.previous_session_id,2048);}payload.href=c(payload.href||location.href||'',2048);payload.user_agent=c(navigator.userAgent||'',2048);payload.session_id=sessionId;sentReports+=1;queue.push(payload);scheduleFlush();}catch(_){}}" +
+            "function send(payload){try{if(sentReports>=maxReports){return;}var key=h([payload.type,payload.message,payload.source,payload.line,payload.column,payload.tag_name,payload.stack]);if(seen[key]){return;}seen[key]=true;if(payload.message){payload.message=c(payload.message,2048);}if(payload.source){payload.source=boundedUrl(payload.source);}if(payload.stack){payload.stack=c(payload.stack,4096);}if(payload.tag_name){payload.tag_name=c(payload.tag_name,2048);}if(payload.previous_href){payload.previous_href=boundedUrl(payload.previous_href);}if(payload.previous_session_id){payload.previous_session_id=c(payload.previous_session_id,2048);}payload.href=boundedUrl(payload.href||location.href||'');payload.user_agent=c(navigator.userAgent||'',2048);payload.session_id=sessionId;sentReports+=1;queue.push(payload);scheduleFlush();}catch(_){}}" +
             "function readSession(){try{return JSON.parse(localStorage.getItem(sessionKey)||'null')||null;}catch(_){return null;}}" +
             "function writeSession(active){try{localStorage.setItem(sessionKey,JSON.stringify({id:sessionId,active:active,href:location.href||'',started_at:window.__capgoWebViewSessionStartedAt,updated_at:String(Date.now())}));}catch(_){}}" +
             "window.__capgoWebViewSessionStartedAt=String(Date.now());" +
