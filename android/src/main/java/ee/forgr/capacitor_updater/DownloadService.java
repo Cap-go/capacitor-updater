@@ -15,6 +15,7 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 import com.getcapacitor.CapConfig;
 import com.getcapacitor.PluginConfig;
+import com.google.common.util.concurrent.ListenableFuture;
 import java.io.*;
 import java.io.FileInputStream;
 import java.net.HttpURLConnection;
@@ -788,10 +789,13 @@ public class DownloadService extends Worker {
     private synchronized void writeProgress() {
         progressWriting = true;
         sentProgressPercent = lastProgressPercent;
-        setProgressAsync(new Data.Builder().putInt(PERCENT, sentProgressPercent).build()).addListener(
-            this::onProgressWritten,
-            Runnable::run
-        );
+        final ListenableFuture<Void> write = setProgressAsync(new Data.Builder().putInt(PERCENT, sentProgressPercent).build());
+        if (write == null) {
+            // No future to wait on (a custom or test ProgressUpdater): never block later writes or the download.
+            progressWriting = false;
+            return;
+        }
+        write.addListener(this::onProgressWritten, Runnable::run);
     }
 
     // Also runs for failed and cancelled writes, and inline for a write that is already complete.
@@ -1354,11 +1358,12 @@ public class DownloadService extends Worker {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
-                final long sizeHint = entry != null && entry.size < 0 ? -1 : builtinAssetSizeHint(in);
-                if (entry != null && (entry.size < 0 || (entry.size > 0 && sizeHint == entry.size))) {
+                // An unreadable length (-1) never trusts a sized table entry: the asset is hashed instead.
+                final long length = builtinAssetSizeHint(in);
+                if (entry != null && (entry.size < 0 || (entry.size > 0 && length == entry.size))) {
                     return entry.hash.equalsIgnoreCase(expectedHash);
                 }
-                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, sizeHint));
+                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, length));
             }
         } catch (IOException e) {
             return false;
