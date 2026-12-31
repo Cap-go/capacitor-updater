@@ -201,14 +201,8 @@ public class AsyncBundleDeletionTest {
         populateBundle(updater, id, 10);
 
         // Simulate orphaned trash folders left behind by a previous process kill/OOM.
-        final File orphanedBundleTrash = new File(
-            new File(docs, CapgoUpdater.TRASH_DIRECTORY_NAME),
-            java.util.UUID.randomUUID().toString()
-        );
-        final File orphanedCacheTrash = new File(
-            new File(cache, CapgoUpdater.TRASH_DIRECTORY_NAME),
-            java.util.UUID.randomUUID().toString()
-        );
+        final File orphanedBundleTrash = new File(CapgoUpdater.ownedTrashRoot(docs, true), java.util.UUID.randomUUID().toString());
+        final File orphanedCacheTrash = new File(CapgoUpdater.ownedTrashRoot(cache, true), java.util.UUID.randomUUID().toString());
         // App-owned neighbors outside the dedicated trash directory must survive, even when same-shaped.
         final File appOwnedNeighbor = new File(docs, "capgo_trash_" + java.util.UUID.randomUUID());
         final File appOwnedUuidNeighbor = new File(docs, java.util.UUID.randomUUID().toString());
@@ -283,9 +277,13 @@ public class AsyncBundleDeletionTest {
         assertEquals(2, renameAttempts.get());
 
         // Zero leftover trash directories.
-        final File[] docsEntries = new File(docs, CapgoUpdater.TRASH_DIRECTORY_NAME).listFiles();
+        final File[] docsEntries = new File(docs, CapgoUpdater.TRASH_DIRECTORY_NAME).listFiles(
+            (dir, name) -> !name.equals(CapgoUpdater.TRASH_OWNER_MARKER_NAME)
+        );
         assertTrue(docsEntries == null || docsEntries.length == 0);
-        final File[] cacheEntries = new File(cache, CapgoUpdater.TRASH_DIRECTORY_NAME).listFiles();
+        final File[] cacheEntries = new File(cache, CapgoUpdater.TRASH_DIRECTORY_NAME).listFiles(
+            (dir, name) -> !name.equals(CapgoUpdater.TRASH_OWNER_MARKER_NAME)
+        );
         assertTrue(cacheEntries == null || cacheEntries.length == 0);
     }
 
@@ -637,17 +635,41 @@ public class AsyncBundleDeletionTest {
     }
 
     @Test
+    public void unownedPreexistingTrashNamedDirectoryIsNeverAdoptedOrSwept() throws Exception {
+        final File docs = temporary.newFolder("docs-unowned");
+        final File cache = temporary.newFolder("cache-unowned");
+        // App data that happens to live at the exact trash path, with UUID-shaped children.
+        final File appRoot = new File(docs, CapgoUpdater.TRASH_DIRECTORY_NAME);
+        final File appChild = new File(appRoot, java.util.UUID.randomUUID().toString());
+        assertTrue(appChild.mkdirs());
+        Files.write(new File(appChild, "user.db").toPath(), "data".getBytes(StandardCharsets.UTF_8));
+        assertNull(CapgoUpdater.ownedTrashRoot(docs, true));
+
+        final CapgoUpdater updater = makeUpdater(docs, cache, new ConcurrentHashMap<>());
+        populateBundle(updater, "bundleU001", 5);
+        assertTrue(updater.delete("bundleU001", true, false));
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+        updater.cleanupOrphanedTempFolders(null);
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+        assertTrue("App data at the trash path must survive", new File(appChild, "user.db").exists());
+        assertFalse(
+            "The updater must not mark an app directory as its own",
+            new File(appRoot, CapgoUpdater.TRASH_OWNER_MARKER_NAME).exists()
+        );
+    }
+
+    @Test
     public void relaunchSweepRecoversPartialTrashLeftByKillDuringUnlinkIdempotently() throws Exception {
         final File docs = temporary.newFolder("docs-kill");
         final File cache = temporary.newFolder("cache-kill");
 
         // Simulate a process kill mid-unlink: a renamed-aside trash folder with a partially deleted tree.
-        final File partialTrash = new File(new File(docs, CapgoUpdater.TRASH_DIRECTORY_NAME), java.util.UUID.randomUUID().toString());
+        final File partialTrash = new File(CapgoUpdater.ownedTrashRoot(docs, true), java.util.UUID.randomUUID().toString());
         final File nested = new File(partialTrash, "assets/js");
         assertTrue(nested.mkdirs());
         Files.write(new File(nested, "left.js").toPath(), "left".getBytes(StandardCharsets.UTF_8));
         assertTrue(new File(partialTrash, "assets/empty-dir").mkdirs());
-        final File partialCacheTrash = new File(new File(cache, CapgoUpdater.TRASH_DIRECTORY_NAME), java.util.UUID.randomUUID().toString());
+        final File partialCacheTrash = new File(CapgoUpdater.ownedTrashRoot(cache, true), java.util.UUID.randomUUID().toString());
         assertTrue(partialCacheTrash.mkdirs());
         // A symlink inside trash must be unlinked, never followed.
         final File outside = temporary.newFolder("outside-kill");

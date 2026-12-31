@@ -6364,6 +6364,42 @@ import UIKit
         return canonicalTrashPath(parent: url.deletingLastPathComponent(), name: url.lastPathComponent)
     }
 
+    /// Marker proving the updater created `trashDirectoryName`; an app directory with the same name is never adopted.
+    internal static let trashOwnerMarkerName = ".capgo_trash_owner"
+
+    /// Returns the updater-owned trash root in `parent`, creating it (with its owner marker) when allowed.
+    /// A pre-existing directory without the marker is adopted only when empty (no app data can be lost);
+    /// symlinks, files and non-empty unowned directories are refused.
+    internal static func ownedTrashRoot(in parent: URL, createIfNeeded: Bool) -> URL? {
+        let root = parent.appendingPathComponent(trashDirectoryName, isDirectory: true)
+        let marker = root.appendingPathComponent(trashOwnerMarkerName, isDirectory: false)
+        var info = stat()
+        if Darwin.lstat(root.path, &info) != 0 {
+            guard createIfNeeded, errno == ENOENT else {
+                return nil
+            }
+            if Darwin.mkdir(root.path, 0o700) != 0 && errno != EEXIST {
+                return nil
+            }
+            guard Darwin.lstat(root.path, &info) == 0 else {
+                return nil
+            }
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            return nil
+        }
+        var markerInfo = stat()
+        if Darwin.lstat(marker.path, &markerInfo) == 0 {
+            return (markerInfo.st_mode & S_IFMT) == S_IFREG ? root : nil
+        }
+        guard createIfNeeded,
+              let contents = try? FileManager.default.contentsOfDirectory(atPath: root.path), contents.isEmpty,
+              FileManager.default.createFile(atPath: marker.path, contents: Data()) else {
+            return nil
+        }
+        return root
+    }
+
     /// Only UUID-named children of `trashDirectoryName` are swept; nothing outside that directory is ever touched.
     static func isUpdaterTrashFolderName(_ name: String) -> Bool {
         return UUID(uuidString: name) != nil
@@ -6413,15 +6449,8 @@ import UIKit
         }
 
         let resolvedTrashParent = trashParent ?? source.deletingLastPathComponent()
-        let trashRoot = resolvedTrashParent.appendingPathComponent(Self.trashDirectoryName, isDirectory: true)
-        var rootInfo = stat()
-        if Darwin.lstat(trashRoot.path, &rootInfo) != 0 {
-            if Darwin.mkdir(trashRoot.path, 0o700) != 0 && errno != EEXIST {
-                try FileManager.default.removeItem(atPath: source.path)
-                return
-            }
-        } else if (rootInfo.st_mode & S_IFMT) != S_IFDIR {
-            // Never rename into a symlink or file squatting on the trash name.
+        guard let trashRoot = Self.ownedTrashRoot(in: resolvedTrashParent, createIfNeeded: true) else {
+            // Never rename into (or later sweep) a directory the updater does not own.
             try FileManager.default.removeItem(atPath: source.path)
             return
         }
@@ -6434,7 +6463,7 @@ import UIKit
         Self.asyncDeleteLock.lock()
         Self.inFlightTrashPaths.insert(trashKey)
         Self.asyncDeleteLock.unlock()
-        let reservation = Self.reserveAsyncDelete()
+        Self.reserveAsyncDelete()
 
         let renameResult: Int32
         if let override = Self.asyncDeleteRenameOverrideForTesting {
@@ -6444,7 +6473,7 @@ import UIKit
         }
 
         if renameResult == 0 {
-            scheduleAsyncTrashUnlink(trashURL: trashURL, trashName: trashName, trashKey: trashKey, reservation: reservation)
+            scheduleAsyncTrashUnlink(trashURL: trashURL, trashName: trashName, trashKey: trashKey)
             return
         }
 
@@ -6525,7 +6554,7 @@ import UIKit
     }
 
     /// Counts a pending async delete (and enters the drain group) before the rename that moves blocks into trash.
-    private static func reserveAsyncDelete() -> (becameActive: Bool, epoch: UInt64) {
+    private static func reserveAsyncDelete() {
         asyncDeleteLock.lock()
         let becameActive = pendingAsyncDeleteCount == 0
         if becameActive {
@@ -6535,53 +6564,47 @@ import UIKit
         pendingAsyncDeleteCount += 1
         asyncDeleteGroup.enter()
         asyncDeleteLock.unlock()
-        return (becameActive, activeEpoch)
+        // The background assertion follows the reservation count: the 0 -> 1 transition acquires it, so any
+        // successful rename that follows is always covered, whichever reservation happens to fail.
+        if becameActive {
+            beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: activeEpoch)
+        }
     }
 
     /// Undoes `reserveAsyncDelete` when the rename-aside did not happen.
     private static func releaseAsyncDeleteReservation(trashKey: String) {
+        finishAsyncDeleteSlot(trashKey: trashKey)
+    }
+
+    /// Single exit for a reservation (worker teardown or failed rename): every transition to idle releases the
+    /// background assertion before the drain group can complete; follow-up work re-acquires it.
+    private static func finishAsyncDeleteSlot(trashKey: String) {
         asyncDeleteLock.lock()
         inFlightTrashPaths.remove(trashKey)
         pendingAsyncDeleteCount -= 1
-        if pendingAsyncDeleteCount == 0 {
+        let becameIdle = pendingAsyncDeleteCount == 0
+        if becameIdle {
             asyncDeleteActiveEpoch &+= 1
         }
         asyncDeleteLock.unlock()
+        if becameIdle {
+            endAsyncDeleteBackgroundTaskIfNeeded()
+            asyncDeleteLock.lock()
+            let hasFollowUpWork = pendingAsyncDeleteCount > 0
+            let currentEpoch = asyncDeleteActiveEpoch
+            asyncDeleteLock.unlock()
+            if hasFollowUpWork {
+                beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: currentEpoch)
+            }
+        }
         asyncDeleteGroup.leave()
     }
 
-    private func scheduleAsyncTrashUnlink(
-        trashURL: URL,
-        trashName: String,
-        trashKey: String,
-        reservation: (becameActive: Bool, epoch: UInt64)
-    ) {
-        if reservation.becameActive {
-            Self.beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: reservation.epoch)
-        }
-
+    private func scheduleAsyncTrashUnlink(trashURL: URL, trashName: String, trashKey: String) {
         let bgLogger = self.logger
         Self.asyncDeleteQueue.async {
             defer {
-                Self.asyncDeleteLock.lock()
-                Self.inFlightTrashPaths.remove(trashKey)
-                Self.pendingAsyncDeleteCount -= 1
-                let becameIdle = Self.pendingAsyncDeleteCount == 0
-                if becameIdle {
-                    Self.asyncDeleteActiveEpoch &+= 1
-                }
-                Self.asyncDeleteLock.unlock()
-                if becameIdle {
-                    Self.endAsyncDeleteBackgroundTaskIfNeeded()
-                    Self.asyncDeleteLock.lock()
-                    let hasFollowUpWork = Self.pendingAsyncDeleteCount > 0
-                    let currentEpoch = Self.asyncDeleteActiveEpoch
-                    Self.asyncDeleteLock.unlock()
-                    if hasFollowUpWork {
-                        Self.beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: currentEpoch)
-                    }
-                }
-                Self.asyncDeleteGroup.leave()
+                Self.finishAsyncDeleteSlot(trashKey: trashKey)
             }
             if let hook = Self.asyncDeleteBeforeUnlinkHookForTesting {
                 hook(trashURL)
@@ -6733,12 +6756,13 @@ import UIKit
     }
 
     public func cleanupOrphanedTempFolders(threadToCheck: Thread?) {
-        // Temp unzip folders live in Library; trash only ever lives in the dedicated `capgo_trash` directories.
-        let sweepRoots: [(directory: URL, allowTempUnzip: Bool)] = [
-            (libraryDir, true),
-            (bundleTrashParentDirectory().appendingPathComponent(Self.trashDirectoryName, isDirectory: true), false),
-            (cacheFolder.deletingLastPathComponent().appendingPathComponent(Self.trashDirectoryName, isDirectory: true), false)
-        ]
+        // Temp unzip folders live in Library; trash only ever lives in updater-owned `capgo_trash` directories.
+        var sweepRoots: [(directory: URL, allowTempUnzip: Bool)] = [(libraryDir, true)]
+        for parent in [bundleTrashParentDirectory(), cacheFolder.deletingLastPathComponent()] {
+            if let ownedRoot = Self.ownedTrashRoot(in: parent, createIfNeeded: false) {
+                sweepRoots.append((ownedRoot, false))
+            }
+        }
 
         for root in sweepRoots {
             if let thread = threadToCheck, thread.isCancelled {

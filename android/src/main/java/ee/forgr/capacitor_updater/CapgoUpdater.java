@@ -135,6 +135,48 @@ public class CapgoUpdater {
         "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
     );
 
+    /** Marker proving the updater created {@link #TRASH_DIRECTORY_NAME}; same-named app directories are never adopted. */
+    static final String TRASH_OWNER_MARKER_NAME = ".capgo_trash_owner";
+
+    /**
+     * Returns the updater-owned trash root in {@code parent}, creating it (with its owner marker) when allowed.
+     * A pre-existing directory without the marker is adopted only when empty, so no app data can be lost;
+     * symlinks, files and non-empty unowned directories are refused.
+     */
+    static File ownedTrashRoot(final File parent, final boolean createIfNeeded) {
+        if (parent == null) {
+            return null;
+        }
+        final File root = new File(parent, TRASH_DIRECTORY_NAME);
+        if (!root.exists() && !isSymbolicLinkEntry(root)) {
+            if (!createIfNeeded) {
+                return null;
+            }
+            if (!root.mkdir() && !root.isDirectory()) {
+                return null;
+            }
+        }
+        if (isSymbolicLinkEntry(root) || !root.isDirectory()) {
+            return null;
+        }
+        final File marker = new File(root, TRASH_OWNER_MARKER_NAME);
+        if (marker.exists() || isSymbolicLinkEntry(marker)) {
+            return marker.isFile() && !isSymbolicLinkEntry(marker) ? root : null;
+        }
+        if (!createIfNeeded) {
+            return null;
+        }
+        final String[] contents = root.list();
+        if (contents == null || contents.length != 0) {
+            return null;
+        }
+        try {
+            return marker.createNewFile() || marker.isFile() ? root : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     /** Only UUID-named children of {@link #TRASH_DIRECTORY_NAME} are swept; nothing outside it is ever touched. */
     static boolean isUpdaterTrashFolderName(final String name) {
         return name != null && TRASH_NAME_PATTERN.matcher(name).matches();
@@ -4893,12 +4935,9 @@ public class CapgoUpdater {
             return;
         }
 
-        final File trashRoot = new File(trashParent, TRASH_DIRECTORY_NAME);
-        if (!trashRoot.isDirectory() && !trashRoot.mkdir() && !trashRoot.isDirectory()) {
-            deleteDirectorySynchronously(file, threadToCheck);
-            return;
-        }
-        if (isSymbolicLinkEntry(trashRoot)) {
+        final File trashRoot = ownedTrashRoot(trashParent, true);
+        if (trashRoot == null) {
+            // Never rename into (or later sweep) a directory the updater does not own.
             deleteDirectorySynchronously(file, threadToCheck);
             return;
         }
@@ -5138,19 +5177,19 @@ public class CapgoUpdater {
         }
 
         this.sweepOrphanedFoldersInDirectory(this.documentsDir, true, false, threadToCheck);
-        this.sweepTrashDirectory(new File(this.documentsDir, TRASH_DIRECTORY_NAME), threadToCheck);
+        this.sweepTrashDirectory(ownedTrashRoot(this.documentsDir, false), threadToCheck);
 
         final Context currentContext = this.context();
         if (currentContext != null) {
             final File cacheDir = currentContext.getCacheDir();
             if (cacheDir != null && !sameDirectoryPath(cacheDir, this.documentsDir)) {
-                this.sweepTrashDirectory(new File(cacheDir, TRASH_DIRECTORY_NAME), threadToCheck);
+                this.sweepTrashDirectory(ownedTrashRoot(cacheDir, false), threadToCheck);
             }
         }
     }
 
     private void sweepTrashDirectory(final File trashRoot, final Thread threadToCheck) {
-        if (!trashRoot.isDirectory() || isSymbolicLinkEntry(trashRoot)) {
+        if (trashRoot == null || !trashRoot.isDirectory() || isSymbolicLinkEntry(trashRoot)) {
             return;
         }
         this.sweepOrphanedFoldersInDirectory(trashRoot, false, true, threadToCheck);

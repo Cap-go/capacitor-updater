@@ -161,8 +161,8 @@ final class AsyncBundleDeletionTests: XCTestCase {
 
         let noCloudDir = updater.bundleTrashParentDirectory()
         try fileManager.createDirectory(at: noCloudDir, withIntermediateDirectories: true)
-        let orphanBundleTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashDirectoryName)/\(UUID().uuidString)")
-        let orphanCacheTrash = cachesDir.appendingPathComponent("\(CapgoUpdater.trashDirectoryName)/\(UUID().uuidString)")
+        let orphanBundleTrash = try XCTUnwrap(CapgoUpdater.ownedTrashRoot(in: noCloudDir, createIfNeeded: true)).appendingPathComponent(UUID().uuidString)
+        let orphanCacheTrash = try XCTUnwrap(CapgoUpdater.ownedTrashRoot(in: cachesDir, createIfNeeded: true)).appendingPathComponent(UUID().uuidString)
         // App-owned neighbors outside the dedicated trash directory must survive, even when same-shaped.
         let appOwnedNeighbor = noCloudDir.appendingPathComponent("capgo_trash_\(UUID().uuidString)")
         let appOwnedUUIDNeighbor = noCloudDir.appendingPathComponent(UUID().uuidString)
@@ -401,7 +401,7 @@ extension AsyncBundleDeletionTests {
         try fileManager.createDirectory(at: noCloudDir, withIntermediateDirectories: true)
 
         // Simulate a process kill mid-unlink: a renamed-aside trash folder with a partially deleted tree.
-        let partialTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashDirectoryName)/\(UUID().uuidString)")
+        let partialTrash = try XCTUnwrap(CapgoUpdater.ownedTrashRoot(in: noCloudDir, createIfNeeded: true)).appendingPathComponent(UUID().uuidString)
         try fileManager.createDirectory(at: partialTrash.appendingPathComponent("assets/js"), withIntermediateDirectories: true)
         try fileManager.createDirectory(at: partialTrash.appendingPathComponent("assets/empty-dir"), withIntermediateDirectories: true)
         try Data("left".utf8).write(to: partialTrash.appendingPathComponent("assets/js/left.js"))
@@ -441,6 +441,27 @@ extension AsyncBundleDeletionTests {
         XCTAssertTrue(pendingDuringRename, "low-space checks must see the reservation while the tree is moved")
         XCTAssertFalse(CapgoUpdater.hasPendingBundleDeletions(), "a failed rename must release the reservation")
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 1))
+    }
+
+    func testUnownedPreexistingTrashNamedDirectoryIsNeverAdoptedOrSwept() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+        let noCloudDir = updater.bundleTrashParentDirectory()
+        let appRoot = noCloudDir.appendingPathComponent(CapgoUpdater.trashDirectoryName, isDirectory: true)
+        let appChild = appRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fileManager.createDirectory(at: appChild, withIntermediateDirectories: true)
+        try Data("data".utf8).write(to: appChild.appendingPathComponent("user.db"))
+        defer { try? fileManager.removeItem(at: appRoot) }
+        XCTAssertNil(CapgoUpdater.ownedTrashRoot(in: noCloudDir, createIfNeeded: true))
+
+        let id = uniqueBundleId()
+        _ = try createBundle(updater, id: id, fileCount: 5)
+        XCTAssertTrue(updater.delete(id: id))
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        updater.cleanupOrphanedTempFolders(threadToCheck: nil)
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        XCTAssertTrue(fileManager.fileExists(atPath: appChild.appendingPathComponent("user.db").path))
+        XCTAssertFalse(fileManager.fileExists(atPath: appRoot.appendingPathComponent(CapgoUpdater.trashOwnerMarkerName).path))
     }
 
     func testUpdaterTrashFolderNameRequiresUUID() {
