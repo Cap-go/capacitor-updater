@@ -90,6 +90,28 @@ final class BuiltinHashesTests: XCTestCase {
         }
     }
 
+    func testBuiltinTableKeepsValidRowsAlongsideInvalidSizes() throws {
+        let hash = String(repeating: "a", count: 64)
+        let files: [String: Any] = [
+            "legacy.js": hash,
+            "café.js": ["sha256": hash],
+            "null.js": ["sha256": hash, "size": NSNull()],
+            "exact.js": ["sha256": hash, "size": 1],
+            "invalid.js": ["sha256": hash, "size": true]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: ["files": files])
+        try data.write(to: builtinFolder.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
+
+        let manifest = try files.keys.map { name in
+            let url = builtinFolder.appendingPathComponent(name)
+            try Data("x".utf8).write(to: url)
+            let expected = name == "invalid.js" ? CryptoCipher.calcChecksum(filePath: url) : hash
+            return ManifestEntry(file_name: name, file_hash: expected, download_url: nil)
+        }
+        XCTAssertTrue(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").isEmpty)
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 1)
+    }
+
     func testGetMissingBundleFilesFallsBackToHashingWhenTableSizeStale() throws {
         let content = "stale size row \(UUID().uuidString)"
         let fileURL = builtinFolder.appendingPathComponent("index.html")
