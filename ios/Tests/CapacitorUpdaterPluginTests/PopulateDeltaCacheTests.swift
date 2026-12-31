@@ -254,6 +254,40 @@ final class PopulateDeltaCacheTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: cached), try Data(contentsOf: file))
     }
 
+    func testZipWithCachedIndexAndNewAssetsSkipsBuiltinTable() throws {
+        let index = try write("cached \(bundleId!)", named: "index.html", in: bundleDir)
+        try write("older", named: "index.html", in: builtinFolder)
+        let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: index), name: "index.html")
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: index, to: cached)
+
+        let fresh = try write("new \(bundleId!)", named: "app.js", in: bundleDir)
+        let hash = CryptoCipher.calcChecksum(filePath: fresh)
+        let added = expectedCacheFile(hash: hash, name: "app.js")
+        // A stale legacy entry must not make a missing builtin reusable.
+        let table = ["files": ["app.js": hash]]
+        try JSONSerialization.data(withJSONObject: table).write(to: builtinFolder.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 0)
+        XCTAssertEqual(try Data(contentsOf: added), try Data(contentsOf: fresh))
+        XCTAssertEqual(try Data(contentsOf: cached), try Data(contentsOf: index))
+    }
+
+    func testZipChecksSymlinkedBuiltinBeforeCaching() throws {
+        let file = try write("shared \(bundleId!)", named: "app.js", in: bundleDir)
+        let target = try write("shared \(bundleId!)", named: "target.js", in: builtinFolder)
+        let link = builtinFolder.appendingPathComponent("app.js")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: file), name: "app.js")
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cached.path))
+    }
+
     func testPartiallyCachedZipStillChecksBuiltinAndCachesNewFiles() throws {
         let hit = try write("hit \(bundleId!)", named: "hit.js", in: bundleDir)
         let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: hit), name: "hit.js")

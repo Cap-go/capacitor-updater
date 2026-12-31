@@ -330,7 +330,9 @@ public class MissingFilesAndDeviceIdCacheTest {
         assertEquals("Cached calls must not touch Keystore", 1, KEYSTORE_ENTRY_LOOKUPS.get());
 
         // 2. Simulate cold process boot: clear in-memory cache and legacy appUUID so firstId can only come from decryption.
+        // The no-backup mirror answers cold boots before Keystore; drop it so this exercises the Keystore memo.
         DeviceIdHelper.resetPersistenceStateForTesting();
+        DeviceIdHelper.clearNoBackupMirrorForTesting(context);
         assertTrue(legacyPrefs.edit().remove("appUUID").commit());
         KEYSTORE_ENTRY_LOOKUPS.set(0);
         assertEquals(firstId, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
@@ -344,12 +346,14 @@ public class MissingFilesAndDeviceIdCacheTest {
 
         // 3. Clearing encrypted prefs invalidates the cache and falls back to legacyPrefs + re-encrypts.
         assertTrue(encryptedPrefs.edit().clear().commit());
+        DeviceIdHelper.clearNoBackupMirrorForTesting(context);
         KEYSTORE_ENTRY_LOOKUPS.set(0);
         assertEquals(firstId, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
         assertEquals("Cleared encrypted prefs must re-encrypt via Keystore", 1, KEYSTORE_ENTRY_LOOKUPS.get());
 
         // 4. Mutating stored ciphertext invalidates the cache and triggers Keystore decrypt.
         assertTrue(encryptedPrefs.edit().putString("deviceId", "corrupted-ciphertext").commit());
+        DeviceIdHelper.clearNoBackupMirrorForTesting(context);
         KEYSTORE_ENTRY_LOOKUPS.set(0);
         assertEquals(firstId, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
         assertTrue("Mutated ciphertext must bypass memoized cache and invoke Keystore", KEYSTORE_ENTRY_LOOKUPS.get() >= 1);
