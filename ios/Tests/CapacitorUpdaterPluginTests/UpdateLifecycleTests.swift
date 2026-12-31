@@ -111,11 +111,13 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         knownBundle(id: id) != nil
     }
 
-    var onList: (() -> Void)?
+    var onEntryLookup: (() -> Void)?
 
     override func hasListedBundleEntry(id: String) -> Bool {
-        knownBundle(id: id) != nil
+        onEntryLookup?()
+        return knownBundle(id: id) != nil
     }
+    var onList: (() -> Void)?
 
     override func list(raw _: Bool = false) -> [BundleInfo] {
         onList?()
@@ -2026,7 +2028,8 @@ final class UpdateLifecycleTests: XCTestCase {
         let added = BundleInfo.ID_BUILTIN
         var sessions = [current: ["lastUsedAt": "2026-01-01"], "stale": ["lastUsedAt": "2025-01-01"]]
         defaults.set(sessions, forKey: key)
-        updater.onList = {
+        updater.onEntryLookup = { [weak updater] in
+            updater?.onEntryLookup = nil
             sessions[added] = ["lastUsedAt": "2026-02-01"]
             defaults.set(sessions, forKey: key)
         }
