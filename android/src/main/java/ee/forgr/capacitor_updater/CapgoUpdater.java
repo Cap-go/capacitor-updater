@@ -2100,10 +2100,17 @@ public class CapgoUpdater {
     }
 
     File resolveZipEntry(File root, String name, boolean canonicalRoot) throws IOException {
+        return resolveZipEntry(root, name, canonicalRoot, false);
+    }
+
+    File resolveZipEntry(File root, String name, boolean canonicalRoot, boolean freshRoot) throws IOException {
         try {
+            if (freshRoot && canonicalRoot) {
+                return resolveInsideFreshCanonicalBase(root, name);
+            }
             return canonicalRoot ? resolveInsideCanonicalBase(root, name) : resolvePathInsideDirectory(root, name);
         } catch (IOException error) {
-            if (name.contains("\\")) {
+            if (name != null && name.contains("\\")) {
                 logger.error("Unzip failed: Windows path not supported");
                 logger.debug("Invalid path: " + name);
                 sendStats("windows_path_fail");
@@ -2161,6 +2168,7 @@ public class CapgoUpdater {
         java.util.function.BooleanSupplier stopped
     ) throws IOException {
         final File targetDirectory = resolvePathInsideDirectory(this.documentsDir, dest);
+        final boolean freshRoot = !java.nio.file.Files.exists(targetDirectory.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
         boolean succeeded = false;
         try {
             this.notifyDownload(id, 75);
@@ -2210,7 +2218,7 @@ public class CapgoUpdater {
                     if (maxUnzipEntries > 0 && entryCount > maxUnzipEntries) {
                         throw new IOException("Zip archive exceeds maximum entry count (" + maxUnzipEntries + ")");
                     }
-                    final File file = resolveZipEntry(targetDirectory, entry.getName(), false);
+                    final File file = resolveZipEntry(targetDirectory, entry.getName(), true, freshRoot);
                     final File dir = entry.isDirectory() ? file : file.getParentFile();
                     assert dir != null;
                     ensureZipDirectory(dir);
