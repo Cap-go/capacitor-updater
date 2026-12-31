@@ -4,6 +4,13 @@ import XCTest
 private final class SpySetSuccessUpdater: CapgoUpdater {
     var saveBundleInfoCalls: [(id: String, status: String?)] = []
     var failSaveForId: String?
+    var onDelete: ((String) -> Void)?
+
+    override func delete(id: String) -> Bool {
+        guard let onDelete else { return super.delete(id: id) }
+        onDelete(id)
+        return false
+    }
 
     override func saveBundleInfo(id: String, bundle: BundleInfo?) -> Bool {
         saveBundleInfoCalls.append((id: id, status: bundle?.getStatus()))
@@ -149,12 +156,19 @@ final class SetSuccessFastPathTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: pendingDeleteKey)
         UserDefaults.standard.synchronize()
 
+        // Keep the immediate background delete from consuming the durable retry before we inspect it.
+        let attempted = expectation(description: "Attempted previous bundle deletion")
+        updater.onDelete = { id in
+            XCTAssertEqual(id, oldId)
+            attempted.fulfill()
+        }
         updater.failSaveForId = oldId
         updater.setSuccess(bundle: newBundle, autoDeletePrevious: true)
 
         XCTAssertEqual(updater.getBundleInfo(id: newId).getStatus(), BundleStatus.SUCCESS.storedValue)
         XCTAssertEqual(UserDefaults.standard.string(forKey: fallbackKey), newId)
-        let pendingIds = UserDefaults.standard.stringArray(forKey: pendingDeleteKey) ?? []
-        XCTAssertTrue(pendingIds.contains(oldId), "Failed DELETING persist must enqueue durable pending delete")
+        wait(for: [attempted], timeout: 5)
+        XCTAssertTrue(updater.saveBundleInfoCalls.contains { $0.id == oldId && $0.status == BundleStatus.DELETING.storedValue })
+        XCTAssertEqual(UserDefaults.standard.string(forKey: pendingDeleteKey), oldId, "A failed deletion must leave the previous ID queued")
     }
 }
