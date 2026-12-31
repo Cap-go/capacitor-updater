@@ -6,6 +6,7 @@
 //
 // Scenarios differ in web assets and capacitor.config.json (and, on iOS, compile-time feature
 // flags), so each one is a separate incremental build of the same native project.
+import os from 'node:os';
 import { cp, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -44,6 +45,10 @@ for (const app of apps) {
         '-derivedDataPath',
         derivedData,
         'COMPILER_INDEX_STORE_ENABLE=NO',
+        // The generic destination builds every simulator architecture; only the host's is ever run.
+        `ARCHS=${os.arch() === 'arm64' ? 'arm64' : 'x86_64'}`,
+        'ONLY_ACTIVE_ARCH=YES',
+        'DEBUG_INFORMATION_FORMAT=dwarf',
         'build',
       ],
       { cwd: exampleAppDir },
