@@ -219,8 +219,6 @@ if (isBrowser) {
     const UNCOMPUTED_FINGERPRINT = Symbol('uncomputedFingerprint');
     let cachedStored: StoredHistory | null = null;
     let cachedRaw: string | null | undefined = undefined;
-    // Set when the last sessionStorage read threw, so a write derived from that unreadable state cannot erase saved history.
-    let lastReadFailed = false;
     let replaceJsonCache: ReplaceJsonCache | null = null;
     let pushJsonCache: PushJsonCache | null = null;
     let lastLocationHref: string | null = null;
@@ -239,17 +237,9 @@ if (isBrowser) {
       try {
         raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
       } catch {
-        if (!lastReadFailed) {
-          lastReadFailed = true;
-          // Only guard writes in the same synchronous operation; later operations re-read storage themselves.
-          queueMicrotask(() => {
-            lastReadFailed = false;
-          });
-        }
         invalidateStoredCache();
         return { stack: [], index: -1 };
       }
-      lastReadFailed = false;
       if (cachedStored !== null && raw === cachedRaw) {
         return cachedStored;
       }
@@ -295,12 +285,6 @@ if (isBrowser) {
     };
 
     const writeStoredPayload = (stack: string[], index: number, payload: string): void => {
-      if (lastReadFailed) {
-        // The stack was derived from an unreadable sessionStorage value; skip this write instead of overwriting saved history.
-        lastReadFailed = false;
-        invalidateStoredCache();
-        return;
-      }
       try {
         window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
         cachedStored = { stack, index };

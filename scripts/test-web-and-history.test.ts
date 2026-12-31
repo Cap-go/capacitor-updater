@@ -2658,27 +2658,6 @@ describe('src/history.ts caching and fast paths', () => {
     });
   }
 
-  it('does not overwrite saved history when a sessionStorage read throws transiently', async () => {
-    const env = await setupActiveHistory('/b', { stack: ['/a', '/b'], index: 1 });
-    const spy = spySessionStorage(env);
-    // Force a cache miss, then make reads throw for the duration of one pushState.
-    spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: 1 }));
-    const origGet = env.sessionStorage.getItem;
-    let failReads = true;
-    env.sessionStorage.getItem = (key: string) => {
-      if (failReads) {
-        throw new Error('SecurityError');
-      }
-      return origGet(key);
-    };
-    env.history.pushState(null, '', '/c');
-    failReads = false;
-    expect(spy.readStored().stack).toEqual(['/a', '/b']);
-    env.history.pushState(null, '', '/d');
-    // Once reads recover, the skipped /c entry is reconciled from the live browser URL; nothing saved is lost.
-    expect(spy.readStored()).toEqual({ stack: ['/a', '/b', '/c', '/d'], index: 3 });
-  });
-
   it('keeps stored history valid JSON when an external write supplies a string index', async () => {
     const env = await setupActiveHistory('/a', { stack: ['/a'], index: 0 });
     const spy = spySessionStorage(env);
