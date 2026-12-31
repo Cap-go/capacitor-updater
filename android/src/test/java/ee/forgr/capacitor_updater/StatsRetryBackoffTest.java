@@ -113,6 +113,23 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
+    public void flushSplitsMixedAppIdBatches() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.appId = "app.b";
+        updater.deviceID = "device";
+        updater.enqueueStats("from_a", "1.0.0", "", null, null, "app.a");
+        updater.enqueueStats("from_b", "1.0.0", "", null, null, "app.b");
+        tick(updater);
+        tick(updater);
+        assertEquals(2, received.size());
+        assertEquals(List.of("from_a"), received.get(0));
+        assertEquals(List.of("from_b"), received.get(1));
+        assertEquals(List.of(), updater.pendingStatsActionsForTests());
+        assertEquals("app.a", requestAppId());
+        assertEquals("app.b", requestAppId());
+    }
+
+    @Test
     public void http500RetriesBackOffToTheCap() throws Exception {
         response = new MockResponse().setResponseCode(500);
         assertHourLongOutageBacksOff(newUpdater());
@@ -824,6 +841,14 @@ public class StatsRetryBackoffTest {
         final RecordedRequest request = server.takeRequest(1, TimeUnit.SECONDS);
         assertNotNull("expected stats request", request);
         return eventField(new JSONArray(request.getBody().readUtf8()), "version_name");
+    }
+
+    private String requestAppId() throws Exception {
+        final RecordedRequest request = server.takeRequest(1, TimeUnit.SECONDS);
+        assertNotNull("expected stats request", request);
+        final JSONArray events = new JSONArray(request.getBody().readUtf8());
+        assertEquals(1, events.length());
+        return events.getJSONObject(0).getString("app_id");
     }
 
     private static List<String> eventField(final JSONArray events, final String field) throws Exception {

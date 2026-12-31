@@ -46,10 +46,18 @@ import UIKit
     internal var maxBrotliDecompressedBytesOverride: UInt64?
     private static let manifestTaskTrackerKey = "com.capgo.activeManifestTaskTracker"
     private static let streamingTransferPlanKey = "com.capgo.streamingTransferPlan"
+    private static let currentBundleHashBufferKey = "com.capgo.currentBundleHashBuffer"
+    private static let currentBundleHashBufferBytes = 64 * 1024
+    private static let reuseTempPrefix = String(UUID().uuidString.prefix(8))
+    private static let reuseTempSeqLock = NSLock()
+    private static var reuseTempSeq: UInt64 = 0
+    internal var currentBundleLinkOverrideForTesting: ((String, String) -> Int32)?
+    internal var currentBundleAfterHashHookForTesting: (() -> Void)?
     static let manifestInlineMaxBytes = 512 * 1024
     static let streamBlockBytes = 256 * 1024
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deleteLock = NSLock()
+    private let bundleInfoCache = BundleInfoCache()
     /// Guards every write of the stored next bundle so a compare-and-clear cannot drop a concurrent `next(B)`.
     private let nextBundleLock = NSRecursiveLock()
     private let rejectedBelowFloorNextBundleIdKey: String = "capgo_rejected_below_floor_next_bundle_id"
@@ -283,7 +291,9 @@ import UIKit
     }
 
     static func containsPathTraversalSegment(_ relativePath: String) -> Bool {
-        return relativePath.split(separator: "/").contains(where: { $0 == ".." })
+        return relativePath.utf8.split(separator: UInt8(ascii: "/")).contains { segment in
+            segment.elementsEqual("..".utf8)
+        }
     }
 
     private struct PathRoot {
@@ -295,6 +305,161 @@ import UIKit
             let path = canonicalBase.path
             normalizedBasePath = path.hasSuffix("/") ? path : "\(path)/"
         }
+    }
+
+    private struct LexicalScanResult {
+        let needsNormalize: Bool
+        let isASCII: Bool
+    }
+
+    private static func scanLexicalRelativePath(_ utf8: String.UTF8View) throws -> LexicalScanResult {
+        guard let firstByte = utf8.first else {
+            throw SecurePathError.emptyPath
+        }
+        let isLeadingAbsolute = firstByte == 0x2F || firstByte == 0x7E
+        var hasDotDot = false
+        var needsNormalize = false
+        var isASCII = true
+        var segmentCount = 0
+        var segLen = 0
+        var dotCount = 0
+
+        func finishSegment() {
+            if segLen == 0 || (segLen == 1 && dotCount == 1) {
+                needsNormalize = true
+            } else if segLen == 2 && dotCount == 2 {
+                hasDotDot = true
+            } else {
+                segmentCount += 1
+            }
+            segLen = 0
+            dotCount = 0
+        }
+
+        for byte in utf8 {
+            if byte >= 0x80 { isASCII = false }
+            if byte == 0x5C || byte == 0x00 { throw SecurePathError.windowsPath }
+            if byte == 0x2F {
+                finishSegment()
+            } else {
+                segLen += 1
+                if byte == 0x2E { dotCount += 1 }
+            }
+        }
+        finishSegment()
+        if hasDotDot { throw SecurePathError.pathTraversal }
+        if isLeadingAbsolute { throw SecurePathError.absolutePath }
+        guard segmentCount > 0 else { throw SecurePathError.pathTraversal }
+        return LexicalScanResult(needsNormalize: needsNormalize, isASCII: isASCII)
+    }
+
+    private static func rebuildNormalizedRelativePath(_ utf8: String.UTF8View) -> String {
+        var outBytes: [UInt8] = []
+        outBytes.reserveCapacity(utf8.count)
+        var segStart = utf8.startIndex
+        var idx = utf8.startIndex
+        while true {
+            let atEnd = idx == utf8.endIndex
+            if atEnd || utf8[idx] == 0x2F {
+                let len = utf8.distance(from: segStart, to: idx)
+                if len > 0 && !(len == 1 && utf8[segStart] == 0x2E) {
+                    if !outBytes.isEmpty { outBytes.append(0x2F) }
+                    outBytes.append(contentsOf: utf8[segStart..<idx])
+                }
+                if atEnd { break }
+                idx = utf8.index(after: idx)
+                segStart = idx
+            } else {
+                idx = utf8.index(after: idx)
+            }
+        }
+        return String(bytes: outBytes, encoding: .utf8) ?? ""
+    }
+
+    /// Validates and lexically normalizes a relative path using raw UTF-8 bytes so
+    /// combining marks following `/` (e.g. `/\u{0301}`) cannot bypass `/` splitting.
+    static func normalizeLexicalRelativePath(_ relativePath: String) throws -> (path: String, isASCII: Bool) {
+        let utf8 = relativePath.utf8
+        let scan = try scanLexicalRelativePath(utf8)
+        let normalized = scan.needsNormalize ? rebuildNormalizedRelativePath(utf8) : relativePath
+        return (normalized, scan.isASCII)
+    }
+
+    private static func asciiLowercasedIfAllASCII(_ value: String, assumeASCII: Bool) -> String? {
+        let utf8 = value.utf8
+        var hasUpper = false
+        for byte in utf8 {
+            if !assumeASCII && byte >= 0x80 {
+                return nil
+            }
+            if byte >= 0x41 && byte <= 0x5A {
+                hasUpper = true
+            }
+        }
+        if !hasUpper {
+            return value
+        }
+        return String(unsafeUninitializedCapacity: utf8.count) { buffer in
+            var writeIndex = 0
+            for byte in utf8 {
+                buffer[writeIndex] = (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
+                writeIndex += 1
+            }
+            return writeIndex
+        }
+    }
+
+    /// ASCII fast-path equivalent of `String.lowercased()`, falling back to ICU for non-ASCII.
+    static func fastLowercased(_ value: String, knownASCII: Bool = false) -> String {
+        if let ascii = asciiLowercasedIfAllASCII(value, assumeASCII: knownASCII) {
+            return ascii
+        }
+        return value.lowercased()
+    }
+
+    /// ASCII fast-path equivalent of `folding(options: .caseInsensitive, locale: nil)`, falling back to ICU for non-ASCII.
+    static func fastCaseFolded(_ value: String, knownASCII: Bool = false) -> String {
+        if let ascii = asciiLowercasedIfAllASCII(value, assumeASCII: knownASCII) {
+            return ascii
+        }
+        return value.folding(options: .caseInsensitive, locale: nil)
+    }
+
+    private static func isAlreadyStandardizedASCIIAbsolutePath(_ path: String) -> Bool {
+        let utf8 = path.utf8
+        guard let first = utf8.first, first == 0x2F else { return false }
+        if utf8.starts(with: "/private/".utf8) { return false }
+        if utf8.count == 1 { return true }
+        var prevSlash = true
+        var segLen = 0
+        var dotCount = 0
+        for byte in utf8.dropFirst() {
+            if byte >= 0x80 { return false }
+            if byte == 0x2F {
+                if prevSlash || (segLen == 1 && dotCount == 1) || (segLen == 2 && dotCount == 2) {
+                    return false
+                }
+                prevSlash = true
+                segLen = 0
+                dotCount = 0
+            } else {
+                prevSlash = false
+                segLen += 1
+                if byte == 0x2E { dotCount += 1 }
+            }
+        }
+        if prevSlash || (segLen == 1 && dotCount == 1) || (segLen == 2 && dotCount == 2) {
+            return false
+        }
+        return true
+    }
+
+    static func standardizedPathFast(_ url: URL) -> String {
+        let path = url.path
+        if isAlreadyStandardizedASCIIAbsolutePath(path) {
+            return path
+        }
+        return url.standardizedFileURL.path
     }
 
     static func resolvePathInsideDirectory(baseDirectory: URL, relativePath: String) throws -> URL {
@@ -1435,10 +1600,10 @@ import UIKit
         let owner = CryptoCipher.shortPathKey(downloadId)
         let token = safePartialToken(fileName)
         if isSafeCacheHash(hash) && hash.count == 64 {
-            return cacheFolder.appendingPathComponent("partial_\(owner)_\(hash)_\(token).tmp")
+            return cacheFolder.appendingPathComponent("partial_\(owner)_\(hash)_\(token).tmp", isDirectory: false)
         }
         let digest = CryptoCipher.shortPathKey("\(hash)|\(fileName)")
-        return cacheFolder.appendingPathComponent("partial_\(owner)_\(digest)_\(token).tmp")
+        return cacheFolder.appendingPathComponent("partial_\(owner)_\(digest)_\(token).tmp", isDirectory: false)
     }
 
     private func removePartialManifestBundleDirectory(_ destFolder: URL) {
@@ -1465,6 +1630,7 @@ import UIKit
             (fileName.hasPrefix("partial_") && fileName.hasSuffix(".tmp") && !isZipPartialFileName(fileName)) ||
             (fileName.hasPrefix("capgo-aes-") && fileName.hasSuffix(".tmp")) ||
             (fileName.hasPrefix("capgo-br-") && fileName.hasSuffix(".tmp")) ||
+            (fileName.hasPrefix("capgo-cache-") && fileName.hasSuffix(".tmp")) ||
             (fileName.hasPrefix("capgo-link-") && fileName.hasSuffix(".tmp")) ||
             fileName.hasPrefix("work_")
     }
@@ -2097,6 +2263,20 @@ import UIKit
         }
     }
 
+    private func resolveZipEntryNormalized(path: String) throws -> (path: String, isASCII: Bool) {
+        do {
+            return try Self.normalizeLexicalRelativePath(path)
+        } catch SecurePathError.windowsPath {
+            logger.error("Unzip failed: Windows path not supported")
+            logger.debug("Invalid path: \(path)")
+            self.sendStats(action: "windows_path_fail")
+            throw CustomError.cannotUnzip
+        } catch {
+            self.sendStats(action: "canonical_path_fail")
+            throw CustomError.cannotUnzip
+        }
+    }
+
     private func resolveZipEntry(path: String, root: PathRoot) throws -> URL {
         do {
             return try Self.resolvePathInsideDirectory(root: root, relativePath: path)
@@ -2163,7 +2343,13 @@ import UIKit
         return (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
     }
 
-    private func extractZipEntry(_ archive: ZipArchiveReader, entry: ZipEntry, to destPath: URL, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
+    private func extractZipEntry(
+        _ archive: ZipArchiveReader,
+        entry: ZipEntry,
+        to destPath: URL,
+        bufferSize: Int = CryptoCipher.ioBufferBytes(),
+        scratch: ZipArchiveReader.ExtractionScratch? = nil
+    ) throws {
         let fileManager = FileManager.default
 
         switch entry.type {
@@ -2177,22 +2363,15 @@ import UIKit
                 try fileManager.removeItem(at: destPath)
             }
 
-            guard fileManager.createFile(atPath: destPath.path, contents: nil) else {
-                throw CustomError.cannotUnzip
-            }
-
-            let fileHandle = try FileHandle(forWritingTo: destPath)
-            defer {
-                try? fileHandle.close()
-            }
-
-            try archive.extract(entry, bufferSize: bufferSize) { data in
-                if !data.isEmpty {
-                    try fileHandle.write(contentsOf: data)
-                }
-            }
+            // Keep the descriptor from exclusive creation through the last write, including on collision fallback.
+            try extractRegularFile(archive, entry: entry, target: destPath, bufferSize: bufferSize, scratch: scratch)
         case .symlink:
-            let linkData = try archive.readSmallEntry(entry, maxBytes: Self.maxZipSymlinkTargetBytes, bufferSize: bufferSize)
+            let linkData = try archive.readSmallEntry(
+                entry,
+                maxBytes: Self.maxZipSymlinkTargetBytes,
+                bufferSize: bufferSize,
+                scratch: scratch
+            )
 
             guard let linkPath = String(data: linkData, encoding: .utf8), Self.isSafeZipSymlinkTarget(linkPath) else {
                 logger.error("Unzip failed: unsafe symlink target")
@@ -2247,6 +2426,7 @@ import UIKit
             self.sendStats(action: "unzip_fail")
             throw CustomError.cannotUnzip
         } catch {
+            logger.error("Unzip failed: cannot read archive directory (\(error))")
             self.sendStats(action: "unzip_fail")
             throw CustomError.cannotUnzip
         }
@@ -2278,23 +2458,36 @@ import UIKit
         return (archive, totalUncompressedBytes)
     }
 
-    private static func extractRegularFile(_ archive: ZipArchiveReader, entry: ZipEntry, target: URL, bufferSize: Int) throws {
+    private func extractRegularFile(
+        _ archive: ZipArchiveReader,
+        entry: ZipEntry,
+        target: URL,
+        bufferSize: Int,
+        scratch: ZipArchiveReader.ExtractionScratch? = nil
+    ) throws {
         let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-        guard descriptor >= 0 else { throw CustomError.cannotUnzip }
+        guard descriptor >= 0 else {
+            let code = errno
+            logger.error("Unzip failed: cannot create regular file (errno \(code))")
+            throw CustomError.cannotUnzip
+        }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        try archive.extract(entry, bufferSize: bufferSize) { try output.write(contentsOf: $0) }
+        try archive.extract(entry, bufferSize: bufferSize, scratch: scratch) { try output.write(contentsOf: $0) }
         try output.close()
     }
 
     // Explicit directory entries and implicit ancestors can both be replaced by a later file.
-    private static func hasDirectoryCollision(_ directories: Set<URL>, targets: Set<String>, root: URL) -> Bool {
+    private static func hasDirectoryCollision(_ directories: Set<String>, targets: Set<String>) -> Bool {
         var checked = Set<String>()
-        let rootPath = root.standardizedFileURL.path
         for directory in directories {
-            var path = directory.path
-            while path != rootPath && !path.isEmpty && checked.insert(path).inserted {
-                if targets.contains(path.folding(options: .caseInsensitive, locale: nil)) { return true }
-                path = (path as NSString).deletingLastPathComponent
+            var path = directory
+            while !path.isEmpty && checked.insert(path).inserted {
+                if targets.contains(fastCaseFolded(path)) { return true }
+                if let lastSlash = path.utf8.lastIndex(of: 0x2F) {
+                    path = String(path[..<lastSlash])
+                } else {
+                    break
+                }
             }
         }
         return false
@@ -2361,78 +2554,132 @@ import UIKit
         )
     }
 
-    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
-        let pathRoot = PathRoot(root)
-        var targets = Set<String>()
-        var directories = Set<URL>()
-        var files: [(ZipEntry, URL)] = []
-        for entry in archive.entries {
-            let target = try resolveZipEntry(path: entry.path, root: pathRoot)
-            let parent = entry.type == .directory ? target : target.deletingLastPathComponent()
-            directories.insert(parent)
-            if entry.type == .file {
-                guard targets.insert(target.path.folding(options: .caseInsensitive, locale: nil)).inserted else { return false }
-                files.append((entry, target))
+    static let parallelZipEntryThreshold = 32
+    static let parallelZipMinEntriesForByteThreshold = 2
+    static let parallelZipByteThreshold: UInt64 = 1_048_576 // 1 MiB
+
+    static func shouldExtractZipInParallel(entries: [ZipEntry], totalUncompressedBytes: UInt64) -> Bool {
+        let totalEntries = entries.count
+        let meetsSizeOrCount = totalEntries >= parallelZipEntryThreshold
+            || (totalEntries >= parallelZipMinEntriesForByteThreshold && totalUncompressedBytes >= parallelZipByteThreshold)
+        guard meetsSizeOrCount else {
+            return false
+        }
+        return !entries.contains(where: { $0.type == .symlink })
+    }
+
+    private struct ZipOpenFailure: Error {
+        let code: Int32
+    }
+
+    private static func extractSingleRegularFile(
+        _ archive: ZipArchiveReader,
+        entry: ZipEntry,
+        target: URL,
+        scratch: ZipArchiveReader.ExtractionScratch
+    ) throws {
+        let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard descriptor >= 0 else {
+            throw ZipOpenFailure(code: errno)
+        }
+        var descriptorClosed = false
+        defer {
+            if !descriptorClosed {
+                Darwin.close(descriptor)
             }
         }
-        if Self.hasDirectoryCollision(directories, targets: targets, root: root) { return false }
-        for parent in directories {
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            try Self.assertPhysicallyInsideDirectory(parent, root: root)
+        try archive.extractToDescriptor(entry, fd: descriptor, scratch: scratch)
+        let closeStatus = Darwin.close(descriptor)
+        descriptorClosed = true
+        if closeStatus != 0 {
+            throw CustomError.cannotUnzip
         }
+    }
+
+    private func prepareParallelZipEntries(_ archive: ZipArchiveReader, root: URL) throws -> [(ZipEntry, URL)]? {
+        let pathRoot = PathRoot(root)
+        let canonicalRoot = pathRoot.canonicalBase
+        let rootPrefix = pathRoot.normalizedBasePath
+        var targets = Set<String>()
+        targets.reserveCapacity(archive.entries.count)
+        var directories = Set<String>()
+        var files: [(ZipEntry, URL)] = []
+        files.reserveCapacity(archive.entries.count)
+        for entry in archive.entries {
+            let (normalizedRel, isASCII) = try resolveZipEntryNormalized(path: entry.path)
+            let parentRel: String
+            if entry.type == .directory {
+                parentRel = normalizedRel
+            } else if let lastSlash = normalizedRel.utf8.lastIndex(of: 0x2F) {
+                parentRel = String(normalizedRel[..<lastSlash])
+            } else {
+                parentRel = ""
+            }
+            if !parentRel.isEmpty {
+                directories.insert(parentRel)
+            }
+            if entry.type == .file {
+                guard targets.insert(Self.fastCaseFolded(normalizedRel, knownASCII: isASCII)).inserted else { return nil }
+                files.append((entry, URL(fileURLWithPath: rootPrefix + normalizedRel)))
+            }
+        }
+        if Self.hasDirectoryCollision(directories, targets: targets) { return nil }
+        for parentRel in directories {
+            let parentURL = URL(fileURLWithPath: rootPrefix + parentRel, isDirectory: true)
+            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            try Self.assertPhysicallyInsideDirectory(parentURL, root: canonicalRoot)
+        }
+        return files
+    }
+
+    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
+        guard let files = try prepareParallelZipEntries(archive, root: root) else { return false }
+        guard !files.isEmpty else { return true }
 
         let lock = NSLock()
         var failure: Error?
+        var openErrorCode: Int32?
         var completed = archive.entries.count - files.count
-        let workers = min(4, ProcessInfo.processInfo.activeProcessorCount, files.count)
-        let batchSize = 8
-        DispatchQueue.concurrentPerform(iterations: workers) { worker in
-            let readBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-            let inflateBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-            defer {
-                readBuffer.deallocate()
-                inflateBuffer.deallocate()
-            }
+        var nextIndex = 0
+        let workers = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount), files.count)
+        let claimBatchSize = files.count < 64 ? 1 : 8
+        DispatchQueue.concurrentPerform(iterations: workers) { _ in
+            let scratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
             var localDone = 0
-            for index in stride(from: worker, to: files.count, by: workers) {
-                if lock.withLock({ failure != nil }) { return }
-                let (entry, target) = files[index]
-                let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-                guard descriptor >= 0 else {
-                    lock.withLock { if failure == nil { failure = CustomError.cannotUnzip } }
-                    return
+            while let range: Range<Int> = lock.withLock({
+                if localDone > 0 {
+                    completed += localDone
+                    progress(completed)
+                    localDone = 0
                 }
-                var descriptorClosed = false
-                do {
-                    try archive.extractToDescriptor(
-                        entry,
-                        fd: descriptor,
-                        readBuffer: readBuffer,
-                        inflateBuffer: inflateBuffer,
-                        bufferSize: bufferSize
-                    )
-                    let closeStatus = Darwin.close(descriptor)
-                    descriptorClosed = true
-                    if closeStatus != 0 {
-                        throw CustomError.cannotUnzip
-                    }
-                    localDone += 1
-                    if localDone >= batchSize || index + workers >= files.count {
-                        let flushCount = localDone
-                        localDone = 0
+                guard failure == nil, nextIndex < files.count else { return nil }
+                let start = nextIndex
+                nextIndex = min(start + claimBatchSize, files.count)
+                return start..<nextIndex
+            }) {
+                for index in range {
+                    if claimBatchSize > 1 && lock.withLock({ failure != nil }) { return }
+                    do {
+                        let (entry, target) = files[index]
+                        try Self.extractSingleRegularFile(archive, entry: entry, target: target, scratch: scratch)
+                        localDone += 1
+                    } catch let openFailure as ZipOpenFailure {
                         lock.withLock {
-                            completed += flushCount
-                            progress(completed)
+                            if failure == nil {
+                                failure = CustomError.cannotUnzip
+                                openErrorCode = openFailure.code
+                            }
                         }
+                        return
+                    } catch {
+                        lock.withLock { if failure == nil { failure = error } }
+                        return
                     }
-                } catch {
-                    if !descriptorClosed {
-                        Darwin.close(descriptor)
-                    }
-                    lock.withLock { if failure == nil { failure = error } }
-                    return
                 }
             }
+        }
+        if let code = openErrorCode {
+            logger.error("Unzip failed: cannot create regular file (errno \(code))")
         }
         if let failure { throw failure }
         return true
@@ -2468,7 +2715,7 @@ import UIKit
 
         do {
             var extracted = false
-            if totalEntries >= 32 && !archive.entries.contains(where: { $0.type == .symlink }) {
+            if Self.shouldExtractZipInParallel(entries: archive.entries, totalUncompressedBytes: totalUncompressedBytes) {
                 extracted = try extractRegularFiles(archive, root: destUnZip, bufferSize: bufferSize) { completed in
                     guard notify else { return }
                     let percent = self.calcTotalPercent(percent: completed * 100 / totalEntries, min: 75, max: 81)
@@ -2479,6 +2726,7 @@ import UIKit
                 }
             }
             if !extracted {
+                let serialScratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
                 for entry in archive.entries {
                     try autoreleasepool {
                         let destPath = try resolveZipEntry(path: entry.path, root: PathRoot(destUnZip))
@@ -2511,7 +2759,7 @@ import UIKit
                             try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: nil)
                         }
 
-                        try self.extractZipEntry(archive, entry: entry, to: destPath, bufferSize: bufferSize)
+                        try self.extractZipEntry(archive, entry: entry, to: destPath, bufferSize: bufferSize, scratch: serialScratch)
 
                         // Update progress
                         processedEntries += 1
@@ -2564,10 +2812,12 @@ import UIKit
         guard let manifest else {
             return [:]
         }
+        let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
         var lookup: [String: ManifestLookupEntry] = [:]
-        for entry in manifest {
-            guard let fileName = entry.file_name,
-                  let hash = resolveManifestFileHash(entry: entry, sessionKey: sessionKey) else {
+        lookup.reserveCapacity(manifest.count)
+        for index in 0..<manifest.count {
+            guard let fileName = manifest[index].file_name,
+                  let hash = resolvedHashes[index] else {
                 continue
             }
             let destFileName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
@@ -2612,7 +2862,7 @@ import UIKit
             ? resolvedBundleDirPath
             : "\(resolvedBundleDirPath)/"
 
-        var allFilesCached = true
+        var checkCacheFirst = true
         for case let fileURL as URL in enumerator {
             autoreleasepool {
                 let resourceValues = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
@@ -2632,29 +2882,25 @@ import UIKit
                     return
                 }
 
-                // After the first miss we need the builtin table anyway, so avoid extra cache probes.
+                // New ZIP filenames can miss both sources. Keep checking the cache first until
+                // an actual builtin candidate needs the hash table, then avoid extra probes.
                 lazy var cacheFile = cacheFolder.appendingPathComponent("\(checksum)_\(fileURL.lastPathComponent)", isDirectory: false)
-                if allFilesCached {
-                    if fileManager.fileExists(atPath: cacheFile.path) {
-                        return
-                    }
-                    allFilesCached = false
+                if checkCacheFirst && fileManager.fileExists(atPath: cacheFile.path) {
+                    return
                 }
 
                 // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
                 // so there's no need to also duplicate this file into the delta cache
                 let builtinLookupName = knownEntry?.originalFileName ?? relativePath
-                let isBuiltinOrigin: Bool
-                if let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: builtinLookupName) {
-                    isBuiltinOrigin = builtinFileMatches(builtinFilePath, expectedHash: checksum)
-                } else {
-                    isBuiltinOrigin = false
-                }
-                if isBuiltinOrigin {
-                    return
+                if let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: builtinLookupName),
+                   !checkCacheFirst || manifest != nil || !Self.builtinPathIsMissing(builtinFilePath) {
+                    checkCacheFirst = false
+                    if builtinFileMatches(builtinFilePath, expectedHash: checksum) {
+                        return
+                    }
                 }
 
-                // Check again on the first miss in case a download finished during the builtin lookup.
+                // A download may have finished during the builtin lookup.
                 if fileManager.fileExists(atPath: cacheFile.path) {
                     return
                 }
@@ -2666,6 +2912,12 @@ import UIKit
                 }
             }
         }
+    }
+
+    // Leave symlinks and inconclusive errors to the normal builtin verifier.
+    private static func builtinPathIsMissing(_ file: URL) -> Bool {
+        var info = Darwin.stat()
+        return Darwin.lstat(file.path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
 
     private func createInfoObject(appIdOverride: String? = nil) -> InfoObject {
@@ -2915,6 +3167,7 @@ import UIKit
     }
 
     private var cachedBuiltinHashes: [String: BuiltinHashEntry]?
+    private var cachedBuiltinBasePrefix: (rawPath: String, prefix: String)?
     private let builtinHashesLock = NSLock()
     /// Disk reads of `ota-builtin-hashes.json` (lazy once per updater instance / process).
     private(set) var builtinHashesTableLoadCount = 0
@@ -2961,7 +3214,18 @@ import UIKit
         guard let entry = hashes[relativePath] else {
             return nil
         }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        let path = fileURL.path
+        // Only shortcut plain local file URLs. Keep Foundation's verdict for links,
+        // missing files, stale sizes and paths requiring URL decoding.
+        if let expectedSize = entry.size, fileURL.baseURL == nil,
+           fileURL.absoluteString.utf8.elementsEqual(("file://" + path).utf8),
+           !path.utf8.contains(0), !path.utf8.contains(UInt8(ascii: "%")) {
+            var info = Darwin.stat()
+            if Darwin.lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size == expectedSize {
+                return entry.hash.lowercased() == expectedHash.lowercased()
+            }
+        }
+        guard FileManager.default.fileExists(atPath: path) else {
             return false
         }
         if let expectedSize = entry.size {
@@ -2970,15 +3234,43 @@ import UIKit
                 return nil
             }
         }
-        return entry.hash.lowercased() == expectedHash.lowercased()
+        return Self.fastLowercased(entry.hash) == Self.fastLowercased(expectedHash)
     }
 
-    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]? = nil) -> Bool {
-        let basePath = builtinFolderURL().standardizedFileURL.path
-        let filePath = builtinFilePath.standardizedFileURL.path
-        if filePath.hasPrefix(basePath + "/") {
-            let relativePath = String(filePath.dropFirst(basePath.count + 1))
-            if let verdict = builtinTableVerdict(relativePath: relativePath, fileURL: builtinFilePath, expectedHash: expectedHash, hashes: hashes ?? builtinHashes()) {
+    private func normalizedBuiltinBasePrefix() -> String {
+        let baseURL = builtinFolderURL()
+        let rawPath = baseURL.path
+        builtinHashesLock.lock()
+        if let cached = cachedBuiltinBasePrefix, cached.rawPath == rawPath {
+            builtinHashesLock.unlock()
+            return cached.prefix
+        }
+        builtinHashesLock.unlock()
+
+        let basePath = baseURL.standardizedFileURL.path
+        let prefix = basePath.hasSuffix("/") ? basePath : "\(basePath)/"
+        builtinHashesLock.lock()
+        cachedBuiltinBasePrefix = (rawPath: rawPath, prefix: prefix)
+        builtinHashesLock.unlock()
+        return prefix
+    }
+
+    func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String) -> Bool {
+        builtinFileMatches(builtinFilePath, expectedHash: expectedHash, hashes: nil)
+    }
+
+    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]?) -> Bool {
+        let basePrefix = normalizedBuiltinBasePrefix()
+        let filePath = Self.standardizedPathFast(builtinFilePath)
+        if filePath.utf8.starts(with: basePrefix.utf8) {
+            let relStart = filePath.utf8.index(filePath.utf8.startIndex, offsetBy: basePrefix.utf8.count)
+            let relativePath = String(filePath[relStart...])
+            if let verdict = builtinTableVerdict(
+                relativePath: relativePath,
+                fileURL: builtinFilePath,
+                expectedHash: expectedHash,
+                hashes: hashes ?? builtinHashes()
+            ) {
                 return verdict
             }
         }
@@ -2986,23 +3278,61 @@ import UIKit
             verifyChecksum(file: builtinFilePath, expectedHash: expectedHash)
     }
 
-    private func resolveManifestFileHash(entry: ManifestEntry, sessionKey: String) -> String? {
-        guard var fileHash = entry.file_hash, !fileHash.isEmpty else {
+    private func usablePredecryptedChecksum(for entry: ManifestEntry) -> CryptoCipher.BundleChecksum? {
+        guard let signed = entry.predecryptedChecksum,
+              entry.predecryptedForPublicKey == self.publicKey else {
             return nil
         }
-        if !self.publicKey.isEmpty {
-            if !CryptoCipher.isValidSessionKey(sessionKey) {
-                return nil
+        if !self.publicKey.isEmpty && signed.ciphertext == nil {
+            return nil
+        }
+        return signed
+    }
+
+    private func resolveManifestFileHashes(manifest: [ManifestEntry], sessionKey: String) -> [String?] {
+        let count = manifest.count
+        var resolved = [String?](repeating: nil, count: count)
+        if self.publicKey.isEmpty {
+            for index in 0..<count {
+                if let hash = manifest[index].file_hash, !hash.isEmpty {
+                    resolved[index] = hash
+                }
             }
-            do {
-                fileHash = try CryptoCipher.decryptChecksum(checksum: fileHash, publicKey: self.publicKey)
-            } catch {
-                logger.error("Checksum decryption failed while checking missing manifest files")
-                logger.debug("File: \(entry.file_name ?? "unknown"), Error: \(error.localizedDescription)")
-                return nil
+            return resolved
+        }
+        guard CryptoCipher.isValidSessionKey(sessionKey) else {
+            return resolved
+        }
+        var hashesToDecrypt = [String?](repeating: nil, count: count)
+        var needsDecrypt = false
+        for index in 0..<count {
+            let entry = manifest[index]
+            guard let rawHash = entry.file_hash, !rawHash.isEmpty else {
+                continue
+            }
+            if let predecrypted = usablePredecryptedChecksum(for: entry) {
+                resolved[index] = predecrypted.plain
+            } else {
+                hashesToDecrypt[index] = rawHash
+                needsDecrypt = true
             }
         }
-        return fileHash
+        if needsDecrypt {
+            let batch = CryptoCipher.decryptBundleChecksumsLenient(checksums: hashesToDecrypt, publicKey: self.publicKey)
+            for index in 0..<count {
+                guard let result = batch[index] else {
+                    continue
+                }
+                switch result {
+                case .success(let signed):
+                    resolved[index] = signed.plain
+                case .failure(let error):
+                    logger.error("Checksum decryption failed while checking missing manifest files")
+                    logger.debug("File: \(manifest[index].file_name ?? "unknown"), Error: \(error.localizedDescription)")
+                }
+            }
+        }
+        return resolved
     }
 
     /// Directory of the installed bundle, or nil for builtin, missing, or invalid paths.
@@ -3033,27 +3363,364 @@ import UIKit
         return String(cString: realFile).hasPrefix(String(cString: realRoot) + "/") ? file : nil
     }
 
-    /// Reuses a file of the installed bundle when the delta cache lost it. The bundle may be edited or deleted
-    /// meanwhile, so the file is linked under a temporary name and that exact file is hashed before it reaches `destination`.
-    /// A mismatch must never leave a link at `destination`: the download writes there in place.
-    private func tryReuseCurrentBundleFile(bundleRoot: URL?, fileName: String, to destination: URL, expectedHash: String) -> Bool {
-        guard let source = Self.resolveCurrentBundleFile(bundleRoot: bundleRoot, fileName: fileName) else {
-            return false
+    private final class ReusableHashBuffer {
+        let pointer: UnsafeMutableRawPointer
+        let capacity: Int
+
+        init(capacity: Int) {
+            self.capacity = capacity
+            self.pointer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 16)
         }
-        let temp = destination.deletingLastPathComponent().appendingPathComponent("capgo-reuse-\(UUID().uuidString).tmp")
-        defer { try? FileManager.default.removeItem(at: temp) }
-        do {
-            try linkOrCopyImmutableFile(from: source, to: temp)
-        } catch {
-            logger.debug("Current bundle file unavailable: \(error.localizedDescription)")
-            return false
+
+        deinit {
+            pointer.deallocate()
         }
-        return verifyChecksum(file: temp, expectedHash: expectedHash) && Darwin.rename(temp.path, destination.path) == 0
     }
 
-    private func isManifestEntryAvailableLocally(entry: ManifestEntry, sessionKey: String, currentBundle: URL?) -> Bool {
+    private static func acquireReusableHashBuffer() -> ReusableHashBuffer {
+        let dict = Thread.current.threadDictionary
+        if let existing = dict[currentBundleHashBufferKey] as? ReusableHashBuffer {
+            return existing
+        }
+        let created = ReusableHashBuffer(capacity: currentBundleHashBufferBytes)
+        dict[currentBundleHashBufferKey] = created
+        return created
+    }
+
+    static func resolveCanonicalDirectoryPath(_ directory: URL) -> String? {
+        guard let real = Darwin.realpath(directory.path, nil) else {
+            return nil
+        }
+        defer { free(real) }
+        var path = String(cString: real)
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    private struct OpenedBundleFile {
+        let descriptor: Int32
+        let path: String
+        let stat: Darwin.stat
+    }
+
+    private static func nextReuseTempName(prefix: String) -> String {
+        reuseTempSeqLock.lock()
+        reuseTempSeq &+= 1
+        let seq = reuseTempSeq
+        reuseTempSeqLock.unlock()
+        return "\(prefix)-\(reuseTempPrefix)-\(seq).tmp"
+    }
+
+    private static func normalizedRelativeManifestComponents(_ fileName: String) -> [String]? {
+        let target = fileName.hasSuffix(".br") ? fileName.dropLast(3) : Substring(fileName)
+        let utf8 = target.utf8
+        guard !utf8.isEmpty,
+              utf8.first != UInt8(ascii: "/"),
+              !utf8.contains(UInt8(ascii: "\\")),
+              !utf8.contains(0) else {
+            return nil
+        }
+        // Split on UTF-8 '/' bytes (matching POSIX/kernel path resolution) so combining marks after '/'
+        // cannot merge a separator into a grapheme cluster and skip intermediate-directory lstat checks.
+        var components: [String] = []
+        for slice in utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: true) {
+            if slice.elementsEqual("..".utf8) {
+                return nil
+            }
+            if slice.elementsEqual(".".utf8) {
+                continue
+            }
+            guard let segment = String(bytes: slice, encoding: .utf8) else {
+                return nil
+            }
+            components.append(segment)
+        }
+        return components.isEmpty ? nil : components
+    }
+
+    private static func openCurrentBundleFileForReuse(
+        bundleRoot: URL?,
+        bundleRealPath: String?,
+        fileName: String,
+        maxBytes: UInt64
+    ) -> OpenedBundleFile? {
+        guard let bundleRoot,
+              let realRoot = bundleRealPath ?? resolveCanonicalDirectoryPath(bundleRoot),
+              let components = normalizedRelativeManifestComponents(fileName) else {
+            return nil
+        }
+        let prefix = realRoot == "/" ? "" : realRoot
+        var resolvedPath = prefix
+        if components.count > 1 {
+            var dirStat = Darwin.stat()
+            for index in 0..<(components.count - 1) {
+                resolvedPath += "/\(components[index])"
+                guard Darwin.lstat(resolvedPath, &dirStat) == 0,
+                      (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+                    return nil
+                }
+            }
+        }
+        resolvedPath += "/\(components[components.count - 1])"
+        let descriptor = Darwin.open(resolvedPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            return nil
+        }
+        var fileStat = Darwin.stat()
+        guard Darwin.fstat(descriptor, &fileStat) == 0,
+              (fileStat.st_mode & S_IFMT) == S_IFREG,
+              fileStat.st_size >= 0,
+              UInt64(fileStat.st_size) <= maxBytes else {
+            Darwin.close(descriptor)
+            return nil
+        }
+        return OpenedBundleFile(descriptor: descriptor, path: resolvedPath, stat: fileStat)
+    }
+
+    private static func readOpenDescriptor(
+        _ descriptor: Int32,
+        into buffer: UnsafeMutableRawPointer,
+        count: Int
+    ) -> Int {
+        while true {
+            let bytesRead = Darwin.read(descriptor, buffer, count)
+            if bytesRead < 0 && errno == EINTR {
+                continue
+            }
+            return bytesRead
+        }
+    }
+
+    private static func writeAllBytes(
+        _ buffer: UnsafeMutableRawPointer,
+        count: Int,
+        to outDescriptor: Int32
+    ) -> Bool {
+        var offset = 0
+        while offset < count {
+            let written = Darwin.write(outDescriptor, buffer.advanced(by: offset), count - offset)
+            if written < 0 && errno == EINTR {
+                continue
+            }
+            guard written > 0 else {
+                return false
+            }
+            offset += written
+        }
+        return true
+    }
+
+    private static func hashOpenDescriptorIfMatches(
+        descriptor: Int32,
+        expectedHash: String,
+        maxBytes: UInt64,
+        buffer: ReusableHashBuffer
+    ) -> Int64? {
+        let hasher = CryptoCipher.RunningChecksum()
+        var totalRead: UInt64 = 0
+        while true {
+            let bytesRead = readOpenDescriptor(descriptor, into: buffer.pointer, count: buffer.capacity)
+            if bytesRead < 0 {
+                return nil
+            }
+            if bytesRead == 0 {
+                break
+            }
+            totalRead += UInt64(bytesRead)
+            if totalRead > maxBytes {
+                return nil
+            }
+            hasher.update(UnsafeRawBufferPointer(start: buffer.pointer, count: bytesRead))
+        }
+        return hasher.matchesHex(expectedHash) ? Int64(totalRead) : nil
+    }
+
+    private static func sameVerifiedFile(_ lhs: Darwin.stat, _ rhs: Darwin.stat, expectedSize: Int64) -> Bool {
+        return (rhs.st_mode & S_IFMT) == S_IFREG
+            && lhs.st_dev == rhs.st_dev
+            && lhs.st_ino == rhs.st_ino
+            && lhs.st_size == expectedSize
+            && rhs.st_size == expectedSize
+            && lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec
+            && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec
+    }
+
+    private static func openTempOutputFile(_ temp: URL) -> Int32 {
+        var outDescriptor = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        if outDescriptor < 0 && errno == ENOENT {
+            try? FileManager.default.createDirectory(at: temp.deletingLastPathComponent(), withIntermediateDirectories: true)
+            outDescriptor = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        }
+        return outDescriptor
+    }
+
+    private static func copyVerifiedFromOpenDescriptor(
+        descriptor: Int32,
+        to temp: URL,
+        expectedHash: String,
+        maxBytes: UInt64,
+        buffer: ReusableHashBuffer
+    ) -> Bool {
+        guard Darwin.lseek(descriptor, 0, SEEK_SET) == 0 else {
+            return false
+        }
+        let outDescriptor = openTempOutputFile(temp)
+        guard outDescriptor >= 0 else {
+            return false
+        }
+        var outClosed = false
+        defer {
+            if !outClosed {
+                Darwin.close(outDescriptor)
+            }
+        }
+        let hasher = CryptoCipher.RunningChecksum()
+        var totalCopied: UInt64 = 0
+        while true {
+            let bytesRead = readOpenDescriptor(descriptor, into: buffer.pointer, count: buffer.capacity)
+            if bytesRead < 0 {
+                return false
+            }
+            if bytesRead == 0 {
+                break
+            }
+            totalCopied += UInt64(bytesRead)
+            if totalCopied > maxBytes {
+                return false
+            }
+            hasher.update(UnsafeRawBufferPointer(start: buffer.pointer, count: bytesRead))
+            guard writeAllBytes(buffer.pointer, count: bytesRead, to: outDescriptor) else {
+                return false
+            }
+        }
+        outClosed = true
+        return Darwin.close(outDescriptor) == 0 && hasher.matchesHex(expectedHash)
+    }
+
+    private static func repopulateDeltaCacheBestEffort(from verifiedFile: URL, to cacheFilePath: URL, expectedHash: String) {
+        if Darwin.link(verifiedFile.path, cacheFilePath.path) == 0 {
+            return
+        }
+        if errno == ENOENT {
+            let cacheParent = cacheFilePath.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: cacheParent, withIntermediateDirectories: true)
+            if Darwin.link(verifiedFile.path, cacheFilePath.path) == 0 {
+                return
+            }
+        }
+        if errno == EEXIST {
+            var existing = Darwin.stat()
+            if Darwin.lstat(cacheFilePath.path, &existing) == 0 && (existing.st_mode & S_IFMT) == S_IFREG {
+                if existing.st_size > 0 || (existing.st_size == 0 && expectedHash.lowercased() == emptySha256) {
+                    return
+                }
+            }
+            let cacheParent = cacheFilePath.deletingLastPathComponent()
+            let cacheTemp = cacheParent.appendingPathComponent(nextReuseTempName(prefix: "capgo-cache"))
+            guard Darwin.link(verifiedFile.path, cacheTemp.path) == 0 else {
+                return
+            }
+            defer { Darwin.unlink(cacheTemp.path) }
+            _ = Darwin.rename(cacheTemp.path, cacheFilePath.path)
+        }
+    }
+
+    private func installVerifiedOpenedBundleFile(
+        opened: OpenedBundleFile,
+        totalRead: Int64,
+        destination: URL,
+        expectedHash: String,
+        buffer: ReusableHashBuffer
+    ) -> Bool {
+        let maxBytes = maxBrotliDecompressedBytesOverride ?? Self.maxBrotliDecompressedBytes
+        let parent = destination.deletingLastPathComponent()
+        let temp = parent.appendingPathComponent(Self.nextReuseTempName(prefix: "capgo-reuse"))
+        defer { Darwin.unlink(temp.path) }
+
+        let linkFn = currentBundleLinkOverrideForTesting ?? { Darwin.link($0, $1) }
+        var linkResult = linkFn(opened.path, temp.path)
+        if linkResult != 0 && errno == ENOENT && !FileManager.default.fileExists(atPath: parent.path) {
+            try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            linkResult = linkFn(opened.path, temp.path)
+        }
+
+        if linkResult == 0 {
+            var tempStat = Darwin.stat()
+            guard Darwin.lstat(temp.path, &tempStat) == 0,
+                  Self.sameVerifiedFile(opened.stat, tempStat, expectedSize: totalRead) else {
+                return false
+            }
+            return Darwin.rename(temp.path, destination.path) == 0
+        }
+
+        guard Self.copyVerifiedFromOpenDescriptor(
+            descriptor: opened.descriptor,
+            to: temp,
+            expectedHash: expectedHash,
+            maxBytes: maxBytes,
+            buffer: buffer
+        ) else {
+            return false
+        }
+        return Darwin.rename(temp.path, destination.path) == 0
+    }
+
+    /// Reuses a file of the installed bundle when the delta cache lost it. Hashes the open read-only descriptor first
+    /// so modified files return immediately with zero filesystem mutations (`link`/`unlink`). On checksum match,
+    /// hardlinks with `(st_dev, st_ino)` verification (falling back to a verified copy from the open fd) and
+    /// best-effort repopulates the delta cache.
+    internal func tryReuseCurrentBundleFile(
+        bundleRoot: URL?,
+        fileName: String,
+        to destination: URL,
+        expectedHash: String,
+        bundleRealPath: String? = nil,
+        cacheFilePath: URL? = nil
+    ) -> Bool {
+        guard Self.isSha256Hex(expectedHash) else {
+            return false
+        }
+        let maxBytes = maxBrotliDecompressedBytesOverride ?? Self.maxBrotliDecompressedBytes
+        guard let opened = Self.openCurrentBundleFileForReuse(
+            bundleRoot: bundleRoot,
+            bundleRealPath: bundleRealPath,
+            fileName: fileName,
+            maxBytes: maxBytes
+        ) else {
+            return false
+        }
+        defer { Darwin.close(opened.descriptor) }
+
+        let reusableBuffer = Self.acquireReusableHashBuffer()
+        guard let totalRead = Self.hashOpenDescriptorIfMatches(
+            descriptor: opened.descriptor,
+            expectedHash: expectedHash,
+            maxBytes: maxBytes,
+            buffer: reusableBuffer
+        ), totalRead == opened.stat.st_size else {
+            return false
+        }
+
+        currentBundleAfterHashHookForTesting?()
+
+        let installed = installVerifiedOpenedBundleFile(
+            opened: opened,
+            totalRead: totalRead,
+            destination: destination,
+            expectedHash: expectedHash,
+            buffer: reusableBuffer
+        )
+        if installed, let cacheFilePath {
+            Self.repopulateDeltaCacheBestEffort(from: destination, to: cacheFilePath, expectedHash: expectedHash)
+        }
+        return installed
+    }
+
+    private func isManifestEntryAvailableLocally(entry: ManifestEntry, fileHash: String?, currentBundle: URL?) -> Bool {
         guard let fileName = entry.file_name,
-              let fileHash = resolveManifestFileHash(entry: entry, sessionKey: sessionKey) else {
+              let fileHash, !fileHash.isEmpty else {
             return false
         }
 
@@ -3121,9 +3788,15 @@ import UIKit
 
     public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
         let currentBundle = currentBundleRoot()
-        return manifest.filter { entry in
-            !isManifestEntryAvailableLocally(entry: entry, sessionKey: sessionKey, currentBundle: currentBundle)
+        let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
+        var missing: [ManifestEntry] = []
+        for index in 0..<manifest.count {
+            let entry = manifest[index]
+            if !isManifestEntryAvailableLocally(entry: entry, fileHash: resolvedHashes[index], currentBundle: currentBundle) {
+                missing.append(entry)
+            }
         }
+        return missing
     }
 
     public func missingBundleFilesResult(manifest: [ManifestEntry], sessionKey: String) -> [String: Any] {
@@ -3325,11 +3998,29 @@ import UIKit
 
         var tasks: [ManifestDownloadTask] = []
         var seenTargets = Set<String>()
-        #if CAPGO_UPDATER_ENCRYPTION
-        let cachedRsaKey: RSAPublicKey? = self.publicKey.isEmpty ? nil : RSAPublicKey.load(rsaPublicKey: self.publicKey)
-        #endif
+        var batchDecrypted: [Result<CryptoCipher.BundleChecksum, Error>?]?
+        if !self.publicKey.isEmpty && CryptoCipher.isValidSessionKey(sessionKey) {
+            var hashesToDecrypt = [String?](repeating: nil, count: manifest.count)
+            var needsBatchDecrypt = false
+            for index in 0..<manifest.count {
+                let entry = manifest[index]
+                guard entry.file_name != nil,
+                      entry.download_url != nil,
+                      let rawHash = entry.file_hash, !rawHash.isEmpty else {
+                    continue
+                }
+                if usablePredecryptedChecksum(for: entry) == nil {
+                    hashesToDecrypt[index] = rawHash
+                    needsBatchDecrypt = true
+                }
+            }
+            if needsBatchDecrypt {
+                batchDecrypted = CryptoCipher.decryptBundleChecksumsLenient(checksums: hashesToDecrypt, publicKey: self.publicKey)
+            }
+        }
 
-        for entry in manifest {
+        for index in 0..<manifest.count {
+            let entry = manifest[index]
             autoreleasepool {
                 guard let fileName = entry.file_name,
                       let downloadUrl = entry.download_url else {
@@ -3373,18 +4064,17 @@ import UIKit
                         return
                     }
                     do {
-                        #if CAPGO_UPDATER_ENCRYPTION
-                        let signed = try CryptoCipher.decryptBundleChecksum(
-                            checksum: fileHash,
-                            publicKey: self.publicKey,
-                            cachedKey: cachedRsaKey
-                        )
-                        #else
-                        let signed = try CryptoCipher.decryptBundleChecksum(
-                            checksum: fileHash,
-                            publicKey: self.publicKey
-                        )
-                        #endif
+                        let signed: CryptoCipher.BundleChecksum
+                        if let predecrypted = usablePredecryptedChecksum(for: entry) {
+                            signed = predecrypted
+                        } else if let result = batchDecrypted?[index] {
+                            signed = try result.get()
+                        } else {
+                            signed = try CryptoCipher.decryptBundleChecksum(
+                                checksum: fileHash,
+                                publicKey: self.publicKey
+                            )
+                        }
                         fileHash = signed.plain
                         ciphertextHash = signed.ciphertext
                     } catch {
@@ -3502,8 +4192,8 @@ import UIKit
         }
 
         var operations: [Operation] = []
-        let builtinIndex = builtinHashes()
         let currentBundle = currentBundleRoot()
+        let currentBundleRealPath = currentBundle.flatMap(Self.resolveCanonicalDirectoryPath)
         let taskTracker = ActiveDownloadTaskTracker()
         let retries = ManifestRetries(
             clock: manifestRetryClock,
@@ -3532,13 +4222,18 @@ import UIKit
                         self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
                     }
                     // Try builtin
-                    else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash, hashes: builtinIndex) {
+                    else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
                         try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
                         self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
                     }
                     // Try the installed bundle
                     else if self.tryReuseCurrentBundleFile(
-                        bundleRoot: currentBundle, fileName: task.fileName, to: task.destFilePath, expectedHash: task.finalFileHash
+                        bundleRoot: currentBundle,
+                        fileName: task.fileName,
+                        to: task.destFilePath,
+                        expectedHash: task.finalFileHash,
+                        bundleRealPath: currentBundleRealPath,
+                        cacheFilePath: task.cacheFilePath
                     ) {
                         self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(id)")
                     }
@@ -5825,6 +6520,43 @@ import UIKit
         !version.isEmpty && UserDefaults.standard.bool(forKey: self.integrityBlockedVersionKey(version: version))
     }
 
+    /// One persisted record of the last bundle rolled back for missing notifyAppReady (version + checksum).
+    /// A single key keeps storage bounded; a different offer, an explicit set/next/reset/setChannel or a
+    /// native app update clears it.
+    static let failedActivationKey = "capgo_failed_activation"
+
+    func markFailedActivation(bundle: BundleInfo) {
+        let version = bundle.getVersionName()
+        guard !version.isEmpty, !bundle.isBuiltin() else {
+            return
+        }
+        UserDefaults.standard.set([version, bundle.getChecksum()], forKey: Self.failedActivationKey)
+        UserDefaults.standard.synchronize()
+    }
+
+    /// True when the automatic offer is the exact bundle that already failed activation. Any other offer
+    /// clears the record so the next failure starts fresh. A nil/empty offered checksum matches on version.
+    func isFailedActivationOffer(version: String, offeredChecksum: String?) -> Bool {
+        guard let record = UserDefaults.standard.stringArray(forKey: Self.failedActivationKey), record.count == 2 else {
+            return false
+        }
+        let offered = offeredChecksum ?? ""
+        let sameChecksum = record[1].isEmpty || offered.isEmpty || record[1].caseInsensitiveCompare(offered) == .orderedSame
+        if record[0] == version && sameChecksum {
+            return true
+        }
+        self.clearFailedActivation()
+        return false
+    }
+
+    func clearFailedActivation() {
+        guard UserDefaults.standard.object(forKey: Self.failedActivationKey) != nil else {
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: Self.failedActivationKey)
+        UserDefaults.standard.synchronize()
+    }
+
     func markInterruptedDownloadBundle(bundleId: String) {
         guard !bundleId.isEmpty else {
             return
@@ -7177,7 +7909,7 @@ import UIKit
             result = BundleInfo(id: trueId, version: "", status: BundleStatus.ERROR, checksum: "")
         } else {
             do {
-                result = try UserDefaults.standard.getObj(forKey: "\(trueId)\(self.INFO_SUFFIX)", castTo: BundleInfo.self)
+                result = try self.bundleInfoCache.get(id: trueId, key: "\(trueId)\(self.INFO_SUFFIX)")
             } catch {
                 logger.error("Failed to parse bundle info")
                 logger.debug("Bundle ID: \(trueId), Error: \(error.localizedDescription)")
@@ -7261,13 +7993,13 @@ import UIKit
         }
         if bundle == nil {
             logger.info("Removing info for bundle [\(id)]")
-            UserDefaults.standard.removeObject(forKey: "\(id)\(self.INFO_SUFFIX)")
+            self.bundleInfoCache.remove(id: id, key: "\(id)\(self.INFO_SUFFIX)")
             return true
         }
         let update = bundle!.setId(id: id)
         logger.info("Storing info for bundle [\(id)] \(update.toString())")
         do {
-            try UserDefaults.standard.setObj(update, forKey: "\(id)\(self.INFO_SUFFIX)")
+            try self.bundleInfoCache.save(id: id, key: "\(id)\(self.INFO_SUFFIX)", bundle: update)
             return true
         } catch {
             logger.error("Failed to save bundle info")

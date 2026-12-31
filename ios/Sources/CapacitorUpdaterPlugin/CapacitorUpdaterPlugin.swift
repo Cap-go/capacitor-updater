@@ -378,6 +378,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var autoSplashscreenLoader = false
     private var autoSplashscreenTimeout = 10000
     private var autoSplashscreenTimeoutWorkItem: DispatchWorkItem?
+    /// Foreground seconds left in the current splashscreen cycle, nil when none is open. Main thread only.
+    /// A cycle opens with the first show (or launch timer) and closes when the splashscreen is told to hide or times out.
+    private var splashscreenTimeoutRemaining: TimeInterval?
+    private var splashscreenTimeoutArmedAt: TimeInterval = 0
+    /// Same clock as the dispatch timer. Tests replace it.
+    var splashscreenUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var splashscreenLoaderView: UIActivityIndicatorView?
     private var splashscreenLoaderContainer: UIView?
     #if CAPGO_UPDATER_PREVIEW
@@ -419,12 +425,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var backgroundWork: DispatchWorkItem?
     private var taskRunning = false
     private var periodCheckDelay = 0
-    private struct ManifestFingerprintEntry: Equatable {
+    struct ManifestFingerprintEntry: Equatable {
         let targetPath: String
         let fileHash: String
     }
 
-    private enum VersionDownloadDescriptor: Equatable {
+    enum VersionDownloadDescriptor: Equatable {
         case zip(expectedChecksum: String, sessionKey: String)
         case manifest(entries: [ManifestFingerprintEntry], sessionKey: String)
     }
@@ -1502,6 +1508,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         // Check if app was recently installed/updated BEFORE cleanup updates the stored native build version.
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
+        if nativeBuildVersionChanged {
+            // A new native build may fix what made the bundle fail: let auto-update offer it again.
+            self.implementation.clearFailedActivation()
+        }
         #if CAPGO_UPDATER_PREVIEW
         if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange()
@@ -2015,13 +2025,80 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return manifestEntries
     }
 
-    private func validateAndBuildDownloadDescriptor(
+    struct ValidatedDownloadDescriptor {
+        let descriptor: VersionDownloadDescriptor
+        let validatedManifest: [ManifestEntry]?
+    }
+
+    private struct ValidatedManifestStructure {
+        let resolvedTargets: [String]
+        let rawHashes: [String]
+        let firstStructuralError: Error?
+    }
+
+    private func validateManifestEntryStructure(_ manifestEntries: [ManifestEntry]) -> ValidatedManifestStructure {
+        var seenTargets = Set<String>()
+        var resolvedTargets: [String] = []
+        resolvedTargets.reserveCapacity(manifestEntries.count)
+        var rawHashes: [String] = []
+        rawHashes.reserveCapacity(manifestEntries.count)
+
+        for entry in manifestEntries {
+            guard let fileName = entry.file_name,
+                  let downloadUrl = entry.download_url else {
+                let error = NSError(
+                    domain: "ManifestEntryError",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Manifest entry is missing file_name or download_url"]
+                )
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            guard URL(string: downloadUrl) != nil else {
+                let error = NSError(
+                    domain: "ManifestDownloadError",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid manifest download URL for file \(fileName): \(downloadUrl)"]
+                )
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            guard let entryFileHash = entry.file_hash, !entryFileHash.isEmpty else {
+                let error = NSError(
+                    domain: "ManifestEntryError",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Manifest entry is missing file_hash for \(fileName)"]
+                )
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            // Append hash before path/duplicate checks so checksum validation preserves exact serial error order.
+            rawHashes.append(entryFileHash)
+            let targetFileName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
+            let normalizedRelativePath: String
+            let isASCII: Bool
+            do {
+                (normalizedRelativePath, isASCII) = try CapgoUpdater.normalizeLexicalRelativePath(targetFileName)
+            } catch {
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            guard seenTargets.insert(CapgoUpdater.fastLowercased(normalizedRelativePath, knownASCII: isASCII)).inserted else {
+                let error = NSError(
+                    domain: "ManifestEntryError",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Duplicate manifest target path for \(fileName)"]
+                )
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            resolvedTargets.append("/capgo-manifest-root/\(normalizedRelativePath)")
+        }
+        return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: nil)
+    }
+
+    func validateAndBuildDownloadDescriptor(
         url: URL?,
         version: String,
         sessionKey: String,
         expectedZipChecksum: String,
         manifestEntries: [ManifestEntry]?
-    ) throws -> VersionDownloadDescriptor {
+    ) throws -> ValidatedDownloadDescriptor {
         try self.implementation.requireVersionNotBelowBuiltin(version)
         let normalizedSessionKey: String
         if !self.implementation.publicKey.isEmpty {
@@ -2050,66 +2127,46 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
             }
 
-            let syntheticRoot = URL(fileURLWithPath: "/capgo-manifest-root")
-            var seenTargets = Set<String>()
+            let structure = validateManifestEntryStructure(manifestEntries)
+            let publicKey = self.implementation.publicKey
+            let decryptedChecksums: [CryptoCipher.BundleChecksum]
+            if !publicKey.isEmpty {
+                // Decrypt all collected hashes (including the entry that hit a path/duplicate error) first
+                // so earlier or same-entry checksum errors take precedence over path/duplicate errors,
+                // matching serial validation order.
+                decryptedChecksums = try CryptoCipher.decryptBundleChecksums(
+                    checksums: structure.rawHashes,
+                    publicKey: publicKey
+                )
+            } else {
+                decryptedChecksums = structure.rawHashes.map { CryptoCipher.BundleChecksum(plain: $0, ciphertext: nil) }
+            }
+
+            if let firstStructuralError = structure.firstStructuralError {
+                throw firstStructuralError
+            }
+
             var entries: [ManifestFingerprintEntry] = []
             entries.reserveCapacity(manifestEntries.count)
+            var validatedManifest: [ManifestEntry] = []
+            validatedManifest.reserveCapacity(manifestEntries.count)
 
-            for entry in manifestEntries {
-                guard let fileName = entry.file_name,
-                      let downloadUrl = entry.download_url else {
-                    throw NSError(
-                        domain: "ManifestEntryError",
-                        code: 1,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "Manifest entry is missing file_name or download_url"
-                        ]
-                    )
-                }
-                guard URL(string: downloadUrl) != nil else {
-                    throw NSError(
-                        domain: "ManifestDownloadError",
-                        code: 1,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "Invalid manifest download URL for file \(fileName): \(downloadUrl)"
-                        ]
-                    )
-                }
-                guard let entryFileHash = entry.file_hash, !entryFileHash.isEmpty else {
-                    throw NSError(
-                        domain: "ManifestEntryError",
-                        code: 2,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "Manifest entry is missing file_hash for \(fileName)"
-                        ]
-                    )
-                }
-                let finalFileHash: String
-                if !self.implementation.publicKey.isEmpty {
-                    finalFileHash = try CryptoCipher.decryptChecksum(
-                        checksum: entryFileHash,
-                        publicKey: self.implementation.publicKey
-                    )
-                } else {
-                    finalFileHash = entryFileHash
-                }
-                let targetFile = try CapgoUpdater.resolveManifestTargetPath(
-                    baseDirectory: syntheticRoot,
-                    fileName: fileName
-                )
-                guard CapgoUpdater.rememberManifestTarget(&seenTargets, targetFile: targetFile) else {
-                    throw NSError(
-                        domain: "ManifestEntryError",
-                        code: 3,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "Duplicate manifest target path for \(fileName)"
-                        ]
-                    )
-                }
+            for index in 0..<manifestEntries.count {
+                let entry = manifestEntries[index]
+                let signed = decryptedChecksums[index]
                 entries.append(
                     ManifestFingerprintEntry(
-                        targetPath: targetFile.standardizedFileURL.path,
-                        fileHash: finalFileHash
+                        targetPath: structure.resolvedTargets[index],
+                        fileHash: signed.plain
+                    )
+                )
+                validatedManifest.append(
+                    ManifestEntry(
+                        file_name: entry.file_name,
+                        file_hash: entry.file_hash,
+                        download_url: entry.download_url,
+                        predecryptedChecksum: signed,
+                        predecryptedForPublicKey: publicKey
                     )
                 )
             }
@@ -2120,14 +2177,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 return $0.fileHash < $1.fileHash
             }
-            return .manifest(entries: entries, sessionKey: normalizedSessionKey)
+            return ValidatedDownloadDescriptor(
+                descriptor: .manifest(entries: entries, sessionKey: normalizedSessionKey),
+                validatedManifest: validatedManifest
+            )
         }
 
         guard let zipUrl = url else {
             throw makeUpdaterError("Invalid download URL")
         }
         try self.implementation.assertAllowedScheme(zipUrl)
-        return .zip(expectedChecksum: expectedZipChecksum, sessionKey: normalizedSessionKey)
+        return ValidatedDownloadDescriptor(
+            descriptor: .zip(expectedChecksum: expectedZipChecksum, sessionKey: normalizedSessionKey),
+            validatedManifest: nil
+        )
     }
 
     /// Only matching waiters need the source after a failure. Share the leader's sorted
@@ -2458,13 +2521,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             expectedChecksum = ""
         }
 
-        let descriptor = try self.validateAndBuildDownloadDescriptor(
+        let validated = try self.validateAndBuildDownloadDescriptor(
             url: parsedUrl,
             version: version,
             sessionKey: sessionKey,
             expectedZipChecksum: expectedChecksum,
             manifestEntries: manifestEntries
         )
+        let descriptor = validated.descriptor
+        let validatedManifest = validated.validatedManifest
         let sourceIdentity = Self.downloadSourceIdentity(url: parsedUrl, manifestEntries: manifestEntries)
 
         let (next, coalesced) = try self.coalesceVersionDownload(
@@ -2472,7 +2537,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             descriptor: descriptor,
             sourceIdentity: sourceIdentity
         ) {
-            if let manifestEntries = manifestEntries {
+            if let manifestEntries = validatedManifest ?? manifestEntries {
                 return try self.implementation.downloadManifest(manifest: manifestEntries, version: version, sessionKey: sessionKey)
             }
             guard let zipUrl = parsedUrl else {
@@ -2960,6 +3025,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("Set next version failed. id \(id) does not exist.")
             call.reject("Set next version failed. id \(id) does not exist.")
         } else {
+            self.implementation.clearFailedActivation()
             call.resolve(self.implementation.getBundleInfo(id: id).toJSON())
         }
     }
@@ -3093,6 +3159,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Reload failed after setting bundle \(id)")
             }
             return
+        }
+        if !isPreview {
+            self.implementation.clearFailedActivation()
         }
         self.nextBundleLock.lock()
         let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
@@ -3531,6 +3600,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.rejectCall(call, message: "Channel override removed but local persistence failed", code: "UNSETCHANNEL_PERSISTENCE_FAILED")
                 return
             }
+            self.implementation.clearFailedActivation()
             if self._isAutoUpdateEnabled() && triggerAutoUpdate {
                 self.logger.info("Calling autoupdater after channel change!")
                 // Check if download is already in progress (with timeout protection)
@@ -3594,6 +3664,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.rejectCall(call, message: "Channel changed but local persistence failed", code: "SETCHANNEL_PERSISTENCE_FAILED")
                     return
                 }
+                self.implementation.clearFailedActivation()
                 if self._isAutoUpdateEnabled() && triggerAutoUpdate {
                     self.logger.info("Calling autoupdater after channel change!")
                     // Check if download is already in progress (with timeout protection)
@@ -3870,6 +3941,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let toLastSuccessful = call.getBool("toLastSuccessful") ?? false
         let usePendingBundle = call.getBool("usePendingBundle") ?? false
         if self._reset(toLastSuccessful: toLastSuccessful, usePendingBundle: usePendingBundle) {
+            self.implementation.clearFailedActivation()
             call.resolve()
         } else {
             logger.error("Reset failed")
@@ -4402,6 +4474,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("notifyAppReady was not called, roll back current bundle: \(current.toString())")
             logger.error("Did you forget to call 'notifyAppReady()' in your Capacitor App code?")
             self.implementation.setError(bundle: current)
+            // Remembered even when autoDeleteFailed removes the ERROR row, so auto-update does not loop on it.
+            self.implementation.markFailedActivation(bundle: current)
             let reportRevertFailure = {
                 self.notifyListenersOnMain("updateFailed", data: [
                     "bundle": current.toJSON()
@@ -4550,7 +4624,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func performHideSplashscreen() {
+    func performHideSplashscreen() {
+        self.splashscreenTimeoutRemaining = nil
         self.removeSplashscreenLoader()
         self.splashscreenRetryWorkItem?.cancel()
         self.splashscreenRetryWorkItem = nil
@@ -4572,8 +4647,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func performShowSplashscreen() {
-        self.cancelSplashscreenTimeout()
+    func performShowSplashscreen() {
+        // Showing it again while the same cycle is open keeps the time already spent.
         self.autoSplashscreenTimedOut = false
         self.splashscreenRetryWorkItem?.cancel()
         self.splashscreenRetryWorkItem = nil
@@ -4900,7 +4975,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard self.autoSplashscreen else {
             return
         }
-        guard self.isDirectUpdateEligibleForLaunchSplashTimeout() else {
+        // A paused timeout always resumes: its splashscreen is still up.
+        guard self.splashscreenTimeoutRemaining != nil || self.isDirectUpdateEligibleForLaunchSplashTimeout() else {
             return
         }
         self.scheduleSplashscreenTimeout()
@@ -4909,6 +4985,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func hasSplashscreenTimeoutScheduledForTesting() -> Bool {
         self.autoSplashscreenTimeoutWorkItem != nil
     }
+
+    var splashscreenTimeoutRemainingForTesting: TimeInterval? { splashscreenTimeoutRemaining }
+
+    func markForegroundForTesting() { appInBackground = false }
 
     func scheduleLaunchSplashscreenTimeoutIfNeededForTesting() {
         self.scheduleLaunchSplashscreenTimeoutIfNeeded()
@@ -4982,17 +5062,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let scheduleTimeout = { [weak self] in
             guard let self = self else { return }
+            guard !self.pauseSplashscreenTimeout() else { return }
             self.autoSplashscreenTimeoutWorkItem?.cancel()
+            self.autoSplashscreenTimeoutWorkItem = nil
+            // No timer is armed until the foreground branch below arms one.
+            self.setSplashscreenTimeoutPending(false)
+            let remaining = self.splashscreenTimeoutRemaining ?? Double(self.autoSplashscreenTimeout) / 1000
+            self.splashscreenTimeoutRemaining = remaining
+            // Time in the background does not count: the next foreground starts the timer.
+            guard !self.appInBackground else { return }
 
             let workItem = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.recordSplashscreenTimeout()
-                self.logger.info("autoSplashscreen timeout reached, hiding splashscreen")
-                self.hideSplashscreen()
+                self?.expireSplashscreenTimeout()
             }
             self.autoSplashscreenTimeoutWorkItem = workItem
+            self.splashscreenTimeoutArmedAt = self.splashscreenUptime()
             self.setSplashscreenTimeoutPending(true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.autoSplashscreenTimeout), execute: workItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
         }
 
         if Thread.isMainThread {
@@ -5004,8 +5090,32 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func expireSplashscreenTimeout() {
+        self.autoSplashscreenTimeoutWorkItem = nil
+        self.recordSplashscreenTimeout()
+        self.logger.info("autoSplashscreen timeout reached, hiding splashscreen")
+        self.hideSplashscreen()
+    }
+
+    /// Stops the timer of an open cycle and keeps the time left. With none left the timer is only late (busy main thread):
+    /// expires right here, so a download finishing next cannot reload, and returns true.
+    @discardableResult
+    private func pauseSplashscreenTimeout() -> Bool {
+        guard let workItem = self.autoSplashscreenTimeoutWorkItem, let budget = self.splashscreenTimeoutRemaining else { return false }
+        workItem.cancel()
+        self.autoSplashscreenTimeoutWorkItem = nil
+        // A paused timer does not count down: manifest retries may wait again until the next foreground re-arms it.
+        self.setSplashscreenTimeoutPending(false)
+        let remaining = budget - (self.splashscreenUptime() - self.splashscreenTimeoutArmedAt)
+        self.splashscreenTimeoutRemaining = remaining
+        guard remaining <= 0 else { return false }
+        self.expireSplashscreenTimeout()
+        return true
+    }
+
     private func cancelSplashscreenTimeout() {
         let cancelTimeout = {
+            self.splashscreenTimeoutRemaining = nil
             self.autoSplashscreenTimeoutWorkItem?.cancel()
             self.autoSplashscreenTimeoutWorkItem = nil
             self.setSplashscreenTimeoutPending(false)
@@ -6127,6 +6237,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             current = self.implementation.getCurrentBundle()
+            if res.version == "builtin" || (!res.version.isEmpty && res.version == current.getVersionName()) {
+                // The server moved away from the failed bundle: a later re-promotion may download it again.
+                self.implementation.clearFailedActivation()
+            }
             if res.version == "builtin" {
                 self.logger.info("Latest version is builtin")
                 let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)
@@ -6205,6 +6319,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             if latestVersionName != "" && current.getVersionName() != latestVersionName {
+                let offeredChecksum = effectiveManifest == nil && !res.checksum.isEmpty
+                    ? try? CryptoCipher.decryptChecksum(checksum: res.checksum, publicKey: self.implementation.publicKey)
+                    : nil
+                if self.implementation.isFailedActivationOffer(version: latestVersionName, offeredChecksum: offeredChecksum) {
+                    self.logger.info("Latest bundle \(latestVersionName) already failed to activate, skipping automatic download")
+                    self.endBackGroundTaskWithNotif(
+                        msg: "Latest version already failed to activate",
+                        latestVersionName: latestVersionName,
+                        current: current,
+                        error: false,
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        taskToken: taskToken,
+                        downloadAttemptId: downloadAttemptId
+                    )
+                    return
+                }
+            }
+            if latestVersionName != "" && current.getVersionName() != latestVersionName {
                 do {
                     self.logger.info("New bundle: \(latestVersionName) found. Current is: \(current.getVersionName()). \(messageUpdate)")
                     if !self.implementation.publicKey.isEmpty && !CryptoCipher.isValidSessionKey(sessionKey) {
@@ -6235,17 +6367,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         return
                     }
                     var prebuiltManifestDescriptor: VersionDownloadDescriptor?
+                    var prebuiltValidatedManifest: [ManifestEntry]?
                     var requestedManifestEntries: [ManifestFingerprintEntry]?
                     if let manifest = effectiveManifest {
-                        let descriptor = try self.validateAndBuildDownloadDescriptor(
+                        let validated = try self.validateAndBuildDownloadDescriptor(
                             url: downloadUrl,
                             version: latestVersionName,
                             sessionKey: sessionKey,
                             expectedZipChecksum: "",
                             manifestEntries: manifest
                         )
-                        prebuiltManifestDescriptor = descriptor
-                        if case let .manifest(entries, _) = descriptor {
+                        prebuiltManifestDescriptor = validated.descriptor
+                        prebuiltValidatedManifest = validated.validatedManifest
+                        if case let .manifest(entries, _) = validated.descriptor {
                             requestedManifestEntries = entries
                         }
                     }
@@ -6338,9 +6472,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                        !existing.isErrorStatus(),
                        !Self.shouldRetryDownloadForExistingBundle(existing),
                        !self.shouldRetryDownloadForExistingBundle(
-                           existing,
-                           latestVersionName: latestVersionName,
-                           current: current
+                        existing,
+                        latestVersionName: latestVersionName,
+                        current: current
                        ),
                        let requestedManifestEntries {
                         let recorded = self.recordedDownloadFingerprint(bundleId: existing.getId())
@@ -6472,13 +6606,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 publicKey: self.implementation.publicKey
                             )
                         }
-                        let descriptor = try prebuiltManifestDescriptor ?? self.validateAndBuildDownloadDescriptor(
-                            url: downloadUrl,
-                            version: latestVersionName,
-                            sessionKey: sessionKey,
-                            expectedZipChecksum: expectedZipChecksum ?? "",
-                            manifestEntries: effectiveManifest
-                        )
+                        let descriptor: VersionDownloadDescriptor
+                        if let prebuiltManifestDescriptor {
+                            descriptor = prebuiltManifestDescriptor
+                        } else {
+                            let validated = try self.validateAndBuildDownloadDescriptor(
+                                url: downloadUrl,
+                                version: latestVersionName,
+                                sessionKey: sessionKey,
+                                expectedZipChecksum: expectedZipChecksum ?? "",
+                                manifestEntries: effectiveManifest
+                            )
+                            descriptor = validated.descriptor
+                            if prebuiltValidatedManifest == nil {
+                                prebuiltValidatedManifest = validated.validatedManifest
+                            }
+                        }
                         let sourceIdentity = Self.downloadSourceIdentity(url: downloadUrl, manifestEntries: effectiveManifest)
                         let (resolvedBundle, coalesced) = try self.coalesceVersionDownload(
                             version: latestVersionName,
@@ -6565,7 +6708,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     throw CapgoUpdater.IncompleteRetryRefusedError()
                                 }
                             }
-                            if let manifest = effectiveManifest {
+                            if let manifest = prebuiltValidatedManifest ?? effectiveManifest {
                                 return try self.implementation.downloadManifestWithTransferHook(
                                     manifest: manifest,
                                     version: latestVersionName,
@@ -6871,7 +7014,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         ) {
                         case .queued:
                             self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
-                            let installed = self.installNextIfInBackground()
+                            // A direct update that missed its window waits for the next background.
+                            let installed = !plannedDirectUpdate && self.installNextIfInBackground()
                             self.endBackGroundTaskWithNotif(
                                 msg: installed ? "update downloaded and installed in background" : "update downloaded, will install next background",
                                 latestVersionName: latestVersionName,
@@ -7009,10 +7153,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return DispatchQueue.main.sync(execute: install)
     }
 
-    /// Immediate background install applies to deferred (`atBackground`) updates only.
+    /// Immediate background install applies to deferred updates only: `atBackground`, and `atInstall` once its
+    /// first-use direct update is spent.
     /// Direct-update modes retry from `appMovedToForeground` when a reload failed earlier.
     private func shouldInstallQueuedBundleWhileInBackground() -> Bool {
         autoUpdateMode == Self.autoUpdateModeBackground
+            || (autoUpdateMode == Self.autoUpdateModeInstall && !wasRecentlyInstalledOrUpdated)
     }
 
     /// Direct-update modes queue `next` when an immediate reload fails; retry once the app is active again.
@@ -7141,6 +7287,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.implementation.sendStats(action: "blocked_by_server_url", versionName: current.getVersionName())
             }
             logger.info("Auto update is disabled")
+            if self.splashscreenTimeoutRemaining != nil {
+                self.scheduleSplashscreenTimeout()
+            }
             self.sendReadyToJs(current: current, msg: "disabled")
         }
         self.checkAppReady()
@@ -7227,6 +7376,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func appMovedToBackground() {
         self.appInBackground = true
+        self.pauseSplashscreenTimeout()
         // Reset timeout flag at start of each background cycle
         self.autoSplashscreenTimedOut = false
         appHealthTracker?.markForeground(false)
