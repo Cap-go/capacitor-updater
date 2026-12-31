@@ -167,6 +167,16 @@ public class DownloadProgressTest {
         assertEquals("Writes must not nest", 1, deepest.get());
     }
 
+    @Test
+    public void stoppingDropsWaitingProgressBeforeTheRunEnds() throws Exception {
+        DownloadService worker = slowProgressWorker();
+        progress(worker, 10, 20);
+        worker.onStopped();
+        pending.get(0).complete(null);
+        progress(worker, 30);
+        assertEquals("Nothing may be written after the stop", List.of(10), sent);
+    }
+
     private enum Exit {
         SUCCESS,
         RETRY,

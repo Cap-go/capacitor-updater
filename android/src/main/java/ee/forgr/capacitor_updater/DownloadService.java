@@ -586,6 +586,7 @@ public class DownloadService extends Worker {
     @Override
     public void onStopped() {
         super.onStopped();
+        resetProgress(Integer.MAX_VALUE);
         cancelActiveCalls();
     }
 
