@@ -3151,6 +3151,12 @@ public class DownloadService extends Worker {
     }
 
     /** True when a request got no answer: timeout, reset or closed connection, no route, unknown host, cut body. HTTP errors are not. */
+    private static boolean isTlsConnectionDrop(String message) {
+        if (message == null) return false;
+        final String lower = message.toLowerCase(java.util.Locale.US);
+        return lower.contains("connection reset") || lower.contains("connection abort") || lower.contains("broken pipe");
+    }
+
     static boolean isNetworkDrop(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             // An HTTP status or a rejected resume is an answer from the server.
@@ -3166,6 +3172,10 @@ public class DownloadService extends Worker {
                 (cause instanceof java.io.InterruptedIOException &&
                     cause.getMessage() != null &&
                     cause.getMessage().toLowerCase(java.util.Locale.US).contains("timeout")) ||
+                // Conscrypt reports a connection reset during TLS reads as a bare SSLException.
+                (cause instanceof javax.net.ssl.SSLException &&
+                    !(cause instanceof javax.net.ssl.SSLHandshakeException) &&
+                    isTlsConnectionDrop(cause.getMessage())) ||
                 // A body cut short by a dropped connection.
                 (cause instanceof java.net.ProtocolException &&
                     cause.getMessage() != null &&

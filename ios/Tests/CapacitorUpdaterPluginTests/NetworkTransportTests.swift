@@ -918,6 +918,8 @@ final class NetworkTransportTests: XCTestCase {
         var status: (String, TimeInterval) -> Int? = { _, _ in 200 }
         /// The error of a request without an answer.
         var dropCode: URLError.Code = .networkConnectionLost
+        /// Returns drops as the resume failure a resumed request reports.
+        var wrapDropsAsResumeFailures = false
         var onPause: (TimeInterval) -> Void = { _ in /* Nothing to observe by default. */ }
 
         var now: TimeInterval {
@@ -954,10 +956,11 @@ final class NetworkTransportTests: XCTestCase {
             requestCount += 1
             lock.unlock()
             guard let url = request.url, let status = status(url.lastPathComponent, now) else {
-                return DownloadRequestResult(
-                    fileURL: nil, response: nil,
-                    error: NetworkError.sessionTaskFailed(URLError(dropCode)), timedOut: false
-                )
+                let drop = NetworkError.sessionTaskFailed(URLError(dropCode))
+                let error: Error = wrapDropsAsResumeFailures ? NSError(
+                    domain: CapgoUpdater.manifestResumeErrorDomain, code: 2, userInfo: [NSUnderlyingErrorKey: drop]
+                ) : drop
+                return DownloadRequestResult(fileURL: nil, response: nil, error: error, timedOut: false)
             }
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)
             var file: URL?
@@ -1364,6 +1367,15 @@ final class NetworkTransportTests: XCTestCase {
             afterAttempt: ManifestRetries.quickAttempts + 1, retryable: true, networkDrop: false, cleanGetFallback: true
         ))
         XCTAssertEqual(now - start, 0.75, accuracy: 0.0001)
+    }
+
+    func testManifestResumedDropRidesOutTheOutageInsteadOfACleanGet() throws {
+        try withOutageUpdater(files: 1) { updater, download in
+            // Every request fails like a resumed request that cannot connect: wrapped as a resume failure.
+            updater.wrapDropsAsResumeFailures = true
+            updater.status = { _, now in now < 5 ? nil : 200 }
+            XCTAssertEqual(try download().getStatus(), BundleStatus.PENDING.storedValue)
+        }
     }
 
     func testManifestShutdownInTheLastPauseSendsNoMoreRequests() throws {

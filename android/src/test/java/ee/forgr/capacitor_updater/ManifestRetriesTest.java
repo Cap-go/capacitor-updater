@@ -478,6 +478,12 @@ public class ManifestRetriesTest {
             DownloadService.isNetworkDrop(new okhttp3.internal.http2.StreamResetException(okhttp3.internal.http2.ErrorCode.REFUSED_STREAM))
         );
         assertFalse(DownloadService.isNetworkDrop(new javax.net.ssl.SSLHandshakeException("bad certificate")));
+        assertTrue(
+            DownloadService.isNetworkDrop(
+                new javax.net.ssl.SSLException("Read error: ssl=0x7b: I/O error during system call, Connection reset by peer")
+            )
+        );
+        assertFalse(DownloadService.isNetworkDrop(new javax.net.ssl.SSLException("Unrecognized SSL message, plaintext connection?")));
         assertFalse(DownloadService.isNetworkDrop(new java.net.ProtocolException("Too many follow-up requests")));
         assertFalse(DownloadService.isNetworkDrop(new DownloadService.DownloadRetryException("Unexpected response code: 503")));
         assertFalse(

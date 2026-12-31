@@ -4064,7 +4064,10 @@ import UIKit
             } catch {
                 let failure = Self.manifestFailureCause(error)
                 let isResumeRejection = failure.domain == Self.manifestResumeErrorDomain
-                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
+                let networkDrop = ManifestRetries.isNetworkDrop(failure)
+                // A resumed request that lost its connection already dropped its partial: it rides out the drop.
+                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !networkDrop
+                    && !usedCleanGetFallback
                 if useCleanGetFallback {
                     usedCleanGetFallback = true
                     resume.data = nil
@@ -4072,7 +4075,7 @@ import UIKit
                 guard retries.wait(
                     afterAttempt: attempt,
                     retryable: Self.isRetryableManifestError(error),
-                    networkDrop: ManifestRetries.isNetworkDrop(failure),
+                    networkDrop: networkDrop,
                     cleanGetFallback: useCleanGetFallback
                 ) else {
                     throw error
