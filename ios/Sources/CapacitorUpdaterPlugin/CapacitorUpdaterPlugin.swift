@@ -456,11 +456,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private final class InFlightVersionDownload {
         let version: String
         let descriptor: VersionDownloadDescriptor
-        let sourceIdentity: String
+        let sourceIdentity: DownloadSourceIdentity
         let group = DispatchGroup()
         var result: Result<BundleInfo, Error>?
 
-        init(version: String, descriptor: VersionDownloadDescriptor, sourceIdentity: String) {
+        init(version: String, descriptor: VersionDownloadDescriptor, sourceIdentity: DownloadSourceIdentity) {
             self.version = version
             self.descriptor = descriptor
             self.sourceIdentity = sourceIdentity
@@ -2125,14 +2125,37 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return .zip(expectedChecksum: expectedZipChecksum, sessionKey: normalizedSessionKey)
     }
 
-    private static func downloadSourceIdentity(url: URL?, manifestEntries: [ManifestEntry]?) -> String {
-        if let manifestEntries = manifestEntries {
-            let urls = manifestEntries
-                .map { "\($0.file_name ?? "")=\($0.download_url ?? "")" }
-                .sorted()
-            return "manifest:\(urls.joined(separator: "\n"))"
+    /// Only matching waiters need the source after a failure. Share the leader's sorted
+    /// identity across waiters without holding downloadLock or retaining the plugin.
+    private final class DownloadSourceIdentity {
+        private let lock = NSLock()
+        private let compute: () -> String
+        private var cached: String?
+
+        init(compute: @escaping () -> String) {
+            self.compute = compute
         }
-        return "zip:\(url?.absoluteString ?? "")"
+
+        var value: String {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached { return cached }
+            let identity = compute()
+            cached = identity
+            return identity
+        }
+    }
+
+    private static func downloadSourceIdentity(url: URL?, manifestEntries: [ManifestEntry]?) -> DownloadSourceIdentity {
+        DownloadSourceIdentity {
+            if let manifestEntries = manifestEntries {
+                let urls = manifestEntries
+                    .map { "\($0.file_name ?? "")=\($0.download_url ?? "")" }
+                    .sorted()
+                return "manifest:\(urls.joined(separator: "\n"))"
+            }
+            return "zip:\(url?.absoluteString ?? "")"
+        }
     }
 
     private func recordCompletedDownloadFingerprint(bundleId: String, fingerprint: CompletedDownloadFingerprint) {
@@ -2302,7 +2325,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func coalesceVersionDownload(
         version: String,
         descriptor: VersionDownloadDescriptor,
-        sourceIdentity: String,
+        sourceIdentity: DownloadSourceIdentity,
         work: () throws -> BundleInfo
     ) throws -> (bundle: BundleInfo, coalesced: Bool) {
         let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2316,7 +2339,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.downloadLock.lock()
             if let existing = self.inFlightDownloadsByVersion[key] {
                 let matchesFlight = existing.version == version && existing.descriptor == descriptor
-                let matchesSource = existing.sourceIdentity == sourceIdentity
                 self.downloadLock.unlock()
                 if matchesFlight {
                     self.logger.info("Coalescing concurrent download for version \(key)")
@@ -2331,7 +2353,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         case let .success(bundle):
                             return (bundle, true)
                         case let .failure(error):
-                            if !matchesSource && !retriedAfterDifferentSourceFailure {
+                            if !retriedAfterDifferentSourceFailure && existing.sourceIdentity.value != sourceIdentity.value {
                                 retriedAfterDifferentSourceFailure = true
                                 continue
                             }
