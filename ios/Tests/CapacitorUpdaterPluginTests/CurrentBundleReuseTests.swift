@@ -25,6 +25,24 @@ final class CurrentBundleReuseTests: XCTestCase {
         }
     }
 
+    private final class LowDiskUpdater: CapgoUpdater {
+        var freeSpace: Int64?
+        var estimatedOnMainThread: [Bool] = []
+
+        override func availableDiskSpaceBytes(for path: String) throws -> Int64? {
+            try freeSpace ?? super.availableDiskSpaceBytes(for: path)
+        }
+
+        override func missingFilesDiskEstimate(manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval) -> Int64 {
+            estimatedOnMainThread.append(Thread.isMainThread)
+            return super.missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey, limit: limit)
+        }
+
+        deinit {
+            // SwiftLint required_deinit; no owned resources to release.
+        }
+    }
+
     private let manager = FileManager.default
     private let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("capgo_downloads")
     // Unique content per run, so no other test can have filled the shared delta cache with it.
@@ -36,14 +54,14 @@ final class CurrentBundleReuseTests: XCTestCase {
     private var savedPath: String?
     // swiftlint:disable implicitly_unwrapped_optional
     private var server: LoopbackHTTPServer!
-    private var updater: CapgoUpdater!
+    private var updater: LowDiskUpdater!
     private var current: URL!
     // swiftlint:enable implicitly_unwrapped_optional
 
     override func setUpWithError() throws {
         try super.setUpWithError()
         server = try LoopbackHTTPServer()
-        updater = CapgoUpdater()
+        updater = LowDiskUpdater()
         updater.httpsOnly = false
         updater.timeout = 5
         updater.setLogger(Logger(withTag: "current-bundle", options: Logger.Options(level: .silent)))
@@ -138,6 +156,82 @@ final class CurrentBundleReuseTests: XCTestCase {
         let target = try install(manifest) { try? FileManager.default.removeItem(at: directory) }
 
         for index in 0..<200 { XCTAssertEqual(try read("\(index).js", in: target), salted("same \(index)")) }
+    }
+
+    // MARK: - Low disk space
+
+    /// 600 files count for 118 MiB when all of them are downloads. 110 MiB is above the 100 MiB floor.
+    private let lowSpace: Int64 = 110 * 1024 * 1024
+
+    private func largeManifest(installed: Bool) throws -> [ManifestEntry] {
+        var manifest = try (0..<599).map { try entry("\($0).js", "same \($0)", installed: installed ? "same \($0)" : nil) }
+        manifest.append(try entry("index.html", "new", installed: "old"))
+        return manifest
+    }
+
+    private func assertRefusedForSpace(_ manifest: [ManifestEntry], file: StaticString = #filePath, line: UInt = #line) {
+        let bundles = Set(updater.list(raw: true).map { $0.getId() })
+        XCTAssertThrowsError(try install(manifest), file: file, line: line) { error in
+            guard case CustomError.insufficientDiskSpace = error else {
+                return XCTFail("Expected insufficientDiskSpace, got \(error)", file: file, line: line)
+            }
+        }
+        XCTAssertEqual(requests.names, [], file: file, line: line)
+        XCTAssertEqual(Set(updater.list(raw: true).map { $0.getId() }), bundles, "a refusal leaves no record", file: file, line: line)
+    }
+
+    func testLowDiskSpaceCountsOnlyTheFilesToDownload() throws {
+        updater.freeSpace = lowSpace
+
+        let target = try install(try largeManifest(installed: true))
+
+        XCTAssertEqual(requests.names, ["/index.html"])
+        XCTAssertEqual(try read("index.html", in: target), salted("new"))
+        XCTAssertEqual(try read("598.js", in: target), salted("same 598"))
+    }
+
+    func testLowDiskSpaceStillRefusesANewBundle() throws {
+        updater.freeSpace = lowSpace
+
+        assertRefusedForSpace(try largeManifest(installed: false))
+    }
+
+    func testDiskSpaceFloorAppliesWhenNothingIsMissing() throws {
+        updater.freeSpace = 99 * 1024 * 1024
+
+        assertRefusedForSpace([try entry("a.js", "same", installed: "same")])
+    }
+
+    func testLowDiskSpaceStillRejectsATamperedDownload() throws {
+        updater.freeSpace = lowSpace
+        let manifest = try largeManifest(installed: true)
+        remote["/index.html"] = Data("evil".utf8)
+
+        XCTAssertThrowsError(try install(manifest)) { error in
+            if case CustomError.insufficientDiskSpace = error { XCTFail("The download must start") }
+        }
+        XCTAssertEqual(Set(requests.names), ["/index.html"])
+        XCTAssertFalse(updater.list(raw: true).contains { $0.getVersionName() == "2.0.0" && !$0.isErrorStatus() })
+        for bundle in updater.list(raw: true) where bundle.getVersionName() == "2.0.0" { installed.append(bundle.getId()) }
+        updater.resetIncompleteDownloadRetryCount(version: "2.0.0")
+    }
+
+    func testFilesAreCountedOnlyWhenTheFullEstimateDoesNotFit() throws {
+        let manifest = try largeManifest(installed: true)
+        updater.freeSpace = 120 * 1024 * 1024
+        _ = try install(manifest)
+        XCTAssertEqual(updater.estimatedOnMainThread, [])
+    }
+
+    func testFilesNotCheckedInTimeCountAsDownloads() throws {
+        let manifest = try largeManifest(installed: true)
+
+        XCTAssertEqual(
+            updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 0), CapgoUpdater.manifestDiskEstimate(fileCount: 600)
+        )
+        XCTAssertEqual(
+            updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 60), CapgoUpdater.manifestDiskEstimate(fileCount: 1)
+        )
     }
 
     private func install(_ manifest: [ManifestEntry], onRequest: @escaping () -> Void = {}) throws -> URL {

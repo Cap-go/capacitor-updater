@@ -1680,6 +1680,32 @@ import UIKit
         Int64(max(fileCount * 100 * 1024, 50 * 1024 * 1024))
     }
 
+    /// Longest time spent looking for local files. Files not checked by then count as downloads.
+    static let missingFilesCountLimit: TimeInterval = 5
+
+    /// `manifestDiskEstimate` for the files that must be downloaded, plus the size of the builtin files, which are
+    /// copied. Cached and installed files are hard links. Reads local files: call it off the main thread, without a lock.
+    func missingFilesDiskEstimate(manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval = missingFilesCountLimit) -> Int64 {
+        let deadline = ProcessInfo.processInfo.systemUptime + limit
+        let currentBundle = currentBundleRoot()
+        let builtinFolder = builtinFolderURL()
+        var missing = 0
+        var copiedBytes: Int64 = 0
+        for entry in manifest {
+            autoreleasepool {
+                guard ProcessInfo.processInfo.systemUptime < deadline,
+                      isManifestEntryAvailableLocally(entry: entry, sessionKey: sessionKey, currentBundle: currentBundle) else {
+                    missing += 1
+                    return
+                }
+                let builtinFile = entry.file_name.flatMap { try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: $0) }
+                copiedBytes += Int64((try? builtinFile?.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+        }
+        logger.info("Low disk space: \(missing) of \(manifest.count) files need a download")
+        return Self.manifestDiskEstimate(fileCount: missing) + copiedBytes
+    }
+
     internal func availableDiskSpaceBytes(for path: String) throws -> Int64? {
         let attributes = try FileManager.default.attributesOfFileSystem(forPath: path)
         return attributes[.systemFreeSize] as? Int64
@@ -3210,7 +3236,12 @@ import UIKit
             destFolder = try self.getBundleDirectory(id: id)
 
             // Check disk space before starting manifest download (estimate 100KB per file, minimum 50MB)
-            try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
+            do {
+                try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
+            } catch CustomError.insufficientDiskSpace {
+                // Every file was counted as a download. Refuse only if the files this device really lacks do not fit.
+                try checkDiskSpace(estimatedSize: missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey))
+            }
 
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
             Self.cleanupOldManifestPartials(in: cacheFolder)
