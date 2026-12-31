@@ -238,6 +238,9 @@ public class ColdBootCleanupAndBatchDeleteTest {
             h.createBundle(id, "0.9." + i, BundleStatus.SUCCESS);
             allIds.add(id);
         }
+        h.store.put("obs0000000_failure_settlement", "pending");
+        h.store.put("obs0000000_failure_settlement_count", 2);
+        h.store.put("obs0000000_failure_settlement_detail", "download failed");
 
         h.commitCalls.set(0);
         final Set<String> deleted = h.updater.deleteObsoleteBundles(allIds);
@@ -256,6 +259,9 @@ public class ColdBootCleanupAndBatchDeleteTest {
             assertFalse(new File(root, "versions/" + id).exists());
             assertFalse(h.store.containsKey(id + "_info"));
         }
+        assertFalse(h.store.containsKey("obs0000000_failure_settlement"));
+        assertFalse(h.store.containsKey("obs0000000_failure_settlement_count"));
+        assertFalse("Batch finalization must clear the failure detail", h.store.containsKey("obs0000000_failure_settlement_detail"));
     }
 
     @Test

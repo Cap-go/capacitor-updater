@@ -8317,6 +8317,7 @@ import UIKit
         let currentBundleId = self.getCurrentBundleId()
         var cappedManifestPartialOwners = Set<String>()
         var touchedDefaults = false
+        var pendingFailReports: [String] = []
 
         for info in bundles {
             let id = info.getId()
@@ -8377,12 +8378,17 @@ import UIKit
             }
             self.deleteLock.unlock()
             if shouldReport {
-                self.sendStats(action: "download_fail", versionName: version)
+                pendingFailReports.append(version)
             }
         }
 
+        // Persist the ERROR rows and one-shot report claims before any event leaves the process, so a kill after
+        // a stat is queued cannot resurface the same DOWNLOADING row on the next launch.
         if touchedDefaults {
             UserDefaults.standard.synchronize()
+        }
+        for version in pendingFailReports {
+            self.sendStats(action: "download_fail", versionName: version)
         }
 
         // Single streaming POSIX pass over cacheFolder for all capped interrupted owners (0 passes if none).

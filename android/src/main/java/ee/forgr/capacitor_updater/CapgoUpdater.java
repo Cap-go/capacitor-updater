@@ -6831,6 +6831,7 @@ public class CapgoUpdater {
         if (info == null || info.isDeleted()) {
             prefsEditor.remove(id + FAILURE_SETTLEMENT_SUFFIX);
             prefsEditor.remove(id + FAILURE_COUNT_SUFFIX);
+            prefsEditor.remove(id + FAILURE_DETAIL_SUFFIX);
             prefsEditor.remove(id + RECOVERY_RECEIPT_SUFFIX);
         }
         if (info == null) {
