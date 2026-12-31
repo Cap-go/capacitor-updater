@@ -1,0 +1,257 @@
+// Device drivers for the driverless E2E harness. They only manage the app process
+// (install, launch, background, kill); every assertion goes through the fake server, which
+// the example app reports its state to. No UI automation driver runs on the device.
+import { spawn } from 'node:child_process';
+
+const APP_ID = 'app.capgo.updater';
+const ANDROID_ACTIVITY = `${APP_ID}/.MainActivity`;
+
+function run(command, args, { timeoutMs = 30_000, allowFailure = false, input } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`${command} ${args.join(' ')} timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && !allowFailure) {
+        reject(new Error(`${command} ${args.join(' ')} exited ${code}: ${stderr.trim() || stdout.trim()}`));
+        return;
+      }
+      resolve({ code, stdout, stderr });
+    });
+    if (input !== undefined) {
+      child.stdin.end(input);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Collects the lines a long-running process prints (logcat, the iOS app console) so a test can
+// wait for a log line as a lifecycle barrier instead of sleeping.
+class LogStream {
+  constructor() {
+    this.lines = [];
+    this.children = new Set();
+  }
+
+  attach(command, args) {
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let partial = '';
+    const onData = (chunk) => {
+      partial += chunk.toString();
+      const parts = partial.split(/\r?\n/);
+      partial = parts.pop() ?? '';
+      this.lines.push(...parts);
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.on('close', () => this.children.delete(child));
+    this.children.add(child);
+    return child;
+  }
+
+  count(pattern) {
+    return this.lines.reduce((total, line) => total + (pattern.test(line) ? 1 : 0), 0);
+  }
+
+  stop() {
+    for (const child of this.children) {
+      child.kill('SIGKILL');
+    }
+  }
+}
+
+// Polls a fast local probe until it holds. Used for device readiness, never to repeat a test step.
+async function waitUntil(description, probe, timeoutMs, intervalMs = 250) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await probe()) {
+      return;
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error(`Timed out after ${timeoutMs} ms waiting for ${description}`);
+}
+
+export class AndroidDevice {
+  constructor({ serial = process.env.ANDROID_SERIAL, port }) {
+    this.serial = serial;
+    this.port = port;
+    this.platform = 'android';
+  }
+
+  adb(args, options) {
+    const prefix = this.serial ? ['-s', this.serial] : [];
+    return run('adb', [...prefix, ...args], options);
+  }
+
+  async shell(command, options) {
+    return (await this.adb(['shell', command], options)).stdout.trim();
+  }
+
+  async prepare() {
+    await this.adb(['wait-for-device'], { timeoutMs: 120_000 });
+    // Gate on the services install and launch need instead of retrying them when they fail.
+    await waitUntil(
+      'Android boot to complete',
+      async () => (await this.shell('getprop sys.boot_completed', { allowFailure: true })) === '1',
+      120_000,
+    );
+    await waitUntil(
+      'the package manager to answer',
+      async () => (await this.adb(['shell', 'pm', 'path', 'android'], { allowFailure: true })).stdout.includes('package:'),
+      60_000,
+    );
+    for (const setting of ['window_animation_scale', 'transition_animation_scale', 'animator_duration_scale']) {
+      await this.shell(`settings put global ${setting} 0`, { allowFailure: true });
+    }
+    await this.shell('input keyevent KEYCODE_WAKEUP', { allowFailure: true });
+    await this.shell('wm dismiss-keyguard', { allowFailure: true });
+    await this.adb(['reverse', `tcp:${this.port}`, `tcp:${this.port}`]);
+    await this.adb(['logcat', '-c'], { allowFailure: true });
+    this.logs = new LogStream();
+    this.logs.attach('adb', [...(this.serial ? ['-s', this.serial] : []), 'logcat', '-v', 'time']);
+  }
+
+  async install(apkPath) {
+    await this.adb(['uninstall', APP_ID], { allowFailure: true, timeoutMs: 60_000 });
+    await this.adb(['install', '-r', '-t', '-g', apkPath], { timeoutMs: 120_000 });
+  }
+
+  async launch() {
+    await this.adb(['reverse', `tcp:${this.port}`, `tcp:${this.port}`]);
+    await this.shell(`am start -W -n ${ANDROID_ACTIVITY} --ez isE2E true`, { timeoutMs: 60_000 });
+  }
+
+  async kill() {
+    await this.shell(`am force-stop ${APP_ID}`);
+    await waitUntil('the app process to exit', async () => !(await this.isRunning()), 15_000, 100);
+  }
+
+  async isRunning() {
+    return (await this.shell(`pidof ${APP_ID}`, { allowFailure: true })) !== '';
+  }
+
+  async background() {
+    await this.shell('input keyevent KEYCODE_HOME');
+    await waitUntil(
+      'the app to leave the foreground',
+      async () => !(await this.shell('dumpsys activity activities', { allowFailure: true }))
+        .split('\n')
+        .some((line) => /mResumedActivity|topResumedActivity/.test(line) && line.includes(APP_ID)),
+      15_000,
+      100,
+    );
+  }
+
+  async resume() {
+    await this.launch();
+  }
+
+  async collectLogs(file) {
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(file, `${this.logs?.lines.join('\n') ?? ''}\n`);
+  }
+
+  stop() {
+    this.logs?.stop();
+  }
+}
+
+export class IosDevice {
+  constructor({ udid = process.env.CAPGO_E2E_IOS_UDID ?? 'booted' }) {
+    this.udid = udid;
+    this.platform = 'ios';
+  }
+
+  simctl(args, options) {
+    return run('xcrun', ['simctl', ...args], options);
+  }
+
+  async prepare() {
+    await this.simctl(['bootstatus', this.udid, '-b'], { timeoutMs: 240_000 });
+    this.logs = new LogStream();
+  }
+
+  async install(appPath) {
+    await this.simctl(['terminate', this.udid, APP_ID], { allowFailure: true });
+    await this.simctl(['uninstall', this.udid, APP_ID], { allowFailure: true, timeoutMs: 60_000 });
+    await this.simctl(['install', this.udid, appPath], { timeoutMs: 120_000 });
+  }
+
+  // A new process: its console (a pty, so Swift print is line buffered) feeds the log stream.
+  async launch() {
+    const child = this.logs.attach('xcrun', [
+      'simctl',
+      'launch',
+      '--console-pty',
+      '--terminate-running-process',
+      this.udid,
+      APP_ID,
+    ]);
+    await waitUntil(
+      'the app process to start',
+      async () => child.exitCode === null && (await this.isRunning()),
+      60_000,
+      100,
+    );
+  }
+
+  async isRunning() {
+    const { stdout } = await this.simctl(['spawn', this.udid, 'launchctl', 'list'], { allowFailure: true });
+    return stdout.split('\n').some((line) => line.includes(`UIKitApplication:${APP_ID}`) && !/^-\s/.test(line));
+  }
+
+  async kill() {
+    await this.simctl(['terminate', this.udid, APP_ID], { allowFailure: true });
+    await waitUntil('the app process to exit', async () => !(await this.isRunning()), 15_000, 100);
+  }
+
+  async background() {
+    // Bringing another app to the front sends ours through the real background lifecycle.
+    await this.simctl(['launch', this.udid, 'com.apple.Preferences'], { timeoutMs: 60_000 });
+  }
+
+  // Foregrounds the running process; simctl launch without --terminate-running-process keeps it.
+  async resume() {
+    await this.simctl(['launch', this.udid, APP_ID], { timeoutMs: 60_000 });
+  }
+
+  async collectLogs(file) {
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(file, `${this.logs?.lines.join('\n') ?? ''}\n`);
+  }
+
+  stop() {
+    this.logs?.stop();
+  }
+}
+
+export function createDevice(platform, options) {
+  if (platform === 'android') {
+    return new AndroidDevice(options);
+  }
+  if (platform === 'ios') {
+    return new IosDevice(options);
+  }
+  throw new Error(`Unknown platform: ${platform}`);
+}
+
+export { APP_ID, run, sleep, waitUntil };

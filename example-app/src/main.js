@@ -3327,6 +3327,136 @@ async function handleMaestroDeepLink(rawUrl) {
   }
 }
 
+// Driverless E2E channel (scripts/e2e). The app reports what it renders to the fake server and
+// runs commands the runner queues there, so CI needs no UI automation driver on the device.
+const e2eChannelEnabled = import.meta.env.VITE_CAPGO_MAESTRO_BUILD === 'true';
+const e2eBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+let e2eReportInFlight = false;
+let e2eReportDirty = false;
+let e2eLastReportedText = null;
+
+function e2eEndpoint(pathname) {
+  const baseUrl = getServerBaseUrl();
+  return baseUrl ? `${baseUrl}${pathname}` : null;
+}
+
+function scheduleE2EReport() {
+  if (!e2eChannelEnabled) {
+    return;
+  }
+  e2eReportDirty = true;
+  if (!e2eReportInFlight) {
+    void flushE2EReport();
+  }
+}
+
+async function flushE2EReport() {
+  const url = e2eEndpoint('/api/control/e2e/report');
+  if (!url) {
+    return;
+  }
+  e2eReportInFlight = true;
+  try {
+    while (e2eReportDirty) {
+      e2eReportDirty = false;
+      // Let the current render finish so one report carries the whole update.
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+      const text = document.body?.innerText ?? '';
+      if (text === e2eLastReportedText) {
+        continue;
+      }
+      try {
+        await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain' },
+          body: JSON.stringify({ boot: e2eBootId, text, snapshot: createHarnessSnapshot() }),
+        });
+        e2eLastReportedText = text;
+      } catch {
+        // The server is the only reader; keep the latest state pending until it is reachable.
+        e2eReportDirty = true;
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
+      }
+    }
+  } finally {
+    e2eReportInFlight = false;
+  }
+}
+
+function startE2EReporter() {
+  if (!e2eChannelEnabled || !e2eEndpoint('/')) {
+    return;
+  }
+  new MutationObserver(() => scheduleE2EReport()).observe(document.body, {
+    characterData: true,
+    childList: true,
+    subtree: true,
+  });
+  // A resumed WebView may not mutate the DOM, so announce visibility changes too.
+  document.addEventListener('visibilitychange', () => {
+    e2eLastReportedText = null;
+    scheduleE2EReport();
+  });
+  scheduleE2EReport();
+}
+
+async function waitForIdleHarness() {
+  while (actionInProgress || sequenceInProgress || smokeSequencePromise) {
+    await new Promise((resolve) => window.setTimeout(resolve, 50));
+  }
+}
+
+async function executeE2ECommand(command) {
+  await waitForIdleHarness();
+  if (command.kind === 'action') {
+    const action = getActionById(command.value);
+    if (action.showWhen && !action.showWhen()) {
+      elements.output.textContent = `${action.label} is not available in this configuration.`;
+      return;
+    }
+    const values = Object.fromEntries((action.inputs || []).map((input) => [input.name, input.value || '']));
+    await runAction(action, values);
+    return;
+  }
+  if (command.kind === 'run' && command.value === 'smoke-sequence') {
+    await runSmokeSequence();
+    return;
+  }
+  if (command.kind === 'run' && command.value === 'refresh-state') {
+    await refreshState();
+    return;
+  }
+  throw new Error(`Unknown E2E command ${command.kind}:${command.value}`);
+}
+
+async function runE2ECommandLoop() {
+  const commandUrl = e2eEndpoint(`/api/control/e2e/command?boot=${encodeURIComponent(e2eBootId)}`);
+  if (!e2eChannelEnabled || !commandUrl) {
+    return;
+  }
+  for (;;) {
+    let command = null;
+    try {
+      const response = await fetch(commandUrl, { cache: 'no-store' });
+      if (response.status === 200) {
+        command = await response.json();
+      }
+    } catch {
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+      continue;
+    }
+    if (!command) {
+      continue;
+    }
+    await fetch(e2eEndpoint(`/api/control/e2e/ack?id=${command.id}`), { method: 'POST' }).catch(() => {});
+    try {
+      await executeE2ECommand(command);
+    } catch (error) {
+      console.error(`E2E command ${command.kind}:${command.value} failed`, error);
+    }
+  }
+}
+
 async function attachMaestroDeepLinks() {
   if (import.meta.env.VITE_CAPGO_MAESTRO_BUILD !== 'true' || !Capacitor.isPluginAvailable('App')) {
     return;
@@ -3612,6 +3742,7 @@ async function bootstrap() {
   }
 
   await attachMaestroDeepLinks();
+  void runE2ECommandLoop();
 }
 
 bindActionButton(elements.refreshButton, () => {
@@ -3639,4 +3770,5 @@ bindActionButton(elements.quickRunSmokeSequenceButton, () => {
   });
 });
 
+startE2EReporter();
 void bootstrap();

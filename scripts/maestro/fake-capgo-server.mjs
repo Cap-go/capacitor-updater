@@ -956,12 +956,146 @@ async function handleChannel(request, requestUrl, method) {
   return null;
 }
 
+// Driverless E2E channel. The example app (VITE_CAPGO_MAESTRO_BUILD) posts its rendered state here
+// and long-polls for commands, so the runner drives it with no UI automation driver on the device.
+// One app runs against one server, so this state is global and reset by the runner per scenario.
+const e2eLeaseMs = 3000;
+const e2eCommandWaitMs = 20000;
+const e2eChannel = {
+  report: { seq: 0, boot: null, text: '', snapshot: null, receivedAtMs: 0 },
+  boots: [],
+  commands: [],
+  nextCommandId: 1,
+  waiters: new Set(),
+};
+
+function notifyE2EWaiters() {
+  for (const waiter of e2eChannel.waiters) {
+    waiter();
+  }
+}
+
+function resetE2EChannel() {
+  e2eChannel.report = { seq: 0, boot: null, text: '', snapshot: null, receivedAtMs: 0 };
+  e2eChannel.boots = [];
+  e2eChannel.commands = [];
+  notifyE2EWaiters();
+}
+
+function takeE2ECommand(boot) {
+  const now = Date.now();
+  const command = e2eChannel.commands.find(
+    (entry) => entry.state === 'pending' || (entry.state === 'leased' && now - entry.leasedAtMs > e2eLeaseMs),
+  );
+  if (!command) {
+    return null;
+  }
+  command.state = 'leased';
+  command.leasedAtMs = now;
+  command.boot = boot;
+  return command;
+}
+
+async function handleE2ERoute(request, requestUrl, method, pathname) {
+  if (method === 'POST' && pathname === '/api/control/e2e/reset') {
+    resetE2EChannel();
+    return jsonResponse({ ok: true });
+  }
+
+  if (method === 'POST' && pathname === '/api/control/e2e/report') {
+    const payload = JSON.parse((await request.text()) || '{}');
+    if (payload.boot && !e2eChannel.boots.includes(payload.boot)) {
+      e2eChannel.boots.push(payload.boot);
+    }
+    e2eChannel.report = {
+      seq: e2eChannel.report.seq + 1,
+      boot: payload.boot ?? null,
+      text: String(payload.text ?? ''),
+      snapshot: payload.snapshot ?? null,
+      receivedAtMs: Date.now(),
+    };
+    notifyE2EWaiters();
+    return new Response(null, { headers: baseHeaders, status: 204 });
+  }
+
+  if (method === 'GET' && pathname === '/api/control/e2e/report') {
+    return jsonResponse({ ...e2eChannel.report, boots: e2eChannel.boots });
+  }
+
+  if (method === 'POST' && pathname === '/api/control/e2e/command') {
+    const payload = JSON.parse((await request.text()) || '{}');
+    const command = {
+      id: e2eChannel.nextCommandId,
+      kind: String(payload.kind ?? ''),
+      value: String(payload.value ?? ''),
+      state: 'pending',
+      leasedAtMs: 0,
+      boot: null,
+    };
+    e2eChannel.nextCommandId += 1;
+    e2eChannel.commands.push(command);
+    notifyE2EWaiters();
+    return jsonResponse({ id: command.id });
+  }
+
+  if (method === 'GET' && pathname === '/api/control/e2e/command') {
+    const boot = requestUrl.searchParams.get('boot') ?? '';
+    let command = takeE2ECommand(boot);
+    if (!command) {
+      await new Promise((resolve) => {
+        const waiter = () => {
+          if (e2eChannel.commands.some((entry) => entry.state === 'pending')) {
+            done();
+          }
+        };
+        const timer = setTimeout(done, e2eCommandWaitMs);
+        function done() {
+          clearTimeout(timer);
+          e2eChannel.waiters.delete(waiter);
+          resolve();
+        }
+        e2eChannel.waiters.add(waiter);
+      });
+      command = takeE2ECommand(boot);
+    }
+    if (!command) {
+      return new Response(null, { headers: baseHeaders, status: 204 });
+    }
+    return jsonResponse({ id: command.id, kind: command.kind, value: command.value });
+  }
+
+  if (method === 'POST' && pathname === '/api/control/e2e/ack') {
+    const id = Number(requestUrl.searchParams.get('id'));
+    const command = e2eChannel.commands.find((entry) => entry.id === id);
+    if (command) {
+      command.state = 'acked';
+      notifyE2EWaiters();
+    }
+    return new Response(null, { headers: baseHeaders, status: 204 });
+  }
+
+  if (method === 'GET' && pathname === '/api/control/e2e/command-state') {
+    const id = Number(requestUrl.searchParams.get('id'));
+    const command = e2eChannel.commands.find((entry) => entry.id === id);
+    return jsonResponse({ id, state: command?.state ?? 'unknown' });
+  }
+
+  return null;
+}
+
 async function handleExactRoute(request, requestUrl, method, pathname) {
   if (method === 'OPTIONS') {
     return new Response(null, {
       headers: baseHeaders,
       status: 204,
     });
+  }
+
+  if (pathname.startsWith('/api/control/e2e/')) {
+    const e2eResponse = await handleE2ERoute(request, requestUrl, method, pathname);
+    if (e2eResponse) {
+      return e2eResponse;
+    }
   }
 
   const routeKey = `${method} ${pathname}`;

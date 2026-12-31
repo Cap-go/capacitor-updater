@@ -1,0 +1,128 @@
+name: E2E dev (temporary)
+
+on:
+  push:
+    branches: [ci/fast-reliable-maestro]
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-dev-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: 1.4.2
+  CAPGO_MAESTRO_DEVICE_BASE_URL: http://127.0.0.1:3192
+
+permissions:
+  contents: read
+
+jobs:
+  e2e_android:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    name: e2e android / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: live
+            apps: deferred always at-install on-launch
+            scenarios: deferred always at-install on-launch
+          - shard: manual
+            apps: manual-zip manual-manifest manual-zip-config-guards manual-zip-no-persist
+            scenarios: manual-zip manual-manifest manual-zip-config-guards smoke-manual-zip smoke-manual-zip-no-persist smoke-manual-zip-config-guards
+          - shard: edge
+            apps: edge-deferred edge-direct
+            scenarios: edge-network-drop edge-kill-download edge-corrupt-bundle edge-offline-check edge-direct-network-drop
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Restore emulator system image
+        uses: actions/cache@v6
+        with:
+          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
+          key: android-system-image-30-default-x86_64-v1
+      - name: Start emulator in background
+        run: bash scripts/e2e/android-start-emulator.sh
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
+          dependency-cache-path: |
+            node_modules
+            example-app/node_modules
+          install-example: 'true'
+      - name: Setup Java and Gradle dependency cache
+        uses: ./.github/actions/setup-android-gradle
+      - name: Build OTA bundles
+        run: bun scripts/maestro/build-bundles.mjs all
+      - name: Build apps (${{ matrix.apps }})
+        run: bun scripts/e2e/build-apps.mjs android "$RUNNER_TEMP/e2e-apps" ${{ matrix.apps }}
+      - name: Run E2E scenarios
+        run: node scripts/e2e/run.mjs --platform android --apps "$RUNNER_TEMP/e2e-apps" --results e2e-results ${{ matrix.scenarios }}
+      - name: Upload results
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-android-${{ matrix.shard }}
+          path: |
+            e2e-results
+            ${{ runner.temp }}/emulator.log
+
+  e2e_ios:
+    timeout-minutes: 10
+    runs-on: macos-latest
+    name: e2e ios / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: live
+            apps: always on-launch manual-zip
+            scenarios: always on-launch smoke-manual-zip manual-zip
+          - shard: edge
+            apps: edge-deferred edge-direct
+            scenarios: edge-network-drop edge-kill-download edge-corrupt-bundle edge-offline-check edge-direct-network-drop
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Start booting a simulator
+        run: echo "CAPGO_E2E_IOS_UDID=$(bash scripts/e2e/ios-boot-simulator.sh)" >> "$GITHUB_ENV"
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
+          dependency-cache-path: |
+            node_modules
+            example-app/node_modules
+          install-example: 'true'
+      - name: Cache SwiftPM and DerivedData
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            .e2e-ios-derived
+          key: ${{ runner.os }}-e2e-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-ios-
+      - name: Build OTA bundles
+        run: bun scripts/maestro/build-bundles.mjs all
+      - name: Build apps (${{ matrix.apps }})
+        run: bun scripts/e2e/build-apps.mjs ios "$RUNNER_TEMP/e2e-apps" ${{ matrix.apps }}
+      - name: Run E2E scenarios
+        run: node scripts/e2e/run.mjs --platform ios --apps "$RUNNER_TEMP/e2e-apps" --results e2e-results ${{ matrix.scenarios }}
+      - name: Upload results
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-ios-${{ matrix.shard }}
+          path: e2e-results
