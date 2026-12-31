@@ -1907,7 +1907,10 @@ final class UpdateLifecycleTests: XCTestCase {
             }
         }
         wait(for: [allDone], timeout: 10.0)
+        // Under the lock: after a timed out wait, updates can still be running.
+        plugin.defaultChannelStateLock.lock()
         updater.onChannelApply = nil
+        plugin.defaultChannelStateLock.unlock()
 
         let finalMemory = updater.defaultChannel
         let finalDefaults = UserDefaults.standard.string(forKey: defaultChannelKey)
