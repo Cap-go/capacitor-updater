@@ -98,7 +98,7 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
     func testExtractRegularFilesHandlesCaseCollisionsUnicodeAndCombiningMarkTraversal() throws {
         let base = root.appendingPathComponent("bundles")
         let updater = CapgoUpdater()
-        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
+        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .error)))
 
         // Case-insensitive collision with Straße / STRASSE falls back to ordered extraction (last wins)
         var writer = TestZipWriter()
@@ -111,6 +111,7 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         try writer.write(to: unicodeZip)
         try updater.saveDownloaded(sourceZip: unicodeZip, id: "strasse", base: base, notify: false)
         XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("strasse/STRASSE.js")), Data("second".utf8))
+        XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("strasse/assets/31.js")), Data([31]))
 
         // Combining-mark traversal right after `/` MUST be rejected even in >= 32-entry archives
         var evilWriter = TestZipWriter()

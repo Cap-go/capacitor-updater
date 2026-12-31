@@ -2307,20 +2307,8 @@ import UIKit
                 try fileManager.removeItem(at: destPath)
             }
 
-            guard fileManager.createFile(atPath: destPath.path, contents: nil) else {
-                throw CustomError.cannotUnzip
-            }
-
-            let fileHandle = try FileHandle(forWritingTo: destPath)
-            defer {
-                try? fileHandle.close()
-            }
-
-            try archive.extract(entry, bufferSize: bufferSize, scratch: scratch) { data in
-                if !data.isEmpty {
-                    try fileHandle.write(contentsOf: data)
-                }
-            }
+            // Keep the descriptor from exclusive creation through the last write, including on collision fallback.
+            try extractRegularFile(archive, entry: entry, target: destPath, bufferSize: bufferSize, scratch: scratch)
         case .symlink:
             let linkData = try archive.readSmallEntry(
                 entry,
@@ -2382,6 +2370,7 @@ import UIKit
             self.sendStats(action: "unzip_fail")
             throw CustomError.cannotUnzip
         } catch {
+            logger.error("Unzip failed: cannot read archive directory (\(error))")
             self.sendStats(action: "unzip_fail")
             throw CustomError.cannotUnzip
         }
@@ -2413,11 +2402,21 @@ import UIKit
         return (archive, totalUncompressedBytes)
     }
 
-    private static func extractRegularFile(_ archive: ZipArchiveReader, entry: ZipEntry, target: URL, bufferSize: Int) throws {
+    private func extractRegularFile(
+        _ archive: ZipArchiveReader,
+        entry: ZipEntry,
+        target: URL,
+        bufferSize: Int,
+        scratch: ZipArchiveReader.ExtractionScratch? = nil
+    ) throws {
         let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-        guard descriptor >= 0 else { throw CustomError.cannotUnzip }
+        guard descriptor >= 0 else {
+            let code = errno
+            logger.error("Unzip failed: cannot create regular file (errno \(code))")
+            throw CustomError.cannotUnzip
+        }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        try archive.extract(entry, bufferSize: bufferSize) { try output.write(contentsOf: $0) }
+        try archive.extract(entry, bufferSize: bufferSize, scratch: scratch) { try output.write(contentsOf: $0) }
         try output.close()
     }
 
