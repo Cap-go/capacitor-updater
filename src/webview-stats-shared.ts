@@ -119,7 +119,10 @@ export function asStack(value: unknown): string {
   }
 }
 
-export function installErrorCaptureListeners(win: CapStatsWindow, emit: (payload: ReporterPayload) => void): void {
+export function installErrorCaptureListeners(
+  win: CapStatsWindow,
+  emit: (payload: ReporterPayload, readStack?: () => string) => void,
+): void {
   win.addEventListener(
     'error',
     (event: Event) => {
@@ -134,14 +137,16 @@ export function installErrorCaptureListeners(win: CapStatsWindow, emit: (payload
         });
         return;
       }
-      emit({
-        type: 'javascript_error',
-        message: asString(errorEvent?.message || errorEvent?.error),
-        source: asString(errorEvent?.filename),
-        line: asString(errorEvent?.lineno),
-        column: asString(errorEvent?.colno),
-        stack: asStack(errorEvent?.error),
-      });
+      emit(
+        {
+          type: 'javascript_error',
+          message: asString(errorEvent?.message || errorEvent?.error),
+          source: asString(errorEvent?.filename),
+          line: asString(errorEvent?.lineno),
+          column: asString(errorEvent?.colno),
+        },
+        () => asStack(errorEvent?.error),
+      );
     },
     true,
   );
@@ -150,11 +155,13 @@ export function installErrorCaptureListeners(win: CapStatsWindow, emit: (payload
     'unhandledrejection',
     (event: Event) => {
       const reason = (event as PromiseRejectionEvent)?.reason;
-      emit({
-        type: 'unhandled_rejection',
-        message: asString(reason),
-        stack: asStack(reason),
-      });
+      emit(
+        {
+          type: 'unhandled_rejection',
+          message: asString(reason),
+        },
+        () => asStack(reason),
+      );
     },
     true,
   );

@@ -87,16 +87,23 @@ export function installWebViewStartupBootstrap(): void {
     setTimeout(scheduleFlush, FLUSH_RETRY_MS);
   };
 
-  const record = (payload: ReporterPayload): void => {
+  const canRecord = (key: string): boolean =>
+    !sentSeen[key] && !queuedSeen[key] && getReportsSentCount(win) + queue.length < MAX_REPORTS;
+
+  const record = (payload: ReporterPayload, readStack?: () => string): void => {
     if (win.__capgoWebViewErrorReporterInstalled) {
       return;
     }
     const key = getReportDedupeKey(payload);
-    if (sentSeen[key] || queuedSeen[key]) {
+    if (!canRecord(key)) {
       return;
     }
-    if (getReportsSentCount(win) + queue.length >= MAX_REPORTS) {
-      return;
+    if (readStack) {
+      payload.stack = readStack();
+      // A stack getter can trigger another report or hand off to the full reporter.
+      if (win.__capgoWebViewErrorReporterInstalled || !canRecord(key)) {
+        return;
+      }
     }
     queuedSeen[key] = true;
     payload.href = payload.href || win.location?.href || '';
