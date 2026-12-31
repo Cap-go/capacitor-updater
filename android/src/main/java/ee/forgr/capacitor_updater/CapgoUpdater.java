@@ -893,8 +893,16 @@ public class CapgoUpdater {
         FailedActivationRetryPolicy.Instant now();
     }
 
-    RetryClock retryClock = () ->
-        new FailedActivationRetryPolicy.Instant(System.currentTimeMillis(), SystemClock.elapsedRealtime(), this.bootId());
+    RetryClock retryClock = () -> new FailedActivationRetryPolicy.Instant(System.currentTimeMillis(), monotonicMs(), this.bootId());
+
+    private static long monotonicMs() {
+        try {
+            return SystemClock.elapsedRealtime();
+        } catch (final RuntimeException e) {
+            // Plain JVM unit tests have no SystemClock; the boot id is null there too.
+            return System.nanoTime() / 1_000_000L;
+        }
+    }
 
     private String bootId() {
         final Context context = this.context();
