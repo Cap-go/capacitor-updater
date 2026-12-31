@@ -1,5 +1,6 @@
 package ee.forgr.capacitor_updater;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -21,6 +22,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -193,11 +195,58 @@ public class BuiltinHashesTest {
         final String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
         final String table = tableJson("index.html", hash, content.length);
         final AssetManager assets = assetsWithTable(table, "public/index.html", content);
+        when(assets.open("public/index.html")).thenReturn(
+            new ByteArrayInputStream(content) {
+                @Override
+                public int read(byte[] buffer, int offset, int length) {
+                    assertEquals(8192, buffer.length);
+                    return super.read(buffer, offset, length);
+                }
+            }
+        );
         final File dest = File.createTempFile("capgo-builtin-test-", ".dat");
         dest.deleteOnExit();
         assertTrue(DownloadService.tryCopyBuiltinAsset(assets, "index.html", dest, hash));
         assertTrue(dest.exists());
         assertEquals(hash, CryptoCipher.calcChecksum(dest));
+    }
+
+    @Test
+    public void bufferHintsStayBoundedWithoutNarrowingLargeLengths() {
+        assertEquals(256 * 1024, CryptoCipher.ioBufferBytes(-1));
+        assertEquals(8192, CryptoCipher.ioBufferBytes(0));
+        assertEquals(8192, CryptoCipher.ioBufferBytes(2048));
+        assertEquals(12000, CryptoCipher.ioBufferBytes(12000));
+        assertEquals(256 * 1024, CryptoCipher.ioBufferBytes(Long.MAX_VALUE));
+    }
+
+    @Test
+    public void staleSizeHintsNeverLimitCopyOrChecksum() throws Exception {
+        final byte[] content = new byte[256 * 1024 + 17];
+        content[content.length - 1] = 42;
+        final File dest = File.createTempFile("capgo-size-", ".dat");
+        dest.deleteOnExit();
+        final String expected = CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(content));
+        for (long hint : new long[] { 1, Long.MAX_VALUE }) {
+            final ByteArrayInputStream input = new ByteArrayInputStream(content) {
+                @Override
+                public int available() {
+                    throw new AssertionError("Arbitrary streams need no length probe");
+                }
+            };
+            assertTrue(DownloadService.copyStreamUnchecked(input, dest, null, hint));
+            assertArrayEquals(content, Files.readAllBytes(dest.toPath()));
+            final File stale = new File(dest.getPath()) {
+                @Override
+                public long length() {
+                    return hint;
+                }
+            };
+            assertEquals(expected, CryptoCipher.calcChecksumOrThrow(stale));
+            assertEquals(expected, CryptoCipher.calcChecksum(stale));
+            input.reset();
+            assertEquals(expected, CryptoCipher.calcChecksumOrThrow(input));
+        }
     }
 
     @Test
