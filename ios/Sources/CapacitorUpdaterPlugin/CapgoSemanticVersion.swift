@@ -146,7 +146,11 @@ private extension CapgoSemanticVersion {
         var patch: UInt64 = 0
 
         subscript(component: Int) -> UInt64 {
-            get { component == 0 ? major : (component == 1 ? minor : patch) }
+            get {
+                if component == 0 { return major }
+                if component == 1 { return minor }
+                return patch
+            }
             set {
                 if component == 0 {
                     major = newValue
