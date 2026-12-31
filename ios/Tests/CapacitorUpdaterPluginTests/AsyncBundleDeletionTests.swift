@@ -464,6 +464,82 @@ extension AsyncBundleDeletionTests {
         XCTAssertFalse(fileManager.fileExists(atPath: appRoot.appendingPathComponent(CapgoUpdater.trashOwnerMarkerName).path))
     }
 
+    func testEmptyPreexistingTrashNamedDirectoryIsNotAdopted() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+        let noCloudDir = updater.bundleTrashParentDirectory()
+        let appRoot = noCloudDir.appendingPathComponent(CapgoUpdater.trashDirectoryName, isDirectory: true)
+        try? fileManager.removeItem(at: appRoot)
+        try fileManager.createDirectory(at: appRoot, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: appRoot) }
+        // Empty now, but an app could populate it later: it must never become sweepable updater trash.
+        XCTAssertNil(CapgoUpdater.ownedTrashRoot(in: noCloudDir, createIfNeeded: true))
+
+        let id = uniqueBundleId()
+        let bundleDir = try createBundle(updater, id: id, fileCount: 3)
+        XCTAssertTrue(updater.delete(id: id))
+        XCTAssertFalse(fileManager.fileExists(atPath: bundleDir.path))
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        let appChild = appRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fileManager.createDirectory(at: appChild, withIntermediateDirectories: true)
+        updater.cleanupOrphanedTempFolders(threadToCheck: nil)
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        XCTAssertTrue(fileManager.fileExists(atPath: appChild.path))
+        XCTAssertFalse(fileManager.fileExists(atPath: appRoot.appendingPathComponent(CapgoUpdater.trashOwnerMarkerName).path))
+    }
+
+    func testNoUnlinkRunsBeforeBackgroundAssertionIsAcquired() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+        let beginEntered = DispatchSemaphore(value: 0)
+        let allowBegin = DispatchSemaphore(value: 0)
+        let unlinkStarted = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var beginCount = 0
+        CapgoUpdater.asyncDeleteBackgroundTaskBegin = { _, _ in
+            lock.lock()
+            beginCount += 1
+            let current = beginCount
+            lock.unlock()
+            if current == 1 {
+                beginEntered.signal()
+                _ = allowBegin.wait(timeout: .now() + 10)
+            }
+            return UIBackgroundTaskIdentifier(rawValue: current)
+        }
+        CapgoUpdater.asyncDeleteBackgroundTaskEnd = { _ in }
+        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = { _ in unlinkStarted.signal() }
+
+        let id1 = uniqueBundleId()
+        let id2 = uniqueBundleId()
+        _ = try createBundle(updater, id: id1, fileCount: 3)
+        _ = try createBundle(updater, id: id2, fileCount: 3)
+        let done = DispatchGroup()
+        done.enter()
+        DispatchQueue.global().async {
+            _ = updater.delete(id: id1)
+            done.leave()
+        }
+        XCTAssertEqual(beginEntered.wait(timeout: .now() + 5), .success)
+        let trashParent = updater.bundleTrashParentDirectory()
+        done.enter()
+        DispatchQueue.global().async {
+            // Exercises the cache/orphan entry point, which does not share the bundle-delete lock.
+            let scratch = trashParent.appendingPathComponent("capgo-gate-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+            try? updater.removeDirectoryAsync(scratch)
+            done.leave()
+        }
+        // While the first assertion is still being acquired, no unlink worker may start.
+        XCTAssertEqual(unlinkStarted.wait(timeout: .now() + 0.5), .timedOut)
+        allowBegin.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        lock.lock()
+        XCTAssertGreaterThanOrEqual(beginCount, 1)
+        lock.unlock()
+    }
+
     func testUpdaterTrashFolderNameRequiresUUID() {
         XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(UUID().uuidString))
         XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(UUID().uuidString.lowercased()))

@@ -604,6 +604,71 @@ public class AsyncBundleDeletionTest {
     }
 
     @Test
+    public void highlyCompressibleZipRetriesAfterDrainWhenFreeSpaceCapWasStale() throws Exception {
+        final File docs = temporary.newFolder("docs-zip-retry");
+        final AtomicBoolean freed = new AtomicBoolean(false);
+        final File spyDocs = spy(docs);
+        // Not "low" by the compressed-size heuristic (>= MIN_ZIP_FREE_BYTES), yet below the expanded size.
+        doAnswer((inv) -> freed.get() ? DownloadService.MIN_ZIP_FREE_BYTES * 3L : DownloadService.MIN_ZIP_FREE_BYTES)
+            .when(spyDocs)
+            .getUsableSpace();
+
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final String id = "bundleZR01";
+        populateBundle(updater, id, 5);
+
+        final CountDownLatch unlinkStarted = new CountDownLatch(1);
+        final CountDownLatch allowUnlink = new CountDownLatch(1);
+        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
+            unlinkStarted.countDown();
+            try {
+                assertTrue(allowUnlink.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            freed.set(true);
+        };
+
+        final File zip = new File(temporary.getRoot(), "compressible.zip");
+        final int entries = 32;
+        final int entryBytes = (int) (DownloadService.MIN_ZIP_FREE_BYTES / entries) + 64 * 1024;
+        final byte[] zeros = new byte[entryBytes];
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new java.io.FileOutputStream(zip))) {
+            for (int i = 0; i < entries; i++) {
+                zos.putNextEntry(new java.util.zip.ZipEntry("dist/chunk_" + i + ".bin"));
+                zos.write(zeros);
+                zos.closeEntry();
+            }
+        }
+        assertTrue(zip.length() * 4L < DownloadService.MIN_ZIP_FREE_BYTES);
+
+        try {
+            assertTrue(updater.delete(id, true, false));
+            assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
+            final Thread releaser = new Thread(() -> {
+                try {
+                    Thread.sleep(60L);
+                } catch (InterruptedException ignored) {}
+                allowUnlink.countDown();
+            });
+            releaser.start();
+            final File extracted = updater.unzip("u-retry", zip, "capgo_unzip_retry", 64 * 1024, () -> false);
+            releaser.join(5_000L);
+            assertTrue("The stale free-space cap must be retried after draining pending trash", freed.get());
+            assertEquals(entries, new File(extracted, "dist").list().length);
+            assertFalse(CapgoUpdater.hasPendingBundleDeletions());
+        } finally {
+            allowUnlink.countDown();
+        }
+    }
+
+    @Test
+    public void zipSizeLimitFailureIsDetectedThroughWrappedCauses() throws Exception {
+        assertTrue(CapgoUpdater.isZipSizeLimitFailure(new java.io.IOException("wrapped", new CapgoUpdater.ZipSizeLimitException(1L))));
+        assertFalse(CapgoUpdater.isZipSizeLimitFailure(new java.io.IOException("other")));
+    }
+
+    @Test
     public void drainReservationIsPublishedBeforeRenameAndReleasedOnFailure() throws Exception {
         final File docs = temporary.newFolder("docs-reserve");
         final CapgoUpdater updater = makeUpdater(docs, null, new ConcurrentHashMap<>());
@@ -656,6 +721,28 @@ public class AsyncBundleDeletionTest {
             "The updater must not mark an app directory as its own",
             new File(appRoot, CapgoUpdater.TRASH_OWNER_MARKER_NAME).exists()
         );
+    }
+
+    @Test
+    public void emptyPreexistingTrashNamedDirectoryIsNotAdopted() throws Exception {
+        final File docs = temporary.newFolder("docs-empty-unowned");
+        final File cache = temporary.newFolder("cache-empty-unowned");
+        final File appRoot = new File(docs, CapgoUpdater.TRASH_DIRECTORY_NAME);
+        assertTrue(appRoot.mkdirs());
+        // Empty now, but the app may populate it later: it must never become sweepable updater trash.
+        assertNull(CapgoUpdater.ownedTrashRoot(docs, true));
+
+        final CapgoUpdater updater = makeUpdater(docs, cache, new ConcurrentHashMap<>());
+        final File bundleDir = populateBundle(updater, "bundleE001", 3);
+        assertTrue(updater.delete("bundleE001", true, false));
+        assertFalse(bundleDir.exists());
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+        final File appChild = new File(appRoot, java.util.UUID.randomUUID().toString());
+        assertTrue(appChild.mkdirs());
+        updater.cleanupOrphanedTempFolders(null);
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+        assertTrue(appChild.exists());
+        assertFalse(new File(appRoot, CapgoUpdater.TRASH_OWNER_MARKER_NAME).exists());
     }
 
     @Test

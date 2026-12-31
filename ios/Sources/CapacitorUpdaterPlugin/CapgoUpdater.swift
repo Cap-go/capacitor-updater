@@ -35,6 +35,9 @@ import UIKit
     }()
     private static let asyncDeleteGroup = DispatchGroup()
     private static let asyncDeleteLock = NSLock()
+    /// Serializes reservation transitions with background-assertion acquisition/release, so no reservation can
+    /// observe an active count before the assertion for that count is held.
+    private static let asyncDeleteAssertionGate = NSLock()
     private static var inFlightTrashPaths = Set<String>()
     private static var pendingAsyncDeleteCount = 0
     private static var asyncDeleteActiveEpoch: UInt64 = 0
@@ -6368,33 +6371,30 @@ import UIKit
     internal static let trashOwnerMarkerName = ".capgo_trash_owner"
 
     /// Returns the updater-owned trash root in `parent`, creating it (with its owner marker) when allowed.
-    /// A pre-existing directory without the marker is adopted only when empty (no app data can be lost);
-    /// symlinks, files and non-empty unowned directories are refused.
+    /// Only a directory this call created (atomic `mkdir`) is ever marked; a pre-existing directory without the
+    /// marker is never adopted, even when empty, because an app may populate it later. A crash between `mkdir`
+    /// and the marker write leaves an unmarked root that keeps deletion on the synchronous path (safe).
     internal static func ownedTrashRoot(in parent: URL, createIfNeeded: Bool) -> URL? {
         let root = parent.appendingPathComponent(trashDirectoryName, isDirectory: true)
         let marker = root.appendingPathComponent(trashOwnerMarkerName, isDirectory: false)
         var info = stat()
         if Darwin.lstat(root.path, &info) != 0 {
-            guard createIfNeeded, errno == ENOENT else {
+            guard createIfNeeded, errno == ENOENT, Darwin.mkdir(root.path, 0o700) == 0 else {
                 return nil
             }
-            if Darwin.mkdir(root.path, 0o700) != 0 && errno != EEXIST {
+            // O_EXCL: the marker is only written into the directory this call just created.
+            let fd = Darwin.open(marker.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
                 return nil
             }
-            guard Darwin.lstat(root.path, &info) == 0 else {
-                return nil
-            }
+            Darwin.close(fd)
+            return root
         }
         guard (info.st_mode & S_IFMT) == S_IFDIR else {
             return nil
         }
         var markerInfo = stat()
-        if Darwin.lstat(marker.path, &markerInfo) == 0 {
-            return (markerInfo.st_mode & S_IFMT) == S_IFREG ? root : nil
-        }
-        guard createIfNeeded,
-              let contents = try? FileManager.default.contentsOfDirectory(atPath: root.path), contents.isEmpty,
-              FileManager.default.createFile(atPath: marker.path, contents: Data()) else {
+        guard Darwin.lstat(marker.path, &markerInfo) == 0, (markerInfo.st_mode & S_IFMT) == S_IFREG else {
             return nil
         }
         return root
@@ -6555,6 +6555,8 @@ import UIKit
 
     /// Counts a pending async delete (and enters the drain group) before the rename that moves blocks into trash.
     private static func reserveAsyncDelete() {
+        asyncDeleteAssertionGate.lock()
+        defer { asyncDeleteAssertionGate.unlock() }
         asyncDeleteLock.lock()
         let becameActive = pendingAsyncDeleteCount == 0
         if becameActive {
@@ -6579,6 +6581,11 @@ import UIKit
     /// Single exit for a reservation (worker teardown or failed rename): every transition to idle releases the
     /// background assertion before the drain group can complete; follow-up work re-acquires it.
     private static func finishAsyncDeleteSlot(trashKey: String) {
+        asyncDeleteAssertionGate.lock()
+        defer {
+            asyncDeleteAssertionGate.unlock()
+            asyncDeleteGroup.leave()
+        }
         asyncDeleteLock.lock()
         inFlightTrashPaths.remove(trashKey)
         pendingAsyncDeleteCount -= 1
@@ -6597,7 +6604,6 @@ import UIKit
                 beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: currentEpoch)
             }
         }
-        asyncDeleteGroup.leave()
     }
 
     private func scheduleAsyncTrashUnlink(trashURL: URL, trashName: String, trashKey: String) {

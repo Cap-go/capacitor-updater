@@ -140,41 +140,30 @@ public class CapgoUpdater {
 
     /**
      * Returns the updater-owned trash root in {@code parent}, creating it (with its owner marker) when allowed.
-     * A pre-existing directory without the marker is adopted only when empty, so no app data can be lost;
-     * symlinks, files and non-empty unowned directories are refused.
+     * Only a directory this call created ({@link File#mkdir()} is atomic) is ever marked; a pre-existing directory
+     * without the marker is never adopted, even when empty, because the app may populate it later. A crash between
+     * mkdir and the marker write leaves an unmarked root that keeps deletion on the synchronous path (safe).
      */
     static File ownedTrashRoot(final File parent, final boolean createIfNeeded) {
         if (parent == null) {
             return null;
         }
         final File root = new File(parent, TRASH_DIRECTORY_NAME);
+        final File marker = new File(root, TRASH_OWNER_MARKER_NAME);
         if (!root.exists() && !isSymbolicLinkEntry(root)) {
-            if (!createIfNeeded) {
+            if (!createIfNeeded || !root.mkdir()) {
                 return null;
             }
-            if (!root.mkdir() && !root.isDirectory()) {
+            try {
+                return marker.createNewFile() ? root : null;
+            } catch (IOException e) {
                 return null;
             }
         }
         if (isSymbolicLinkEntry(root) || !root.isDirectory()) {
             return null;
         }
-        final File marker = new File(root, TRASH_OWNER_MARKER_NAME);
-        if (marker.exists() || isSymbolicLinkEntry(marker)) {
-            return marker.isFile() && !isSymbolicLinkEntry(marker) ? root : null;
-        }
-        if (!createIfNeeded) {
-            return null;
-        }
-        final String[] contents = root.list();
-        if (contents == null || contents.length != 0) {
-            return null;
-        }
-        try {
-            return marker.createNewFile() || marker.isFile() ? root : null;
-        } catch (IOException e) {
-            return null;
-        }
+        return marker.isFile() && !isSymbolicLinkEntry(marker) ? root : null;
     }
 
     /** Only UUID-named children of {@link #TRASH_DIRECTORY_NAME} are swept; nothing outside it is ever touched. */
@@ -435,6 +424,14 @@ public class CapgoUpdater {
 
         UnconfirmedDownloadException(Exception cause) {
             super("Download status could not be confirmed. The transfer may still finish.", cause);
+        }
+    }
+
+    /** Extraction stopped at the uncompressed-size cap (hard limit or free space at extraction time). */
+    static final class ZipSizeLimitException extends IOException {
+
+        ZipSizeLimitException(final long limit) {
+            super("Zip archive exceeds maximum uncompressed size (" + limit + " bytes)");
         }
     }
 
@@ -2429,7 +2426,42 @@ public class CapgoUpdater {
                 maxBytes = Math.min(MAX_UNZIP_BYTES, usableSpace);
             }
         }
-        return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES, stopped);
+        try {
+            return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES, stopped);
+        } catch (IOException limitError) {
+            // The compressed-size heuristic can skip the drain for highly compressible archives. When the cap came
+            // from free space and trash is still pending, drain, re-sample and retry once; the hard limit stays.
+            if (
+                !isZipSizeLimitFailure(limitError) ||
+                maxBytes >= MAX_UNZIP_BYTES ||
+                this.documentsDir == null ||
+                !hasPendingBundleDeletions()
+            ) {
+                throw limitError;
+            }
+            drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+            if (stopped != null && stopped.getAsBoolean()) {
+                throw new CancellationException();
+            }
+            final long refreshedSpace = this.documentsDir.getUsableSpace();
+            final long retryMaxBytes = Math.min(MAX_UNZIP_BYTES, refreshedSpace);
+            if (retryMaxBytes <= maxBytes) {
+                throw limitError;
+            }
+            return unzip(id, zipFile, dest, bufferSize, retryMaxBytes, MAX_UNZIP_ENTRIES, stopped);
+        }
+    }
+
+    static boolean isZipSizeLimitFailure(final Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            if (current instanceof ZipSizeLimitException) {
+                return true;
+            }
+            if (current.getCause() == current) {
+                break;
+            }
+        }
+        return false;
     }
 
     File unzip(
@@ -2513,7 +2545,7 @@ public class CapgoUpdater {
                             if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
                             totalUncompressedBytes += count;
                             if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
-                                throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
+                                throw new ZipSizeLimitException(maxUnzipBytes);
                             }
                         }
                         continue;
@@ -2524,7 +2556,7 @@ public class CapgoUpdater {
                             if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
                             totalUncompressedBytes += count;
                             if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
-                                throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
+                                throw new ZipSizeLimitException(maxUnzipBytes);
                             }
                             outputStream.write(buffer, 0, count);
                         }
