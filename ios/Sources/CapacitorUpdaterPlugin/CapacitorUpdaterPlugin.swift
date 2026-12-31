@@ -378,6 +378,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var autoSplashscreenLoader = false
     private var autoSplashscreenTimeout = 10000
     private var autoSplashscreenTimeoutWorkItem: DispatchWorkItem?
+    /// Foreground seconds left in the current splashscreen cycle, nil when none is open. Main thread only.
+    /// A cycle opens with the first show (or launch timer) and closes when the splashscreen is told to hide or times out.
+    private var splashscreenTimeoutRemaining: TimeInterval?
+    private var splashscreenTimeoutArmedAt: TimeInterval = 0
+    /// Same clock as the dispatch timer. Tests replace it.
+    var splashscreenUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var splashscreenLoaderView: UIActivityIndicatorView?
     private var splashscreenLoaderContainer: UIView?
     #if CAPGO_UPDATER_PREVIEW
@@ -4617,7 +4623,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func performHideSplashscreen() {
+    func performHideSplashscreen() {
+        self.splashscreenTimeoutRemaining = nil
         self.removeSplashscreenLoader()
         self.splashscreenRetryWorkItem?.cancel()
         self.splashscreenRetryWorkItem = nil
@@ -4639,8 +4646,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func performShowSplashscreen() {
-        self.cancelSplashscreenTimeout()
+    func performShowSplashscreen() {
+        // Showing it again while the same cycle is open keeps the time already spent.
         self.autoSplashscreenTimedOut = false
         self.splashscreenRetryWorkItem?.cancel()
         self.splashscreenRetryWorkItem = nil
@@ -4967,7 +4974,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard self.autoSplashscreen else {
             return
         }
-        guard self.isDirectUpdateEligibleForLaunchSplashTimeout() else {
+        // A paused timeout always resumes: its splashscreen is still up.
+        guard self.splashscreenTimeoutRemaining != nil || self.isDirectUpdateEligibleForLaunchSplashTimeout() else {
             return
         }
         self.scheduleSplashscreenTimeout()
@@ -4976,6 +4984,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func hasSplashscreenTimeoutScheduledForTesting() -> Bool {
         self.autoSplashscreenTimeoutWorkItem != nil
     }
+
+    var splashscreenTimeoutRemainingForTesting: TimeInterval? { splashscreenTimeoutRemaining }
+
+    func markForegroundForTesting() { appInBackground = false }
 
     func scheduleLaunchSplashscreenTimeoutIfNeededForTesting() {
         self.scheduleLaunchSplashscreenTimeoutIfNeeded()
@@ -5049,17 +5061,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let scheduleTimeout = { [weak self] in
             guard let self = self else { return }
+            guard !self.pauseSplashscreenTimeout() else { return }
             self.autoSplashscreenTimeoutWorkItem?.cancel()
+            self.autoSplashscreenTimeoutWorkItem = nil
+            // No timer is armed until the foreground branch below arms one.
+            self.setSplashscreenTimeoutPending(false)
+            let remaining = self.splashscreenTimeoutRemaining ?? Double(self.autoSplashscreenTimeout) / 1000
+            self.splashscreenTimeoutRemaining = remaining
+            // Time in the background does not count: the next foreground starts the timer.
+            guard !self.appInBackground else { return }
 
             let workItem = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.recordSplashscreenTimeout()
-                self.logger.info("autoSplashscreen timeout reached, hiding splashscreen")
-                self.hideSplashscreen()
+                self?.expireSplashscreenTimeout()
             }
             self.autoSplashscreenTimeoutWorkItem = workItem
+            self.splashscreenTimeoutArmedAt = self.splashscreenUptime()
             self.setSplashscreenTimeoutPending(true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.autoSplashscreenTimeout), execute: workItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
         }
 
         if Thread.isMainThread {
@@ -5071,8 +5089,32 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func expireSplashscreenTimeout() {
+        self.autoSplashscreenTimeoutWorkItem = nil
+        self.recordSplashscreenTimeout()
+        self.logger.info("autoSplashscreen timeout reached, hiding splashscreen")
+        self.hideSplashscreen()
+    }
+
+    /// Stops the timer of an open cycle and keeps the time left. With none left the timer is only late (busy main thread):
+    /// expires right here, so a download finishing next cannot reload, and returns true.
+    @discardableResult
+    private func pauseSplashscreenTimeout() -> Bool {
+        guard let workItem = self.autoSplashscreenTimeoutWorkItem, let budget = self.splashscreenTimeoutRemaining else { return false }
+        workItem.cancel()
+        self.autoSplashscreenTimeoutWorkItem = nil
+        // A paused timer does not count down: manifest retries may wait again until the next foreground re-arms it.
+        self.setSplashscreenTimeoutPending(false)
+        let remaining = budget - (self.splashscreenUptime() - self.splashscreenTimeoutArmedAt)
+        self.splashscreenTimeoutRemaining = remaining
+        guard remaining <= 0 else { return false }
+        self.expireSplashscreenTimeout()
+        return true
+    }
+
     private func cancelSplashscreenTimeout() {
         let cancelTimeout = {
+            self.splashscreenTimeoutRemaining = nil
             self.autoSplashscreenTimeoutWorkItem?.cancel()
             self.autoSplashscreenTimeoutWorkItem = nil
             self.setSplashscreenTimeoutPending(false)
@@ -6971,7 +7013,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         ) {
                         case .queued:
                             self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
-                            let installed = self.installNextIfInBackground()
+                            // A direct update that missed its window waits for the next background.
+                            let installed = !plannedDirectUpdate && self.installNextIfInBackground()
                             self.endBackGroundTaskWithNotif(
                                 msg: installed ? "update downloaded and installed in background" : "update downloaded, will install next background",
                                 latestVersionName: latestVersionName,
@@ -7109,10 +7152,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return DispatchQueue.main.sync(execute: install)
     }
 
-    /// Immediate background install applies to deferred (`atBackground`) updates only.
+    /// Immediate background install applies to deferred updates only: `atBackground`, and `atInstall` once its
+    /// first-use direct update is spent.
     /// Direct-update modes retry from `appMovedToForeground` when a reload failed earlier.
     private func shouldInstallQueuedBundleWhileInBackground() -> Bool {
         autoUpdateMode == Self.autoUpdateModeBackground
+            || (autoUpdateMode == Self.autoUpdateModeInstall && !wasRecentlyInstalledOrUpdated)
     }
 
     /// Direct-update modes queue `next` when an immediate reload fails; retry once the app is active again.
@@ -7241,6 +7286,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.implementation.sendStats(action: "blocked_by_server_url", versionName: current.getVersionName())
             }
             logger.info("Auto update is disabled")
+            if self.splashscreenTimeoutRemaining != nil {
+                self.scheduleSplashscreenTimeout()
+            }
             self.sendReadyToJs(current: current, msg: "disabled")
         }
         self.checkAppReady()
@@ -7327,6 +7375,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func appMovedToBackground() {
         self.appInBackground = true
+        self.pauseSplashscreenTimeout()
         // Reset timeout flag at start of each background cycle
         self.autoSplashscreenTimedOut = false
         appHealthTracker?.markForeground(false)
