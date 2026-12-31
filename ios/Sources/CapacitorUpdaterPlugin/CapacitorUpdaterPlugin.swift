@@ -1497,6 +1497,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         // Check if app was recently installed/updated BEFORE cleanup updates the stored native build version.
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
+        if nativeBuildVersionChanged {
+            // A new native build may fix what made the bundle fail: let auto-update offer it again.
+            self.implementation.clearFailedActivation()
+        }
         #if CAPGO_UPDATER_PREVIEW
         if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange()
@@ -2933,6 +2937,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("Set next version failed. id \(id) does not exist.")
             call.reject("Set next version failed. id \(id) does not exist.")
         } else {
+            self.implementation.clearFailedActivation()
             call.resolve(self.implementation.getBundleInfo(id: id).toJSON())
         }
     }
@@ -3066,6 +3071,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Reload failed after setting bundle \(id)")
             }
             return
+        }
+        if !isPreview {
+            self.implementation.clearFailedActivation()
         }
         self.nextBundleLock.lock()
         let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
@@ -3504,6 +3512,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.rejectCall(call, message: "Channel override removed but local persistence failed", code: "UNSETCHANNEL_PERSISTENCE_FAILED")
                 return
             }
+            self.implementation.clearFailedActivation()
             if self._isAutoUpdateEnabled() && triggerAutoUpdate {
                 self.logger.info("Calling autoupdater after channel change!")
                 // Check if download is already in progress (with timeout protection)
@@ -3567,6 +3576,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.rejectCall(call, message: "Channel changed but local persistence failed", code: "SETCHANNEL_PERSISTENCE_FAILED")
                     return
                 }
+                self.implementation.clearFailedActivation()
                 if self._isAutoUpdateEnabled() && triggerAutoUpdate {
                     self.logger.info("Calling autoupdater after channel change!")
                     // Check if download is already in progress (with timeout protection)
@@ -3843,6 +3853,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let toLastSuccessful = call.getBool("toLastSuccessful") ?? false
         let usePendingBundle = call.getBool("usePendingBundle") ?? false
         if self._reset(toLastSuccessful: toLastSuccessful, usePendingBundle: usePendingBundle) {
+            self.implementation.clearFailedActivation()
             call.resolve()
         } else {
             logger.error("Reset failed")
@@ -4375,6 +4386,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("notifyAppReady was not called, roll back current bundle: \(current.toString())")
             logger.error("Did you forget to call 'notifyAppReady()' in your Capacitor App code?")
             self.implementation.setError(bundle: current)
+            // Remembered even when autoDeleteFailed removes the ERROR row, so auto-update does not loop on it.
+            self.implementation.markFailedActivation(bundle: current)
             let reportRevertFailure = {
                 self.notifyListenersOnMain("updateFailed", data: [
                     "bundle": current.toJSON()
@@ -6130,6 +6143,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     downloadAttemptId: downloadAttemptId
                 )
                 return
+            }
+            if latestVersionName != "" && current.getVersionName() != latestVersionName {
+                let offeredChecksum = effectiveManifest == nil && !res.checksum.isEmpty
+                    ? try? CryptoCipher.decryptChecksum(checksum: res.checksum, publicKey: self.implementation.publicKey)
+                    : nil
+                if self.implementation.isFailedActivationOffer(version: latestVersionName, offeredChecksum: offeredChecksum) {
+                    self.logger.info("Latest bundle \(latestVersionName) already failed to activate, skipping automatic download")
+                    self.endBackGroundTaskWithNotif(
+                        msg: "Latest version already failed to activate",
+                        latestVersionName: latestVersionName,
+                        current: current,
+                        error: false,
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        taskToken: taskToken,
+                        downloadAttemptId: downloadAttemptId
+                    )
+                    return
+                }
             }
             if latestVersionName != "" && current.getVersionName() != latestVersionName {
                 do {

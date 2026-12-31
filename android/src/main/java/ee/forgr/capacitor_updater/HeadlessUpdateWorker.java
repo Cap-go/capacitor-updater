@@ -196,6 +196,10 @@ public class HeadlessUpdateWorker extends Worker {
             final JSONArray manifest = target.manifest;
             final String sessionKey = latest.get("sessionKey") instanceof String ? (String) latest.get("sessionKey") : "";
             final String checksum = latest.get("checksum") instanceof String ? (String) latest.get("checksum") : "";
+            if (updater.isFailedActivationOffer(version, offeredZipChecksum(manifest, checksum, sessionKey, updater.publicKey))) {
+                logger.info("Latest bundle " + version + " already failed to activate, skipping automatic download");
+                return "no_update";
+            }
 
             BundleInfo existing = updater.getBundleInfoByName(version);
             if (existing == null) {
@@ -513,6 +517,21 @@ public class HeadlessUpdateWorker extends Worker {
             return null;
         }
         return new LatestUpdateTarget(version, url, manifest);
+    }
+
+    /** The checksum a ZIP offer expects, decrypted like the foreground path; null for a manifest offer. */
+    static String offeredZipChecksum(final JSONArray manifest, final String checksum, final String sessionKey, final String publicKey) {
+        if (manifest != null) {
+            return null;
+        }
+        if (checksum == null || checksum.isEmpty() || !CryptoCipher.isValidSessionKey(sessionKey)) {
+            return checksum;
+        }
+        try {
+            return CryptoCipher.decryptChecksum(checksum, publicKey);
+        } catch (final Exception e) {
+            return "";
+        }
     }
 
     static JSONArray manifestOf(final Map<String, Object> latest) {

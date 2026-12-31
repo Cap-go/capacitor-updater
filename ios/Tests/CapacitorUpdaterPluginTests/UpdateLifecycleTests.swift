@@ -544,6 +544,7 @@ final class UpdateLifecycleTests: XCTestCase {
         for version in ["1.0.0", "2.0.0", "3.0.0"] {
             updater.resetIncompleteDownloadRetryCount(version: version)
         }
+        updater.clearFailedActivation()
     }
 
     private func pendingBundle() -> BundleInfo {
@@ -1999,5 +2000,133 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(updater.nextBundleValue)
         XCTAssertEqual(updater.statCount("checksum_required"), 1)
         XCTAssertEqual(plugin.readyMessages.last, "Checksum required")
+    }
+
+    // MARK: - Failed activation (rollback re-download loop under default autoDeleteFailed)
+
+    private static let bundleBytes = 5 * 1024 * 1024
+
+    private func prepareAutoUpdateRollback() {
+        plugin.allowResetTransitionForTesting = true
+        plugin.reloadResult = true
+        plugin.setAutoDeleteFailedForTesting(true)
+        plugin.setAutoUpdateModeForTesting("atBackground")
+    }
+
+    /// One auto-update cycle: check, install what was queued, then roll it back at the next launch.
+    @discardableResult
+    private func brokenCycle(_ plugin: LifecyclePlugin, _ updater: LifecycleCapgoUpdater, id: String, checksum: String = "abc") -> Bool {
+        let version = updater.latestResponse.version
+        updater.downloadedBundleValue = BundleInfo(id: id, version: version, status: .PENDING, downloaded: Date(), checksum: checksum)
+        plugin.backgroundDownload()
+        guard let queued = updater.nextBundleValue, !queued.isBuiltin() else {
+            return false
+        }
+        _ = updater.set(bundle: queued)
+        updater.nextBundleValue = nil
+        plugin.checkRevert()
+        updater.currentBundleValue = updater.fallbackBundleValue
+        return true
+    }
+
+    func testBrokenBundleIsDownloadedOnceAcrossTwentyCycles() {
+        prepareAutoUpdateRollback()
+        updater.latestResponse = latest(version: "2.0.0")
+        var rollbacks = 0
+        for cycle in 0..<20 where brokenCycle(plugin, updater, id: String(format: "brk%07d", cycle)) {
+            rollbacks += 1
+        }
+        print("[10WH] ios broken bundle, 20 cycles: downloads=\(updater.downloadCalls) rollbacks=\(rollbacks) bytes=\(updater.downloadCalls * Self.bundleBytes)")
+        XCTAssertEqual(updater.downloadCalls, 1)
+        XCTAssertEqual(rollbacks, 1)
+        XCTAssertEqual(plugin.readyMessages.last, "Latest version already failed to activate")
+        XCTAssertEqual(updater.statCount("download_fail"), 0)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 0)
+    }
+
+    func testFailedActivationSurvivesRestart() {
+        prepareAutoUpdateRollback()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000001"))
+
+        let restartedUpdater = LifecycleCapgoUpdater()
+        restartedUpdater.setLogger(Logger(withTag: "UpdateLifecycleTests", options: Logger.Options(level: .silent)))
+        let restarted = LifecyclePlugin()
+        restarted.implementation = restartedUpdater
+        restarted.setUpdateUrlForTesting(updateUrl.absoluteString)
+        restarted.setAutoUpdateModeForTesting("atBackground")
+        restartedUpdater.currentBundleValue = restartedUpdater.fallbackBundleValue
+        restartedUpdater.latestResponse = latest(version: "2.0.0")
+        restartedUpdater.downloadedBundleValue = pendingBundle()
+        restarted.backgroundDownload()
+        XCTAssertEqual(restartedUpdater.downloadCalls, 0)
+    }
+
+    func testDifferentChecksumOrVersionClearsFailedActivationAndDownloads() {
+        prepareAutoUpdateRollback()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000001"))
+
+        // Same version id, new content.
+        let reuploaded = latest(version: "2.0.0")
+        reuploaded.checksum = "def"
+        updater.latestResponse = reuploaded
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000002", checksum: "def"))
+        XCTAssertEqual(updater.downloadCalls, 2)
+
+        // A newer version.
+        updater.latestResponse = latest(version: "2.0.1")
+        updater.downloadedBundleValue = BundleInfo(id: "fix0000001", version: "2.0.1", status: .PENDING, downloaded: Date(), checksum: "abc")
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 3)
+        XCTAssertEqual(updater.nextBundleValue?.getVersionName(), "2.0.1")
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+    }
+
+    func testFailedActivationMatchingRules() {
+        XCTAssertFalse(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+        updater.markFailedActivation(bundle: BundleInfo(id: "bundle-1", version: "2.0.0", status: .ERROR, downloaded: Date(), checksum: "ABC"))
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: nil), "manifest offers match on version")
+        updater.markFailedActivation(bundle: BundleInfo(id: "bundle-2", version: "3.0.0", status: .ERROR, downloaded: Date(), checksum: ""))
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "3.0.0", offeredChecksum: "anything"))
+        XCTAssertFalse(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"), "single bounded record")
+    }
+
+    func testExplicitSetOfFailedVersionClearsOnlyAfterSuccessfulReload() throws {
+        let failed = pendingBundle()
+        updater.bundlesById[failed.getId()] = failed
+        updater.markFailedActivation(bundle: failed)
+
+        plugin.reloadResult = false
+        plugin.set(try XCTUnwrap(CAPPluginCall(callbackId: "set-fail", options: ["id": failed.getId()], success: { _, _ in }, error: { _ in })))
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        plugin.reloadResult = true
+        plugin.set(try XCTUnwrap(CAPPluginCall(callbackId: "set-ok", options: ["id": failed.getId()], success: { _, _ in }, error: { _ in })))
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+    }
+
+    func testExplicitNextAndResetClearFailedActivation() throws {
+        let failed = pendingBundle()
+        updater.bundlesById[failed.getId()] = failed
+        updater.markFailedActivation(bundle: failed)
+        plugin.next(try XCTUnwrap(CAPPluginCall(callbackId: "next", options: ["id": failed.getId()], success: { _, _ in }, error: { _ in })))
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        updater.nextBundleValue = nil
+        updater.markFailedActivation(bundle: failed)
+        plugin.allowResetTransitionForTesting = true
+        plugin.reloadResult = true
+        plugin.reset(try XCTUnwrap(CAPPluginCall(callbackId: "reset", options: [:], success: { _, _ in }, error: { _ in })))
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+    }
+
+    func testNativeBuildChangeClearsFailedActivation() {
+        updater.markFailedActivation(bundle: pendingBundle())
+        _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(resetWhenUpdate: false, nativeBuildVersionChanged: false)
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+        _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(resetWhenUpdate: false, nativeBuildVersionChanged: true)
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
     }
 }

@@ -5749,6 +5749,43 @@ import UIKit
         !version.isEmpty && UserDefaults.standard.bool(forKey: self.integrityBlockedVersionKey(version: version))
     }
 
+    /// One persisted record of the last bundle rolled back for missing notifyAppReady (version + checksum).
+    /// A single key keeps storage bounded; a different offer, an explicit set/next/reset/setChannel or a
+    /// native app update clears it.
+    static let failedActivationKey = "capgo_failed_activation"
+
+    func markFailedActivation(bundle: BundleInfo) {
+        let version = bundle.getVersionName()
+        guard !version.isEmpty, !bundle.isBuiltin() else {
+            return
+        }
+        UserDefaults.standard.set([version, bundle.getChecksum()], forKey: Self.failedActivationKey)
+        UserDefaults.standard.synchronize()
+    }
+
+    /// True when the automatic offer is the exact bundle that already failed activation. Any other offer
+    /// clears the record so the next failure starts fresh. A nil/empty offered checksum matches on version.
+    func isFailedActivationOffer(version: String, offeredChecksum: String?) -> Bool {
+        guard let record = UserDefaults.standard.stringArray(forKey: Self.failedActivationKey), record.count == 2 else {
+            return false
+        }
+        let offered = offeredChecksum ?? ""
+        let sameChecksum = record[1].isEmpty || offered.isEmpty || record[1].caseInsensitiveCompare(offered) == .orderedSame
+        if record[0] == version && sameChecksum {
+            return true
+        }
+        self.clearFailedActivation()
+        return false
+    }
+
+    func clearFailedActivation() {
+        guard UserDefaults.standard.object(forKey: Self.failedActivationKey) != nil else {
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: Self.failedActivationKey)
+        UserDefaults.standard.synchronize()
+    }
+
     func markInterruptedDownloadBundle(bundleId: String) {
         guard !bundleId.isEmpty else {
             return
