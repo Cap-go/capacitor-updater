@@ -1463,109 +1463,22 @@ import UIKit
             fileName.hasPrefix("work_")
     }
 
-    /// Canonical lowercase key for APFS case/normalization-insensitive cache-snapshot lookups.
-    static func cacheLookupKey(_ name: String) -> String {
-        let needsNormalize: Bool
-        if let contiguous = name.utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
-            for index in 0..<buffer.count {
-                let byte = buffer[index]
-                if byte >= 0x80 || (byte >= 0x41 && byte <= 0x5A) {
-                    return true
-                }
-            }
-            return false
-        }) {
-            needsNormalize = contiguous
-        } else {
-            needsNormalize = name.utf8.contains { $0 >= 0x80 || ($0 >= 0x41 && $0 <= 0x5A) }
-        }
-        if !needsNormalize {
-            return name
-        }
-        if name.utf8.allSatisfy({ $0 < 0x80 }) {
-            return name.lowercased()
-        }
-        return name.precomposedStringWithCanonicalMapping.lowercased()
-    }
-
-    /// Snapshot of existing `capgo_downloads` filenames taken at the start of a manifest download
-    /// so cache misses skip per-file `stat`/`resourceValues` syscalls in O(1).
-    /// A `nil` snapshot (e.g. unreadable directory) falls back to live filesystem probes.
-    final class ManifestCacheSnapshot {
-        private let initialEntries: Set<String>?
-        private let trackedWriteKeys: Set<String>?
-        private let writtenLock = NSLock()
-        private var writtenEntries = Set<String>()
-
-        init(initialEntries: Set<String>?, trackedWriteKeys: Set<String>? = nil) {
-            self.initialEntries = initialEntries
-            self.trackedWriteKeys = trackedWriteKeys
-        }
-
-        func mayContain(_ url: URL) -> Bool {
-            guard let initialEntries else {
-                return true
-            }
-            if initialEntries.isEmpty && trackedWriteKeys?.isEmpty == true {
-                return false
-            }
-            let key = CapgoUpdater.cacheLookupKey(url.lastPathComponent)
-            if initialEntries.contains(key) {
-                return true
-            }
-            if let trackedWriteKeys, !trackedWriteKeys.contains(key) {
-                return false
-            }
-            writtenLock.lock()
-            let written = writtenEntries.contains(key)
-            writtenLock.unlock()
-            return written
-        }
-
-        func recordWritten(_ url: URL) {
-            guard initialEntries != nil else {
-                return
-            }
-            let key = CapgoUpdater.cacheLookupKey(url.lastPathComponent)
-            if let trackedWriteKeys, !trackedWriteKeys.contains(key) {
-                return
-            }
-            writtenLock.lock()
-            writtenEntries.insert(key)
-            writtenLock.unlock()
-        }
-    }
-
-    @discardableResult
-    static func cleanupOldManifestPartials(in cacheFolder: URL, cutoff: Date = Date().addingTimeInterval(-3600)) -> Set<String>? {
+    static func cleanupOldManifestPartials(in cacheFolder: URL, cutoff: Date = Date().addingTimeInterval(-3600)) {
         // Stream names so the common case (thousands of cached assets) needs no URLs or metadata.
         guard let directory = opendir(cacheFolder.path) else {
-            return nil
+            return
         }
         defer { closedir(directory) }
         let descriptor = dirfd(directory)
-        var existingEntries = Set<String>()
 
-        while true {
-            errno = 0
-            guard let entry = readdir(directory) else {
-                if errno != 0 {
-                    return nil
-                }
-                break
-            }
+        while let entry = readdir(directory) {
             let length = Int(entry.pointee.d_namlen)
             let name = withUnsafeBytes(of: &entry.pointee.d_name) {
                 String(bytes: $0.prefix(length), encoding: .utf8)
             }
-            guard let name, name != ".", name != ".." else {
+            guard let name, isStaleUpdaterTempFileName(name) else {
                 continue
             }
-            if !isStaleUpdaterTempFileName(name) {
-                existingEntries.insert(cacheLookupKey(name))
-                continue
-            }
-            var unlinked = false
             autoreleasepool {
                 let url = cacheFolder.appendingPathComponent(name, isDirectory: false)
                 guard let values = try? url.resourceValues(forKeys: [.isHiddenKey, .contentModificationDateKey]),
@@ -1579,13 +1492,9 @@ import UIKit
                       info.st_ino == entry.pointee.d_ino, info.st_mode & S_IFMT == S_IFREG else {
                     return
                 }
-                unlinked = unlinkat(descriptor, name, 0) == 0
-            }
-            if !unlinked {
-                existingEntries.insert(cacheLookupKey(name))
+                _ = unlinkat(descriptor, name, 0)
             }
         }
-        return existingEntries
     }
 
     func storeDownloadedFile(_ downloadedFileURL: URL, at tempPath: URL, existingBytes: Int64, response: HTTPURLResponse?) throws {
@@ -3356,7 +3265,6 @@ import UIKit
         let decryptionSession = CryptoCipher.DecryptionSession(publicKey: self.publicKey, sessionKey: sessionKey)
         let builtinFolder = self.builtinFolderURL()
         let destFolder: URL
-        let initialCacheEntries: Set<String>?
         do {
             guard !manifest.isEmpty else {
                 throw NSError(
@@ -3385,7 +3293,7 @@ import UIKit
             try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
 
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
-            initialCacheEntries = Self.cleanupOldManifestPartials(in: cacheFolder)
+            Self.cleanupOldManifestPartials(in: cacheFolder)
             try FileManager.default.createDirectory(at: destFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
             reportFailure(error)
@@ -3406,8 +3314,6 @@ import UIKit
 
         var tasks: [ManifestDownloadTask] = []
         var seenTargets = Set<String>()
-        var seenCacheKeys = Set<String>()
-        var duplicateCacheKeys = Set<String>()
         #if CAPGO_UPDATER_ENCRYPTION
         let cachedRsaKey: RSAPublicKey? = self.publicKey.isEmpty ? nil : RSAPublicKey.load(rsaPublicKey: self.publicKey)
         #endif
@@ -3515,19 +3421,6 @@ import UIKit
                     return
                 }
 
-                if let cacheFilePath {
-                    let key = Self.cacheLookupKey(cacheFilePath.lastPathComponent)
-                    if !seenCacheKeys.insert(key).inserted {
-                        duplicateCacheKeys.insert(key)
-                    }
-                }
-                if let legacyCacheFilePath {
-                    let key = Self.cacheLookupKey(legacyCacheFilePath.lastPathComponent)
-                    if !seenCacheKeys.insert(key).inserted {
-                        duplicateCacheKeys.insert(key)
-                    }
-                }
-
                 tasks.append(
                     ManifestDownloadTask(
                         fileName: fileName,
@@ -3601,7 +3494,6 @@ import UIKit
         let builtinIndex = builtinHashes()
         let currentBundle = currentBundleRoot()
         let taskTracker = ActiveDownloadTaskTracker()
-        let cacheSnapshot = ManifestCacheSnapshot(initialEntries: initialCacheEntries, trackedWriteKeys: duplicateCacheKeys)
 
         for task in tasks {
             let operation = BlockOperation { [weak self] in
@@ -3614,22 +3506,12 @@ import UIKit
                 }
 
                 do {
-                    // Try cache
+                    // Another updater can publish verified files after manifest preparation.
                     let copiedFromPrimaryCache = task.cacheFilePath.map {
-                        self.tryCopyFromCache(
-                            from: $0,
-                            to: task.destFilePath,
-                            expectedHash: task.finalFileHash,
-                            cacheSnapshot: cacheSnapshot
-                        )
+                        self.tryCopyFromCache(from: $0, to: task.destFilePath, expectedHash: task.finalFileHash)
                     } ?? false
                     let copiedFromLegacyCache = !copiedFromPrimaryCache && (task.legacyCacheFilePath.map {
-                        self.tryCopyFromCache(
-                            from: $0,
-                            to: task.destFilePath,
-                            expectedHash: task.finalFileHash,
-                            cacheSnapshot: cacheSnapshot
-                        )
+                        self.tryCopyFromCache(from: $0, to: task.destFilePath, expectedHash: task.finalFileHash)
                     } ?? false)
                     if copiedFromPrimaryCache || copiedFromLegacyCache {
                         self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
@@ -3649,9 +3531,6 @@ import UIKit
                     else {
                         try self.downloadManifestFile(task, version: version, bundleId: id, decryptionSession: decryptionSession) {
                             hasError.value
-                        }
-                        if let cacheFilePath = task.cacheFilePath {
-                            cacheSnapshot.recordWritten(cacheFilePath)
                         }
                     }
 
@@ -4431,15 +4310,7 @@ import UIKit
 
     /// Atomically try to copy a file from cache - returns true if successful, false if file doesn't exist or copy failed
     /// This handles the race condition where OS can delete cache files between exists() check and copy
-    internal func tryCopyFromCache(
-        from source: URL,
-        to destination: URL,
-        expectedHash: String,
-        cacheSnapshot: ManifestCacheSnapshot? = nil
-    ) -> Bool {
-        if let cacheSnapshot, !cacheSnapshot.mayContain(source) {
-            return false
-        }
+    func tryCopyFromCache(from source: URL, to destination: URL, expectedHash: String) -> Bool {
         // First quick check - if file doesn't exist or was truncated, don't bother
         guard isReusableCacheFile(source, expectedHash: expectedHash) else {
             return false

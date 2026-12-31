@@ -20,9 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
-import java.util.Set;
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
@@ -39,7 +37,6 @@ public class ManifestRuntimePerfFixesTest {
     public final TemporaryFolder temporary = new TemporaryFolder();
 
     private static final String SHA_A = "a".repeat(64);
-    private static final String SHA_B = "b".repeat(64);
 
     @After
     public void tearDown() {
@@ -48,20 +45,17 @@ public class ManifestRuntimePerfFixesTest {
     }
 
     @Test
-    public void manifestCacheSnapshotSkipsMissValidatesHitAndHandlesNullFallbackAndDuplicateWrites() throws Exception {
+    public void cacheReuseRejectsTruncatedReplacement() throws Exception {
         final File cacheDir = temporary.newFolder("cache");
         final File destDir = temporary.newFolder("dest");
         final DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
+        final String hash = "089001a35679a33ef3db0ca350db9b9a2f0136e0e327577b04b3b98127470961";
+        final File source = new File(cacheDir, hash + "_late.js");
+        final File dest = new File(destDir, "late.js");
 
-        final File existingValid = new File(cacheDir, SHA_A + "_app.js");
-        final File existingZero = new File(cacheDir, SHA_B + "_zero.js");
-        Files.write(existingValid.toPath(), "console.log(1);".getBytes(StandardCharsets.UTF_8));
-        Files.write(existingZero.toPath(), new byte[0]);
-
-        final File dupFile = new File(cacheDir, SHA_A + "_dup.js");
-        final Set<String> duplicateKeys = Collections.singleton(DownloadService.cacheLookupKey(dupFile.getName()));
-        final DownloadService.ManifestCacheSnapshot snapshot = DownloadService.ManifestCacheSnapshot.fromDirectory(cacheDir, duplicateKeys);
-
+        // A second updater publishes the verified file after the initial directory scan.
+        assertEquals(0, cacheDir.list().length);
+        Files.writeString(source.toPath(), "late");
         try (var osMock = mockStatic(Os.class)) {
             osMock
                 .when(() -> Os.link(anyString(), anyString()))
@@ -70,43 +64,15 @@ public class ManifestRuntimePerfFixesTest {
                     return null;
                 });
 
-            // Existing valid entry: snapshot hit runs full validation and hard-links to destination.
-            final File hitDest = new File(destDir, "app.js");
-            assertTrue(snapshot.mayContain(existingValid));
-            assertTrue(worker.tryCopyFromCache(existingValid, hitDest, SHA_A, () -> false, snapshot));
-            assertTrue(Files.isSameFile(existingValid.toPath(), hitDest.toPath()));
-            assertEquals("console.log(1);", Files.readString(hitDest.toPath()));
+            assertTrue(worker.tryCopyFromCache(source, dest, hash, () -> false));
+            assertEquals("late", Files.readString(dest.toPath()));
+            assertTrue(Files.isSameFile(source.toPath(), dest.toPath()));
 
-            // Existing 0-byte non-empty-hash entry: snapshot hit still runs live validation and rejects.
-            assertTrue(snapshot.mayContain(existingZero));
-            assertFalse(worker.tryCopyFromCache(existingZero, new File(destDir, "zero.js"), SHA_B, () -> false, snapshot));
-
-            // Non-tracked file created AFTER snapshot: O(1) miss short-circuits without hitting filesystem.
-            final File untrackedLate = new File(cacheDir, SHA_B + "_late.js");
-            Files.write(untrackedLate.toPath(), "late".getBytes(StandardCharsets.UTF_8));
-            assertFalse(snapshot.mayContain(untrackedLate));
-            assertFalse(worker.tryCopyFromCache(untrackedLate, new File(destDir, "late.js"), SHA_B, () -> false, snapshot));
-
-            // Same-manifest duplicate hash written during this run becomes visible after recordWritten.
-            assertFalse(snapshot.mayContain(dupFile));
-            Files.write(dupFile.toPath(), "dup-content".getBytes(StandardCharsets.UTF_8));
-            snapshot.recordWritten(dupFile);
-            assertTrue(snapshot.mayContain(dupFile));
-            final File dupDest = new File(destDir, "dup.js");
-            assertTrue(worker.tryCopyFromCache(dupFile, dupDest, SHA_A, () -> false, snapshot));
-            assertTrue(Files.isSameFile(dupFile.toPath(), dupDest.toPath()));
-            assertEquals("dup-content", Files.readString(dupDest.toPath()));
-
-            // Null directory listing (missing dir / non-directory) falls back to live filesystem probes.
-            final DownloadService.ManifestCacheSnapshot fallback = DownloadService.ManifestCacheSnapshot.fromDirectory(
-                new File(temporary.getRoot(), "missing-cache-dir"),
-                Collections.emptySet()
-            );
-            assertTrue(fallback.mayContain(untrackedLate));
-            final File fallbackDest = new File(destDir, "late-fallback.js");
-            assertTrue(worker.tryCopyFromCache(untrackedLate, fallbackDest, SHA_B, () -> false, fallback));
-            assertTrue(Files.isSameFile(untrackedLate.toPath(), fallbackDest.toPath()));
-            assertEquals("late", Files.readString(fallbackDest.toPath()));
+            Files.delete(source.toPath());
+            Files.createFile(source.toPath());
+            final File rejected = new File(destDir, "rejected.js");
+            assertFalse(worker.tryCopyFromCache(source, rejected, hash, () -> false));
+            assertFalse(rejected.exists());
         }
     }
 

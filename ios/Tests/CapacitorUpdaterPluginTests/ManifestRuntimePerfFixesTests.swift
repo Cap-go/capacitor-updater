@@ -4,14 +4,13 @@ import XCTest
 
 final class ManifestRuntimePerfFixesTests: XCTestCase {
     private let shaA = String(repeating: "a", count: 64)
-    private let shaB = String(repeating: "b", count: 64)
 
     override func tearDown() {
         CryptoCipher.setLogger(Logger.quietForTests())
         super.tearDown()
     }
 
-    func testCleanupReturnsLowercasedSnapshotAndValidatesHitsAndMisses() throws {
+    func testCacheReuseRejectsTruncatedReplacement() throws {
         let manager = FileManager.default
         let root = manager.temporaryDirectory.appendingPathComponent("perf-fixes-\(UUID().uuidString)", isDirectory: true)
         let cache = root.appendingPathComponent("cache", isDirectory: true)
@@ -25,73 +24,23 @@ final class ManifestRuntimePerfFixesTests: XCTestCase {
         try Data("old".utf8).write(to: staleTemp)
         try manager.setAttributes([.modificationDate: cutoff.addingTimeInterval(-10)], ofItemAtPath: staleTemp.path)
 
-        let upperCacheName = "\(shaA)_App.JS"
-        let upperCacheURL = cache.appendingPathComponent(upperCacheName)
-        try Data("console.log(1);".utf8).write(to: upperCacheURL)
+        CapgoUpdater.cleanupOldManifestPartials(in: cache, cutoff: cutoff)
+        XCTAssertFalse(manager.fileExists(atPath: staleTemp.path))
 
-        let zeroURL = cache.appendingPathComponent("\(shaB)_zero.js")
-        try Data().write(to: zeroURL)
-
-        let rawSnapshot = try XCTUnwrap(CapgoUpdater.cleanupOldManifestPartials(in: cache, cutoff: cutoff))
-        XCTAssertFalse(rawSnapshot.contains("partial_old.tmp"))
-        XCTAssertTrue(rawSnapshot.contains(CapgoUpdater.cacheLookupKey(upperCacheName)))
-        XCTAssertTrue(rawSnapshot.contains("\(shaB)_zero.js"))
-
-        // Case-insensitive APFS lookup hits even with different casing in query URL.
-        let snapshot = CapgoUpdater.ManifestCacheSnapshot(initialEntries: rawSnapshot, trackedWriteKeys: [])
-        XCTAssertTrue(snapshot.mayContain(cache.appendingPathComponent("\(shaA)_app.js")))
-
+        // A second updater publishes the verified file after the initial directory scan.
+        let hash = "089001a35679a33ef3db0ca350db9b9a2f0136e0e327577b04b3b98127470961"
+        let source = cache.appendingPathComponent("\(hash)_late.js")
+        let destination = dest.appendingPathComponent("late.js")
+        try Data("late".utf8).write(to: source, options: .atomic)
         let updater = CapgoUpdater()
         updater.setLogger(Logger.quietForTests())
+        XCTAssertTrue(updater.tryCopyFromCache(from: source, to: destination, expectedHash: hash))
+        XCTAssertEqual(try Data(contentsOf: destination), Data("late".utf8))
 
-        let hitDest = dest.appendingPathComponent("app.js")
-        XCTAssertTrue(updater.tryCopyFromCache(from: upperCacheURL, to: hitDest, expectedHash: shaA, cacheSnapshot: snapshot))
-        XCTAssertEqual(try String(contentsOf: hitDest, encoding: .utf8), "console.log(1);")
-
-        // Snapshot hit on 0-byte file with non-empty hash still fails live validation.
-        let zeroDest = dest.appendingPathComponent("zero.js")
-        XCTAssertFalse(updater.tryCopyFromCache(from: zeroURL, to: zeroDest, expectedHash: shaB, cacheSnapshot: snapshot))
-
-        // Untracked file created after snapshot is skipped in O(1).
-        let lateURL = cache.appendingPathComponent("\(shaB)_late.js")
-        try Data("late".utf8).write(to: lateURL)
-        XCTAssertFalse(snapshot.mayContain(lateURL))
-        let lateDest = dest.appendingPathComponent("late.js")
-        XCTAssertFalse(updater.tryCopyFromCache(from: lateURL, to: lateDest, expectedHash: shaB, cacheSnapshot: snapshot))
-    }
-
-    func testSnapshotHandlesDuplicateManifestWritesAndUnreadableDirFallback() throws {
-        let manager = FileManager.default
-        let root = manager.temporaryDirectory.appendingPathComponent("perf-fixes-dup-\(UUID().uuidString)", isDirectory: true)
-        let cache = root.appendingPathComponent("cache", isDirectory: true)
-        let dest = root.appendingPathComponent("dest", isDirectory: true)
-        try manager.createDirectory(at: cache, withIntermediateDirectories: true)
-        try manager.createDirectory(at: dest, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: root) }
-
-        let updater = CapgoUpdater()
-        updater.setLogger(Logger.quietForTests())
-
-        let dupURL = cache.appendingPathComponent("\(shaA)_dup.js")
-        let snapshot = CapgoUpdater.ManifestCacheSnapshot(
-            initialEntries: [],
-            trackedWriteKeys: [CapgoUpdater.cacheLookupKey(dupURL.lastPathComponent)]
-        )
-        XCTAssertFalse(snapshot.mayContain(dupURL))
-        try Data("dup-body".utf8).write(to: dupURL)
-        snapshot.recordWritten(dupURL)
-        XCTAssertTrue(snapshot.mayContain(dupURL))
-        let dupDest = dest.appendingPathComponent("dup.js")
-        XCTAssertTrue(updater.tryCopyFromCache(from: dupURL, to: dupDest, expectedHash: shaA, cacheSnapshot: snapshot))
-        XCTAssertEqual(try String(contentsOf: dupDest, encoding: .utf8), "dup-body")
-
-        // Unreadable/missing directory returns nil snapshot and falls back to live probe.
-        let missingDir = root.appendingPathComponent("does-not-exist", isDirectory: true)
-        XCTAssertNil(CapgoUpdater.cleanupOldManifestPartials(in: missingDir))
-        let nilSnapshot = CapgoUpdater.ManifestCacheSnapshot(initialEntries: nil)
-        XCTAssertTrue(nilSnapshot.mayContain(dupURL))
-        let fallbackDest = dest.appendingPathComponent("dup-fallback.js")
-        XCTAssertTrue(updater.tryCopyFromCache(from: dupURL, to: fallbackDest, expectedHash: shaA, cacheSnapshot: nilSnapshot))
+        try Data().write(to: source, options: .atomic)
+        let rejected = dest.appendingPathComponent("rejected.js")
+        XCTAssertFalse(updater.tryCopyFromCache(from: source, to: rejected, expectedHash: hash))
+        XCTAssertFalse(manager.fileExists(atPath: rejected.path))
     }
 
     func testCachedUserAgentUpdatesWhenInputsChangeAndPreservesSanitization() {

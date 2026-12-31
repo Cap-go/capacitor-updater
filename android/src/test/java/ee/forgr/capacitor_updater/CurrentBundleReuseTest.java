@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -103,6 +104,15 @@ public class CurrentBundleReuseTest {
     public void tearDown() throws Exception {
         DownloadService.setHttpsOnly(true);
         server.shutdown();
+    }
+
+    @Test
+    public void workerReusesLateCachePublicationOffline() throws Exception {
+        dropConnections = true;
+        JSONArray manifest = new JSONArray().put(entry("late.js", "late", null));
+        File installed = install(manifest, "latecache", () -> cacheFile("late.js", "late"));
+        assertContent(installed, "late.js", "late");
+        assertRequests();
     }
 
     @Test
@@ -333,13 +343,27 @@ public class CurrentBundleReuseTest {
     }
 
     private File install(JSONArray manifest, String id) throws Exception {
+        return install(manifest, id, null);
+    }
+
+    private File install(JSONArray manifest, String id, org.junit.function.ThrowingRunnable beforeTransfer) throws Exception {
         DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
         doReturn(context).when(worker).getApplicationContext();
         doReturn(UUID.randomUUID()).when(worker).getId();
         doReturn(new Data.Builder().putString(DownloadService.VERSION, "2.0.0").putString(DownloadService.ID, id).build())
             .when(worker)
             .getInputData();
-        doReturn(false).when(worker).isStopped();
+        // The first worker cancellation check runs after manifest preparation, before cache lookup.
+        Thread caller = Thread.currentThread();
+        AtomicBoolean published = new AtomicBoolean();
+        doAnswer((invocation) -> {
+            if (beforeTransfer != null && Thread.currentThread() != caller && published.compareAndSet(false, true)) {
+                beforeTransfer.run();
+            }
+            return false;
+        })
+            .when(worker)
+            .isStopped();
         doReturn(null).when(worker).setProgressAsync(any());
         Method download = DownloadService.class.getDeclaredMethod(
             "handleManifestDownload",
