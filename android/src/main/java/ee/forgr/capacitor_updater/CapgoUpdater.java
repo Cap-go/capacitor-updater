@@ -1442,6 +1442,10 @@ public class CapgoUpdater {
     }
 
     static File resolvePathInsideDirectory(final File baseDirectory, final String relativePath) throws IOException {
+        return resolveInsideCanonicalBase(baseDirectory.getCanonicalFile(), relativePath);
+    }
+
+    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
         if (relativePath == null || relativePath.isEmpty()) {
             throw new IOException("Invalid empty path");
         }
@@ -1455,7 +1459,6 @@ public class CapgoUpdater {
             throw new IOException("Absolute paths are not allowed");
         }
 
-        final File canonicalBase = baseDirectory.getCanonicalFile();
         final File canonicalTarget = new File(canonicalBase, relativePath).getCanonicalFile();
         final String basePath = canonicalBase.getPath();
         final String targetPath = canonicalTarget.getPath();
