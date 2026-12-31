@@ -5,10 +5,6 @@ on:
     branches: [ci/fast-reliable-maestro]
   workflow_dispatch:
 
-concurrency:
-  group: e2e-dev-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   BUN_VERSION: 1.4.2
   CAPGO_MAESTRO_DEVICE_BASE_URL: http://127.0.0.1:3192
@@ -61,6 +57,20 @@ jobs:
           install-example: 'true'
       - name: Setup Java and Gradle dependency cache
         uses: ./.github/actions/setup-android-gradle
+      # The dependency cache above holds downloads only. Dexing transforms and compiled plugin classes
+      # are what make the first example-app build cold (about 85 s); reuse them until native code changes.
+      - name: Cache Gradle build outputs
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/transforms-*
+            ~/.gradle/caches/*/transforms
+          key: ${{ runner.os }}-e2e-android-gradle-build-v1-${{ hashFiles('android/src/main/**', 'android/build.gradle', 'example-app/android/**/*.gradle', 'example-app/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-android-gradle-build-v1-
+      - name: Enable the Gradle build cache
+        run: echo "org.gradle.caching=true" >> "$HOME/.gradle/gradle.properties"
       - name: Build OTA bundles
         run: bun scripts/maestro/build-bundles.mjs all
       - name: Build apps (${{ matrix.apps }})
