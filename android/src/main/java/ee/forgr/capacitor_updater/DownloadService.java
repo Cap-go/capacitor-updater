@@ -691,7 +691,7 @@ public class DownloadService extends Worker {
             }
             response = call.execute();
             shouldCloseResponse = true;
-            if (isStopped()) {
+            if (isStopped() || shouldStop.getAsBoolean()) {
                 call.cancel();
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
@@ -1799,9 +1799,13 @@ public class DownloadService extends Worker {
                                 busyPartial.set(true);
                                 return;
                             }
-                            if (logger != null) logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
-                            recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
+                            // Only the first terminal failure owns the diagnostic. Cancel peers even if
+                            // the coordinator is still waiting on an earlier file in submission order.
+                            if (isStopped() || !runCancelled.compareAndSet(false, true)) return;
                             hasError.set(true);
+                            cancelActiveCalls();
+                            recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
+                            if (logger != null) logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
                         }
                     });
                     futures.add(future);

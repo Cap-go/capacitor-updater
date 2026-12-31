@@ -527,6 +527,143 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void terminalManifestFailureCancelsBlockedPeerWithoutReportingAnotherFailure() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        Logger logger = mock(Logger.class);
+        DownloadService.setLogger(logger);
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
+        when(params.getInputData()).thenReturn(Data.EMPTY);
+        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        DownloadService worker = new DownloadService(context, params);
+        File cache = new File(context.getCacheDir(), "capgo_downloads");
+        assertTrue(cache.isDirectory() || cache.mkdirs());
+        byte[] complete = "savedtail".getBytes(StandardCharsets.UTF_8);
+        String hash = CryptoCipher.sha256Hex(complete, 0, complete.length);
+        File partial = DownloadService.manifestPartialFile(cache, worker.getId().toString(), hash, "slow.js");
+        Files.writeString(partial.toPath(), "saved");
+
+        CountDownLatch requested = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<String> range = new AtomicReference<>();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (
+            TestHttpServer slow = new TestHttpServer((line, headers, out) -> {
+                range.set(headers.get("range"));
+                requested.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            TestHttpServer missing = new TestHttpServer((line, headers, out) -> {
+                try {
+                    requested.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            });
+            TestHttpServer retry = new TestHttpServer((line, headers, out) -> {
+                range.set(headers.get("range"));
+                out.write(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-8/9\r\nContent-Length: 4\r\n\r\ntail".getBytes(
+                        StandardCharsets.US_ASCII
+                    )
+                );
+            })
+        ) {
+            JSONArray manifest = new JSONArray()
+                .put(new JSONObject().put("file_name", "slow.js").put("file_hash", hash).put("download_url", slow.url()))
+                .put(new JSONObject().put("file_name", "missing.js").put("file_hash", hash).put("download_url", missing.url()));
+            Method method = DownloadService.class.getDeclaredMethod(
+                "handleManifestDownload",
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                JSONArray.class
+            );
+            method.setAccessible(true);
+            // The first future cannot finish until the second task cancels its call.
+            Future<InvocationTargetException> failure = executor.submit(() ->
+                assertThrows(InvocationTargetException.class, () ->
+                    method.invoke(worker, "id12345678", temporary.getRoot().getAbsolutePath(), "dest", "1.0.0", "", "", manifest)
+                )
+            );
+            assertTrue(requested.await(5, TimeUnit.SECONDS));
+            assertTrue(failure.get(5, TimeUnit.SECONDS).getCause().getMessage().contains("One or more files failed"));
+            assertEquals("bytes=5-", range.get());
+            assertEquals("saved", Files.readString(partial.toPath()));
+            verify(logger).error(org.mockito.ArgumentMatchers.startsWith("Error processing file: missing.js "));
+            verify(logger, times(1)).error(org.mockito.ArgumentMatchers.startsWith("Error processing file: "));
+
+            // Retry under the same WorkManager ID. The peer must have released its partial.
+            range.set(null);
+            manifest.remove(1);
+            manifest.getJSONObject(0).put("download_url", retry.url());
+            method.invoke(
+                new DownloadService(context, params),
+                "id12345678",
+                temporary.getRoot().getAbsolutePath(),
+                "dest",
+                "1.0.0",
+                "",
+                "",
+                manifest
+            );
+            assertEquals("bytes=5-", range.get());
+            assertEquals("savedtail", Files.readString(new File(temporary.getRoot(), "dest/slow.js").toPath()));
+            assertFalse(partial.exists());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void manifestCancellationGuardsRegistrationAndResponseHandoff() throws Exception {
+        DownloadService worker = new DownloadService(RuntimeEnvironment.getApplication(), mock(WorkerParameters.class));
+        Method execute = DownloadService.class.getDeclaredMethod(
+            "executeTrackedCall",
+            Call.class,
+            java.util.function.BooleanSupplier.class
+        );
+        execute.setAccessible(true);
+
+        // A cancellation sweep can finish between the initial check and registration.
+        Call late = mock(Call.class);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        java.util.function.BooleanSupplier duringRegistration = () -> cancelled.getAndSet(true);
+        InvocationTargetException before = assertThrows(InvocationTargetException.class, () ->
+            execute.invoke(worker, late, duringRegistration)
+        );
+        assertEquals("download_stopped", before.getCause().getMessage());
+        verify(late).cancel();
+        verify(late, times(0)).execute();
+
+        // OkHttp can still return headers when cancellation races with execute().
+        cancelled.set(false);
+        Call inFlight = mock(Call.class);
+        Response response = mock(Response.class);
+        when(inFlight.execute()).thenAnswer((invocation) -> {
+            cancelled.set(true);
+            return response;
+        });
+        java.util.function.BooleanSupplier duringRequest = cancelled::get;
+        InvocationTargetException after = assertThrows(InvocationTargetException.class, () ->
+            execute.invoke(worker, inFlight, duringRequest)
+        );
+        assertEquals("download_stopped", after.getCause().getMessage());
+        verify(inFlight).cancel();
+        verify(response).close();
+    }
+
+    @Test
     public void handleManifestDownloadRejectsEmptyManifest() throws Exception {
         DownloadService.setLogger(new Logger("test"));
         DownloadService worker = createDownloadServiceMock();
