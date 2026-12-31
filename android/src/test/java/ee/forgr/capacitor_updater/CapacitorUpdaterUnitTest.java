@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
@@ -3423,6 +3424,38 @@ public class CapacitorUpdaterUnitTest {
                 assertNotNull("the session that stays keeps its fallback", updater.getPreviewFallbackBundle());
                 assertEquals("fallback-id", updater.getPreviewFallbackBundle().getId());
             }
+        }
+    }
+
+    @Test
+    public void testPreviewMenuSkipsBundleReadsWithoutSessions() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+            final String key = "CapacitorUpdater.previewSessions";
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "prefs", prefs);
+            when(prefs.getString(key, null)).thenReturn(null, "  ", "{}", "{");
+            when(prefs.edit()).thenReturn(editor);
+            when(editor.remove(key)).thenReturn(editor);
+
+            assertEquals("Missing sessions", 0, plugin.previewMenuPreviews().length());
+            assertEquals("Blank sessions", 0, plugin.previewMenuPreviews().length());
+            assertEquals("Empty sessions", 0, plugin.previewMenuPreviews().length());
+            verifyNoInteractions(editor);
+
+            assertEquals("Malformed sessions", 0, plugin.previewMenuPreviews().length());
+            verify(editor).remove(key);
+            verify(editor).apply();
+            verifyNoInteractions(updater);
         }
     }
 
@@ -12283,6 +12316,130 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testManifestRetriesNeverChangeALaunchWithASplashTimeout() throws Exception {
+        assertManifestRetriesDuringLaunch("always", 10_000, true);
+    }
+
+    @Test
+    public void testManifestRetriesStayQuickForALaunchWithoutASplashTimeout() throws Exception {
+        assertManifestRetriesDuringLaunch("always", 0, true);
+        // This mode clears its own flag as soon as the check starts.
+        assertManifestRetriesDuringLaunch("atInstall", 0, true);
+    }
+
+    @Test
+    public void testManifestRetriesRideOutDropsInTheDefaultBackgroundMode() throws Exception {
+        assertManifestRetriesDuringLaunch("atBackground", 10_000, false);
+    }
+
+    /** Runs the retries of any download, related or not, while the launch check of {@code mode} is running. */
+    private void assertManifestRetriesDuringLaunch(final String mode, final int timeoutMs, final boolean launchWaits) throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(new CapgoUpdater(null), new ArrayList<>());
+            plugin.setAutoUpdateModeForTesting(mode);
+            setPrivateField(plugin, "wasRecentlyInstalledOrUpdated", true);
+            setPrivateField(plugin, "autoSplashscreen", true);
+            setPrivateField(plugin, "autoSplashscreenTimeout", timeoutMs);
+            assertTrue("no launch is waiting yet", ridesOutManifestOutage(plugin, 5_000));
+
+            plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
+            invokeBackgroundDownload(plugin);
+            final boolean splashTimer = plugin.hasSplashscreenTimeoutScheduledForTesting();
+            final Object generation = getPrivateField(plugin, "splashscreenTimeoutGeneration");
+            final Object directUpdate = plugin.implementation.directUpdate;
+            assertEquals(launchWaits && timeoutMs > 0, splashTimer);
+
+            assertEquals(launchWaits, plugin.isLaunchWaitingForUpdate());
+            assertEquals(!launchWaits, ridesOutManifestOutage(plugin, 1_000));
+            assertEquals(!launchWaits, ridesOutManifestOutage(plugin, 5_000));
+
+            // The retries only looked.
+            assertEquals(splashTimer, plugin.hasSplashscreenTimeoutScheduledForTesting());
+            assertEquals(generation, getPrivateField(plugin, "splashscreenTimeoutGeneration"));
+            assertEquals(directUpdate, plugin.implementation.directUpdate);
+            assertEquals(false, getPrivateField(plugin, "autoSplashscreenTimedOut"));
+
+            if (splashTimer) {
+                final ArgumentCaptor<Runnable> timeout = ArgumentCaptor.forClass(Runnable.class);
+                verify(handlers.constructed().get(0)).postDelayed(timeout.capture(), eq((long) timeoutMs));
+                timeout.getValue().run();
+            } else {
+                final Method finishCheck = CapacitorUpdaterPlugin.class.getDeclaredMethod("clearBackgroundDownloadState");
+                finishCheck.setAccessible(true);
+                finishCheck.invoke(plugin);
+            }
+            assertTrue("the launch no longer waits", ridesOutManifestOutage(plugin, 5_000));
+        }
+    }
+
+    @Test
+    public void testManifestRetriesRideOutDropsPastThePausedSplashDeadline() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class);
+            MockedStatic<CapConfig> configMock = mockStatic(CapConfig.class)
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+            configMock.when(() -> CapConfig.loadDefault(any())).thenReturn(mock(CapConfig.class));
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(persistentQueuedInstallUpdater(), new ArrayList<>());
+            plugin.setAutoUpdateModeForTesting("always");
+            setPrivateField(plugin, "autoSplashscreen", true);
+            setPrivateField(plugin, "autoSplashscreenTimeout", 10_000);
+            plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
+            invokeBackgroundDownload(plugin);
+
+            // The direct download is in flight: the timer pauses, the attempt and its deadline stay.
+            plugin.appMovedToBackground();
+            assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            assertEquals(true, getPrivateField(plugin, "launchSplashAttemptActive"));
+            assertFalse("the launch still waits", ridesOutManifestOutage(plugin, 3_000));
+
+            final long deadline = plugin.monotonicNowMs() - 1;
+            final Object generation = getPrivateField(plugin, "splashscreenTimeoutGeneration");
+            setPrivateField(plugin, "launchSplashDeadlineMs", deadline);
+            assertTrue("nothing waits past the deadline", ridesOutManifestOutage(plugin, 3_000));
+
+            // The retries only looked.
+            assertEquals(true, getPrivateField(plugin, "launchSplashAttemptActive"));
+            assertEquals(deadline, getPrivateField(plugin, "launchSplashDeadlineMs"));
+            assertEquals(generation, getPrivateField(plugin, "splashscreenTimeoutGeneration"));
+            assertEquals(false, getPrivateField(plugin, "autoSplashscreenTimedOut"));
+        }
+    }
+
+    private static boolean ridesOutManifestOutage(final CapacitorUpdaterPlugin plugin, final long outageMs) throws Exception {
+        final java.util.function.LongSupplier clock = ManifestRetries.clock;
+        final ManifestRetries.Pause pause = ManifestRetries.pause;
+        final AtomicLong now = new AtomicLong();
+        ManifestRetries.clock = now::get;
+        ManifestRetries.pause = now::addAndGet;
+        try {
+            final ManifestRetries retries = new ManifestRetries(
+                ManifestRetries.MAX_ATTEMPTS,
+                () -> false,
+                plugin::isLaunchWaitingForUpdate
+            );
+            for (int attempt = 1; now.get() < outageMs; attempt++) {
+                if (!retries.await(attempt, () -> false)) {
+                    assertEquals(ManifestRetries.QUICK_ATTEMPTS, attempt);
+                    return false;
+                }
+            }
+            return true;
+        } finally {
+            ManifestRetries.clock = clock;
+            ManifestRetries.pause = pause;
+        }
+    }
+
+    @Test
     public void testRepeatedForegroundPreservesOriginalSplashDeadline() throws Exception {
         assertRepeatedForegroundPreservesSplashDeadline(false);
     }
@@ -15921,6 +16078,29 @@ public class CapacitorUpdaterUnitTest {
             live.shutdown(false);
             headlessA.shutdown(false);
             headlessB.shutdown(false);
+        }
+    }
+
+    @Test
+    public void deleteBurstPreservesEarlierStatsAtCapacity() {
+        final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+        updater.statsUrl = "https://example.com/stats";
+        updater.prefs = mock(SharedPreferences.class);
+        updater.CAP_SERVER_PATH = "server-path";
+        when(updater.prefs.getString("server-path", "public")).thenReturn("public");
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            updater.sendStats("download_fail", "previous");
+            for (int i = 0; i < 250; i++) {
+                updater.sendStats("delete", "obsolete-" + i);
+            }
+            final List<String> actions = updater.pendingStatsActionsForTests();
+            assertEquals(200, actions.size());
+            assertEquals("download_fail", actions.get(0));
+            assertEquals(199, java.util.Collections.frequency(actions, "delete"));
+        } finally {
+            updater.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
         }
     }
 

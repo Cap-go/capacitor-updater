@@ -50,6 +50,46 @@ final class BuiltinHashesTests: XCTestCase {
         try data.write(to: builtinFolder.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
     }
 
+    func testDownloadManifestLoadsBuiltinTableOnlyAfterCacheMiss() throws {
+        implementation.setLogger(Logger.quietForTests())
+        defer { implementation.shutdown() }
+        let server = try LoopbackHTTPServer()
+        defer { server.stop() }
+        server.respond { _ in .init(status: 404, body: Data()) }
+        implementation.httpsOnly = false
+
+        let manager = FileManager.default
+        let cache = manager.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("capgo_downloads")
+        try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+        let prefix = UUID().uuidString
+        let names = ["\(prefix).js", "\(prefix)-legacy.js.br", "\(prefix)-one.js", "\(prefix)-two.js"]
+        let payload = Data(prefix.utf8)
+        let hasher = CryptoCipher.RunningChecksum()
+        hasher.update(payload)
+        let hash = hasher.hex()
+        let cached = names.prefix(2).map { cache.appendingPathComponent("\(hash)_\($0)") }
+        defer {
+            for file in cached { try? manager.removeItem(at: file) }
+        }
+        for file in cached { try payload.write(to: file) }
+        for name in names.suffix(2) { try payload.write(to: builtinFolder.appendingPathComponent(name)) }
+        try writeHashTable(files: [names[2]: hash, names[3]: hash])
+
+        let manifest = names.map { ManifestEntry(file_name: $0, file_hash: hash, download_url: server.baseURL.absoluteString) }
+        for (entries, expectedLoads) in [(Array(manifest.prefix(2)), 0), (manifest, 1)] {
+            let bundle = try implementation.downloadManifest(manifest: entries, version: "1.0.\(expectedLoads)", sessionKey: "")
+            defer { _ = implementation.delete(id: bundle.getId(), removeInfo: true) }
+            XCTAssertEqual(implementation.builtinHashesTableLoadCount, expectedLoads)
+            XCTAssertTrue(server.requests.isEmpty)
+            let directory = try implementation.getBundleDirectory(id: bundle.getId())
+            for entry in entries {
+                let name = try XCTUnwrap(entry.file_name)
+                let target = try CapgoUpdater.resolveManifestTargetPath(baseDirectory: directory, fileName: name)
+                XCTAssertEqual(try Data(contentsOf: target), payload)
+            }
+        }
+    }
+
     func testGetMissingBundleFilesFallsBackToHashingWhenTableSizeStale() throws {
         let content = "stale size row \(UUID().uuidString)"
         let fileURL = builtinFolder.appendingPathComponent("index.html")
@@ -107,6 +147,29 @@ final class BuiltinHashesTests: XCTestCase {
         let manifest = [
             ManifestEntry(file_name: "app.js", file_hash: hash, download_url: nil)
         ]
+        XCTAssertTrue(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").isEmpty)
+    }
+
+    func testBuiltinTableAcceptsOnly64ASCIIHexDigits() throws {
+        let mixed = String(repeating: "09aAfFbC", count: 8)
+        let prefix = String(repeating: "a", count: 63)
+        let invalid = [
+            prefix, mixed + "0", prefix + "g", prefix + ":", prefix + "Ａ",
+            prefix + "a\u{301}", prefix + "👩‍💻", String(repeating: "é", count: 32)
+        ]
+        var files: [String: Any] = ["mixed.js": mixed]
+        try Data("different content".utf8).write(to: builtinFolder.appendingPathComponent("mixed.js"))
+        var manifest = [ManifestEntry(file_name: "mixed.js", file_hash: mixed.lowercased(), download_url: nil)]
+        for (index, hash) in invalid.enumerated() {
+            let name = "invalid-\(index).js"
+            let url = builtinFolder.appendingPathComponent(name)
+            try Data(UUID().uuidString.utf8).write(to: url)
+            files[name] = ["sha256": hash]
+            // Invalid rows must fall back to the file checksum.
+            manifest.append(ManifestEntry(file_name: name, file_hash: CryptoCipher.calcChecksum(filePath: url), download_url: nil))
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["files": files])
+        try data.write(to: builtinFolder.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
         XCTAssertTrue(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").isEmpty)
     }
 

@@ -223,17 +223,7 @@ public class Logger {
             label = labels.get(level);
         }
 
-        // If the label is ASCII, surround it with []
-        String format;
-
-        if (label != null && !label.isEmpty()) {
-            format = label.charAt(0) <= 127 ? "[%s]: %s" : "%s %s";
-        } else {
-            label = "";
-            format = "%s%s";
-        }
-
-        String formattedMessage = String.format(format, label, message);
+        String formattedMessage = formatLogMessage(label, message);
 
         if (tag == null || tag.isEmpty()) {
             tag = this.tag;
@@ -269,6 +259,19 @@ public class Logger {
         }
     }
 
+    @NonNull
+    static String formatLogMessage(@Nullable String label, @Nullable String message) {
+        String safeMessage = message != null ? message : "null";
+        if (label != null && !label.isEmpty()) {
+            // If the label is ASCII, surround it with []
+            if (label.charAt(0) <= 127) {
+                return "[" + label + "]: " + safeMessage;
+            }
+            return label + " " + safeMessage;
+        }
+        return safeMessage;
+    }
+
     @Nullable
     static String consoleMethodForLevel(@NonNull LogLevel level) {
         switch (level) {
@@ -292,6 +295,11 @@ public class Logger {
 
     @NonNull
     static String capWebViewLogPayload(@NonNull String payload) {
+        // UTF-8 needs at most three bytes per UTF-16 code unit (four per surrogate pair).
+        if (payload.length() <= MAX_WEBVIEW_LOG_PAYLOAD_CHARS / 3) {
+            return payload;
+        }
+
         CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE);
