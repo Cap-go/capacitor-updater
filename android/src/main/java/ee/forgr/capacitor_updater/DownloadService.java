@@ -3320,7 +3320,7 @@ public class DownloadService extends Worker {
         if (!cacheFolder.exists() && !cacheFolder.mkdirs()) {
             throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
         }
-        File partial = manifestPartialFile(cacheFolder, getId().toString(), expectedHash, relativeName);
+        File partial = manifestPartialFileForOwner(cacheFolder, manifestPartialOwner(), expectedHash, relativeName);
         File workFile = null;
         MessageDigest plainDigest = null;
         File fresh = null;
@@ -4255,8 +4255,19 @@ public class DownloadService extends Worker {
     }
 
     // WorkManager retains its UUID across retries. Bundle IDs can be shared across versions.
+    private String partialOwner;
+
+    // Only network transfers need a partial. Concurrent manifest downloads share this WorkRequest ID.
+    private synchronized String manifestPartialOwner() {
+        if (partialOwner == null) partialOwner = CryptoCipher.shortPathKey(getId().toString());
+        return partialOwner;
+    }
+
     static File manifestPartialFile(File cacheDir, String requestId, String hash, String fileName) {
-        String owner = CryptoCipher.shortPathKey(requestId == null ? "" : requestId);
+        return manifestPartialFileForOwner(cacheDir, CryptoCipher.shortPathKey(requestId), hash, fileName);
+    }
+
+    private static File manifestPartialFileForOwner(File cacheDir, String owner, String hash, String fileName) {
         String token = safePartialToken(fileName);
         if (CapgoUpdater.isSafeCacheHash(hash) && hash.length() == 64) {
             return new File(cacheDir, "partial_" + owner + "_" + hash + "_" + token + ".tmp");
