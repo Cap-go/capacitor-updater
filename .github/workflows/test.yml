@@ -405,6 +405,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
+              -only-testing:CapacitorUpdaterPluginTests/CompletedDownloadFingerprintsTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
           - shard: rest-b
             parallel_testing: '0'

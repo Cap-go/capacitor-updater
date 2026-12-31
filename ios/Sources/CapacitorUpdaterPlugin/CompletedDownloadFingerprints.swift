@@ -9,7 +9,7 @@ enum CompletedDownloadFingerprint: Equatable {
     case manifest([ManifestFingerprintEntry])
 }
 
-/// Access under the plugin's downloadLock. Storage probes run outside it.
+/// Access under the plugin's downloadLock. Bulk storage scans run outside it.
 struct CompletedDownloadFingerprints {
     struct Candidate {
         let id: String
@@ -21,6 +21,7 @@ struct CompletedDownloadFingerprints {
     private var generation: UInt64 = 0
     private var manifestCount = 0
     private var skipsRemaining = 0
+    private var deferredGeneration: UInt64?
 
     subscript(id: String) -> CompletedDownloadFingerprint? {
         records[id]?.fingerprint
@@ -53,12 +54,22 @@ struct CompletedDownloadFingerprints {
         // cleanup whenever a potentially large, reuse-authorizing manifest is present.
         if manifestCount == 0 && skipsRemaining > 0 {
             skipsRemaining -= 1
+            deferredGeneration = generation
             return []
         }
+        deferredGeneration = nil
         skipsRemaining = Self.threshold - 1
         return records.compactMap { key, record in
             key == id ? nil : Candidate(id: key, generation: record.generation)
         }
+    }
+
+    // A ZIP marker can veto legacy manifest reuse, even if a queued copy replaces
+    // the lookup result. Recheck only the row that can supply this fallback. The
+    // most recent completion was exempt from the deferred sweep.
+    func needsStorageCheckBeforeManifest(id: String) -> Bool {
+        guard let deferredGeneration, let record = records[id] else { return false }
+        return record.generation < deferredGeneration && record.fingerprint == .zip
     }
 
     mutating func removeIfUnchanged(_ candidate: Candidate) {

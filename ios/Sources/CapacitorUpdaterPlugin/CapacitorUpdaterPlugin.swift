@@ -2218,6 +2218,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
         let existing = matchingManifestCopy ?? diskMatch
+        // Keep this single storage check atomic with the version lookup and fingerprint read.
+        if requestedManifest != nil, let id = (existing ?? registryMatch)?.getId(),
+           self.completedDownloadFingerprintsByBundleId.needsStorageCheckBeforeManifest(id: id),
+           !self.implementation.hasStoredDownloadedBundle(id: id) {
+            self.completedDownloadFingerprintsByBundleId.removeValue(forKey: id)
+        }
         let recordedFingerprint = existing.flatMap { self.completedDownloadFingerprintsByBundleId[$0.getId()] }
         return VersionDownloadSnapshot(
             inFlight: inFlight,

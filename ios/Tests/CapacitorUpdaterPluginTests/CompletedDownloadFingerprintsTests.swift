@@ -15,6 +15,26 @@ final class CompletedDownloadFingerprintsTests: XCTestCase {
         XCTAssertEqual(store.ids.count, 200)
     }
 
+    func testOnlyDeferredZipCandidatesNeedRevalidationBeforeManifestReuse() {
+        var store = CompletedDownloadFingerprints()
+        for index in 0..<17 {
+            _ = store.record(id: String(index), fingerprint: .zip)
+        }
+        XCTAssertFalse(store.needsStorageCheckBeforeManifest(id: "0"))
+        XCTAssertTrue(store.record(id: "latest", fingerprint: .zip).isEmpty)
+        XCTAssertTrue(store.needsStorageCheckBeforeManifest(id: "0"))
+        XCTAssertTrue(store.needsStorageCheckBeforeManifest(id: "16"))
+        XCTAssertFalse(store.needsStorageCheckBeforeManifest(id: "latest"))
+        XCTAssertFalse(store.needsStorageCheckBeforeManifest(id: "unknown"))
+        store.removeValue(forKey: "0")
+        XCTAssertFalse(store.needsStorageCheckBeforeManifest(id: "0"))
+        _ = store.record(id: "16", fingerprint: .zip)
+        XCTAssertFalse(store.needsStorageCheckBeforeManifest(id: "16"))
+        XCTAssertTrue(store.needsStorageCheckBeforeManifest(id: "latest"))
+        XCTAssertFalse(store.record(id: "manifest", fingerprint: .manifest([])).isEmpty)
+        XCTAssertFalse(store.needsStorageCheckBeforeManifest(id: "latest"))
+    }
+
     func testMixedPruningAndManualRemovalResetThreshold() {
         var store = CompletedDownloadFingerprints()
         for index in 0..<17 {
