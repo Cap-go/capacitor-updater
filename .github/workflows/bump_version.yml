@@ -79,6 +79,34 @@ jobs:
       - name: Create version bump development
         if: github.ref == 'refs/heads/development'
         run: bunx capacitor-plugin-standard-version@2.0.19 --prerelease alpha --skip.changelog
+      - name: Block a plugin major that does not follow Capacitor
+        # Our plugin major always equals the @capacitor/core major. Never remove this step.
+        run: |
+          node <<'EOF'
+          const { execSync } = require('node:child_process');
+          const pkg = require('./package.json');
+          const range = ['peerDependencies', 'devDependencies', 'dependencies']
+            .map((field) => (pkg[field] || {})['@capacitor/core'])
+            .find(Boolean);
+          if (!range) {
+            console.log('No @capacitor/core dependency, nothing to check.');
+            process.exit(0);
+          }
+          const capacitorMajor = Number((range.match(/\d+/) || [])[0]);
+          const major = Number(pkg.version.split('.')[0]);
+          let previousMajor = major;
+          try {
+            previousMajor = Number(JSON.parse(execSync('git show HEAD~1:package.json').toString()).version.split('.')[0]);
+          } catch {}
+          if (major > capacitorMajor || (major !== previousMajor && major !== capacitorMajor)) {
+            console.error(
+              `::error::Version ${pkg.version} breaks the rule: the plugin major must follow @capacitor/core (${range} -> ${capacitorMajor}). ` +
+                'Breaking changes ship as a minor until Capacitor itself releases a new major.',
+            );
+            process.exit(1);
+          }
+          console.log(`Version ${pkg.version} follows Capacitor ${capacitorMajor}.`);
+          EOF
       - name: Tag existing version on versioned branches
         if: github.ref == 'refs/heads/v5' || github.ref == 'refs/heads/v6' || github.ref == 'refs/heads/v7' || github.ref == 'refs/heads/v8'
         run: |
