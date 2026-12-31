@@ -115,6 +115,33 @@ final class ZipArchiveReaderTests: XCTestCase {
         XCTAssertEqual(reader.entries.map(\.path), ["caf\u{E9}.txt", "\u{E9}.txt"])
     }
 
+    func testRawNamesMatchFoundationAcrossZipFormats() throws {
+        let dosLatinUS = CFStringEncoding(CFStringEncodings.dosLatinUS.rawValue)
+        let cp437 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(dosLatinUS))
+        let names = [
+            Data(), Data(32...126), Data(repeating: 65, count: 128), Data(repeating: 66, count: 129),
+            Data("assets/café/🍎.js".utf8), Data([0xC0, 0xAF]), Data([0xE2, 0x82]), Data([0xED, 0xA0, 0x80])
+        ] + (UInt8.min...UInt8.max).map { Data([65, $0, 66]) }
+        var writer = TestZipWriter()
+        var expected: [[UInt8]] = []
+        for name in names {
+            for flags: UInt16 in [0, 0x0800] {
+                var spec = TestZipWriter.EntrySpec(path: "", data: Data())
+                spec.generalPurposeFlags = flags
+                spec.rawName = name
+                writer.add(spec)
+                expected.append(Array((String(data: name, encoding: flags == 0 ? cp437 : .utf8) ?? "").utf8))
+            }
+        }
+        for zip64 in [false, true] {
+            let reader = try ZipArchiveReader(url: try writeZip(writer, zip64: zip64))
+            XCTAssertEqual(reader.entries.count, expected.count)
+            for (index, pair) in zip(reader.entries, expected).enumerated() {
+                XCTAssertEqual(Array(pair.0.path.utf8), pair.1, "Entry \(index), ZIP64 \(zip64)")
+            }
+        }
+    }
+
     func testReadsZip64Archive() throws {
         let payload = compressibleData(count: 50_000)
         var writer = TestZipWriter()
