@@ -122,14 +122,15 @@ create_or_update_conflict_issue() {
 
 merge_main_preferred() {
   local commit_message="$1"
+  local main_ref="${2:-origin/main}"
 
-  if git merge origin/main --no-edit -m "$commit_message"; then
+  if git merge "$main_ref" --no-edit -m "$commit_message"; then
     return 0
   fi
 
   git merge --abort || true
 
-  if git merge origin/main -X theirs --no-edit -m "$commit_message"; then
+  if git merge "$main_ref" -X theirs --no-edit -m "$commit_message"; then
     return 0
   fi
 

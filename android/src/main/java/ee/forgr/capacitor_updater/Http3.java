@@ -47,6 +47,26 @@ final class Http3 {
         private Download() {}
     }
 
+    /** Request tag on responses HttpEngine served, so a caller can tell an engine body from an OkHttp one. */
+    static final class ServedByEngine {
+
+        static final ServedByEngine TAG = new ServedByEngine();
+
+        private ServedByEngine() {}
+    }
+
+    /** Request tag marking requests that require {@code Accept-Encoding: identity} (routed to OkHttp). */
+    static final class IdentityEncoding {
+
+        static final IdentityEncoding TAG = new IdentityEncoding();
+
+        private IdentityEncoding() {}
+    }
+
+    static boolean servedByEngine(@Nullable Response response) {
+        return response != null && response.request().tag(ServedByEngine.class) != null;
+    }
+
     /** Runs one tagged download outside OkHttp's network stack. */
     interface Transport {
         @NonNull
@@ -71,18 +91,38 @@ final class Http3 {
     }
 
     /**
+     * No response headers within the full header-wait budget, without an engine stall (a cold host still setting up
+     * its connection). Nothing reached the caller, so the download retries once on OkHttp, but HTTP/3 stays on for
+     * other downloads: a slow handshake to one host is not an engine failure.
+     */
+    static final class EngineHeaderTimeoutException extends SocketTimeoutException {
+
+        EngineHeaderTimeoutException(String message) {
+            super(message);
+        }
+    }
+
+    /**
      * How long the whole engine may stay silent, while downloads wait on it, before they move to OkHttp. A live
      * connection with requests in flight answers in a few round trips, far below this.
      */
     static final long STALL_MS = 500;
     /** After a stall, new downloads skip the engine for this long instead of each paying the stall again. */
     static final long STALL_COOLDOWN_MS = 60_000;
+    private static final String ACCEPT_ENCODING_HEADER = "Accept-Encoding";
+    private static final String IDENTITY_ENCODING = "identity";
 
     private static volatile Transport transport;
     private static volatile boolean enabled = true;
     // System.nanoTime() until which downloads skip the engine after a stall; only read while stalledOnce is true.
     private static volatile long suspendedUntilNanos;
     private static volatile boolean stalledOnce;
+    // Same cooldown, but set only by a confirmed engine stall (no progress while requests waited on it). Only this
+    // arms early cancellation of bodies already streaming; an ordinary body read timeout just reroutes new requests.
+    private static volatile long stallConfirmedUntilNanos;
+    private static volatile boolean stallConfirmedOnce;
+    // Serializes cooldown writes so a delayed writer never replaces a later deadline with an earlier one.
+    private static final Object COOLDOWN_LOCK = new Object();
     // True once the plugin or the headless worker applied the http3 config in this process.
     private static volatile boolean configured;
     // Guards the configured check plus the enabled write, kept apart from init() so it never waits on engine setup.
@@ -129,7 +169,11 @@ final class Http3 {
 
     /** Builds the shared engine once per process. Safe to call before every download. */
     static void init(@NonNull Context context, @Nullable Logger logger) {
-        if (transport != null || !enabled) {
+        init(context, logger, enabled);
+    }
+
+    static void init(Context context, Logger logger, boolean allowed) {
+        if (transport != null || !allowed) {
             return;
         }
         int sdkInt = Build.VERSION.SDK_INT;
@@ -139,7 +183,7 @@ final class Http3 {
         } catch (RuntimeException e) {
             extension = 0;
         }
-        init(context, logger, sdkInt, extension, HttpEngineTransport::create);
+        initializeEngine(context, logger, sdkInt, extension, HttpEngineTransport::create);
     }
 
     static synchronized void init(
@@ -149,7 +193,17 @@ final class Http3 {
         int sExtensionVersion,
         @NonNull TransportFactory factory
     ) {
-        if (initialized || !enabled) {
+        if (enabled) initializeEngine(context, logger, sdkInt, sExtensionVersion, factory);
+    }
+
+    private static synchronized void initializeEngine(
+        Context context,
+        Logger logger,
+        int sdkInt,
+        int sExtensionVersion,
+        TransportFactory factory
+    ) {
+        if (initialized) {
             return;
         }
         initialized = true;
@@ -176,12 +230,43 @@ final class Http3 {
 
     /** Called when the engine stalled: downloads use OkHttp for {@link #STALL_COOLDOWN_MS}. */
     static void suspendAfterStall(long nowNanos) {
-        suspendedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
+        long until = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
+        synchronized (COOLDOWN_LOCK) {
+            extendSuspension(until);
+            if (!stallConfirmedOnce || until - stallConfirmedUntilNanos > 0) {
+                stallConfirmedUntilNanos = until;
+            }
+            stallConfirmedOnce = true;
+        }
+    }
+
+    /**
+     * Called when a body read timed out: new downloads use OkHttp for {@link #STALL_COOLDOWN_MS}, but bodies already
+     * streaming on the engine keep their normal read timeout, because one slow response does not prove the engine stalled.
+     */
+    static void suspendAfterBodyTimeout(long nowNanos) {
+        long until = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
+        synchronized (COOLDOWN_LOCK) {
+            extendSuspension(until);
+        }
+    }
+
+    /** Keeps the later reroute deadline; callers hold {@link #COOLDOWN_LOCK}. */
+    private static void extendSuspension(long untilNanos) {
+        if (!stalledOnce || untilNanos - suspendedUntilNanos > 0) {
+            suspendedUntilNanos = untilNanos;
+        }
         stalledOnce = true;
     }
 
+    /** Whether new downloads skip the engine (after a confirmed stall or a body read timeout). */
     static boolean isSuspended(long nowNanos) {
         return stalledOnce && nowNanos - suspendedUntilNanos < 0;
+    }
+
+    /** Whether a confirmed engine stall is recent enough to cancel silent bodies early. */
+    static boolean isStallConfirmed(long nowNanos) {
+        return stallConfirmedOnce && nowNanos - stallConfirmedUntilNanos < 0;
     }
 
     /** Test hook: forget the engine so the next init() starts over. */
@@ -189,6 +274,7 @@ final class Http3 {
         transport = null;
         initialized = false;
         stalledOnce = false;
+        stallConfirmedOnce = false;
         synchronized (OPTION_LOCK) {
             enabled = true;
             configured = false;
@@ -200,14 +286,46 @@ final class Http3 {
         return builder.tag(Download.class, Download.TAG);
     }
 
+    @NonNull
+    static Request.Builder markIdentityEncoding(@NonNull Request.Builder builder) {
+        return builder.tag(IdentityEncoding.class, IdentityEncoding.TAG).header(ACCEPT_ENCODING_HEADER, IDENTITY_ENCODING);
+    }
+
+    /**
+     * Cronet-backed {@code HttpEngine} silently ignores {@code Accept-Encoding} headers added via
+     * {@code UrlRequest.Builder.addHeader} and transparently decodes {@code gzip}/{@code br} responses.
+     * Identity-sensitive requests (explicit {@code Accept-Encoding: identity}, pre-compressed {@code .br}
+     * assets, and encrypted binary streams) must therefore run on OkHttp, which honors explicit
+     * {@code Accept-Encoding: identity}.
+     */
+    static boolean requiresIdentityEncoding(@NonNull Request request) {
+        if (request.tag(IdentityEncoding.class) != null) {
+            return true;
+        }
+        String acceptEncoding = request.header(ACCEPT_ENCODING_HEADER);
+        if (acceptEncoding != null) {
+            for (String token : acceptEncoding.split(",")) {
+                String coding = token.split(";", 2)[0].trim();
+                if (IDENTITY_ENCODING.equalsIgnoreCase(coding)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        String path = request.url().encodedPath().toLowerCase(Locale.ROOT);
+        return path.endsWith(".br") || path.endsWith(".enc");
+    }
+
     static boolean shouldUseEngine(@NonNull Request request) {
+        DownloadService.ManifestTransport policy = request.tag(DownloadService.ManifestTransport.class);
         return (
-            enabled &&
+            (policy == null ? enabled : policy.http3) &&
             request.tag(Download.class) != null &&
             "GET".equals(request.method()) &&
             request.body() == null &&
             // HTTP/3 only exists over TLS, so plain http (local dev servers) keeps the OkHttp path.
             request.isHttps() &&
+            !requiresIdentityEncoding(request) &&
             !isSuspended(System.nanoTime())
         );
     }
@@ -224,6 +342,9 @@ final class Http3 {
             Request request = chain.request();
             Transport current = transport;
             if (current == null || !shouldUseEngine(request)) {
+                if (requiresIdentityEncoding(request) && request.header(ACCEPT_ENCODING_HEADER) == null) {
+                    request = request.newBuilder().header(ACCEPT_ENCODING_HEADER, IDENTITY_ENCODING).build();
+                }
                 Response response = chain.proceed(request);
                 if (request.tag(Download.class) != null) {
                     logProtocol("OkHttp", response.protocol().toString(), request.url(), response.code());
@@ -238,6 +359,15 @@ final class Http3 {
                 Logger logger = DownloadService.logger();
                 if (logger != null) {
                     logger.warn("HttpEngine stalled, download moved to OkHttp: " + stall.getMessage());
+                }
+                Response response = chain.proceed(request);
+                logProtocol("OkHttp", response.protocol().toString(), request.url(), response.code());
+                return response;
+            } catch (SocketTimeoutException timeout) {
+                // Same recovery for a cold host that never answered, without suspending HTTP/3 for other downloads.
+                Logger logger = DownloadService.logger();
+                if (logger != null) {
+                    logger.warn("HttpEngine header timeout, download moved to OkHttp: " + timeout.getMessage());
                 }
                 Response response = chain.proceed(request);
                 logProtocol("OkHttp", response.protocol().toString(), request.url(), response.code());
@@ -307,6 +437,15 @@ final class Http3 {
     static String safeHost(@Nullable String url) {
         HttpUrl parsed = url == null ? null : HttpUrl.parse(url);
         return parsed != null ? parsed.host() : "unknown host";
+    }
+
+    /**
+     * Connection identity for warmth tracking: scheme, host and effective port, so a redirect to another port of the
+     * same host is judged as a new connection. Logs keep {@link #safeHost(String)}.
+     */
+    static String connectionKey(@Nullable String url) {
+        HttpUrl parsed = url == null ? null : HttpUrl.parse(url);
+        return parsed != null ? parsed.scheme() + "://" + parsed.host() + ":" + parsed.port() : "unknown";
     }
 
     /** Same policy as the shared client's network interceptor, for redirects the engine follows itself. */

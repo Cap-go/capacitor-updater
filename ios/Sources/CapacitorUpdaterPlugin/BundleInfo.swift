@@ -130,7 +130,7 @@ import Foundation
     public func setStatus(status: String) -> BundleInfo {
         return BundleInfo(
             id: self.id, version: self.version,
-            status: BundleStatus(storedValue: status)!,
+            status: BundleStatus(storedValue: status) ?? self.status,
             downloaded: self.downloaded, checksum: self.checksum,
             link: self.link, comment: self.comment)
     }

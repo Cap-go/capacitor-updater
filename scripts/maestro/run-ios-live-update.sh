@@ -4,6 +4,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
+IOS_DRIVER_USED_BY_FLOW=0
+IOS_LIVE_DRIVER_READY=0
 # shellcheck source=scripts/maestro/start-fake-server.sh
 source "$ROOT_DIR/scripts/maestro/start-fake-server.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
@@ -98,7 +100,12 @@ else
   DERIVED_DATA_PATH="$(mktemp -d "${TMPDIR:-/tmp}/capgo-maestro-ios-derived-data.XXXXXX")"
 fi
 
-SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
+WAIT_FOR_BOOT="${CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT:-0}"
+if [[ "$WAIT_FOR_BOOT" == "1" ]]; then
+  SIMULATOR_ID=""
+else
+  SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
+fi
 APP_PATH="${CAPGO_MAESTRO_IOS_APP_PATH:-$DERIVED_DATA_PATH/Build/Products/Debug-iphonesimulator/App.app}"
 
 maestro_runtime_js() {
@@ -109,7 +116,247 @@ maestro_runtime_js() {
   node "$@"
 }
 
+# Maestro lists every Android device before each iOS run (avdmanager list avd, adb start-server,
+# emulator -list-avds) whenever it can reach an Android SDK. On macOS CI runners that cold probe
+# took 30-90 s of every iOS job, so iOS runs hide the Android SDK from Maestro.
+# Every variable Maestro 2.4.0 reads an Android SDK location from. All are unset for Maestro.
+IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)
+# The ones that name an SDK install root, whose tree is also removed from PATH. ANDROID_SDK_HOME
+# names the parent of .android and can be $HOME, which holds Maestro itself (~/.maestro/bin).
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
+
+ios_maestro_path() {
+  local entry=""
+  local filtered=""
+  local sdk_var=""
+  local sdk_dir=""
+  local hidden=0
+  local -a entries=()
+  local -a kept=()
+
+  # The extra ':' keeps a trailing empty field, which read would otherwise drop. Empty fields
+  # (the working directory) are kept like any other entry.
+  IFS=':' read -r -a entries <<< "$PATH:"
+  for entry in "${entries[@]}"; do
+    hidden=0
+    for sdk_var in "${IOS_MAESTRO_ANDROID_SDK_ROOT_VARS[@]}"; do
+      sdk_dir="${!sdk_var:-}"
+      if [[ -n "$sdk_dir" && ( "$entry" == "${sdk_dir%/}" || "$entry" == "${sdk_dir%/}/"* ) ]]; then
+        hidden=1
+        break
+      fi
+    done
+    if ((hidden)) || [[ "$entry" == */platform-tools || "$entry" == */platform-tools/ ]]; then
+      continue
+    fi
+    kept+=("$entry")
+  done
+  filtered="$(IFS=':'; printf '%s' "${kept[*]}")"
+  printf '%s\n' "$filtered"
+}
+
+# Maestro also lists physical iPhones with `xcrun devicectl list devices` before it picks the
+# simulator. On hosted macOS runners each call took 15-60 s, and warming devicectl up first did
+# not help. These runs only target a simulator, so Maestro gets an xcrun that answers that one
+# query with no devices and forwards every other call to the real xcrun.
+IOS_MAESTRO_BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/capgo-ios-maestro-bin.XXXXXX")"
+write_ios_maestro_xcrun() {
+  local bin_dir="$1"
+
+  cat >"$bin_dir/xcrun" <<'XCRUN'
+#!/bin/sh
+if [ "$#" -eq 5 ] && [ "$1" = devicectl ] && [ "$2" = --json-output ] && [ "$4" = list ] && [ "$5" = devices ]; then
+  printf '{"result":{"devices":[]}}\n' >"$3"
+  exit 0
+fi
+exec /usr/bin/xcrun "$@"
+XCRUN
+  chmod +x "$bin_dir/xcrun"
+}
+write_ios_maestro_xcrun "$IOS_MAESTRO_BIN_DIR"
+
+IOS_MAESTRO_ENV=(env)
+for ios_maestro_sdk_var in "${IOS_MAESTRO_ANDROID_SDK_VARS[@]}"; do
+  IOS_MAESTRO_ENV+=(-u "$ios_maestro_sdk_var")
+done
+IOS_MAESTRO_ENV+=("PATH=$IOS_MAESTRO_BIN_DIR:$(ios_maestro_path)")
+# Maestro probes the Android SDK on every run, even with `-p ios`: it starts avdmanager several
+# times through ANDROID_HOME and friends, which costs tens of seconds per call on CI runners.
+# These iOS-only scripts never need the Android SDK, so hide it. This runs only after
+# ios_maestro_path has read the SDK roots to drop their directories from Maestro's PATH.
+unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
+
+# Prints how long Maestro spent before selecting the device and before the first flow step.
+report_maestro_startup() {
+  local debug_log="$1"
+
+  [[ -f "$debug_log" ]] || return 0
+  awk '
+    function seconds(stamp, parts) {
+      split(stamp, parts, ":")
+      return parts[1] * 3600 + parts[2] * 60 + parts[3]
+    }
+    # Seconds since the first line, across one midnight.
+    function since_start(stamp, elapsed) {
+      elapsed = seconds(stamp) - start
+      return elapsed < 0 ? elapsed + 86400 : elapsed
+    }
+    NR == 1 { start = seconds($1); has_start = 1 }
+    !has_selected && /Selected device/ { selected = since_start($1); has_selected = 1 }
+    !has_flow && /Running flow/ { flow = since_start($1); has_flow = 1 }
+    END {
+      if (has_start && has_selected) {
+        printf "Maestro startup: device selection %.0fs", selected
+        if (has_flow) printf ", first flow step %.0fs", flow
+        printf "\n"
+      }
+    }
+  ' "$debug_log" || true
+}
+
+XCTEST_RUNNER_LOG_DIR="${CAPGO_MAESTRO_XCTEST_RUNNER_LOG_DIR:-$HOME/Library/Logs/maestro/xctest_runner_logs}"
+
+# Copies the XCTest driver logs of the flow attempt into its debug dir: the logs Maestro wrote after
+# the marker file or, when the attempt started no driver and its driver log is unchanged (a driver
+# warmed up or left by an earlier attempt, reused with --no-reinstall-driver), the latest driver log.
+keep_xctest_runner_logs() {
+  local marker="$1"
+  local debug_dir="$2"
+  local runner_log=""
+  local runner_logs=""
+
+  [[ -d "$XCTEST_RUNNER_LOG_DIR" && -f "$marker" ]] || return 0
+  # Diagnostics only: a find error (such as an unreadable subdirectory) must not fail the flow.
+  runner_logs="$(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' -newer "$marker" 2>/dev/null | sort || true)"
+  if [[ -z "$runner_logs" ]]; then
+    # Log names start with the driver start time, so the last one is the driver in use.
+    runner_logs="$(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' 2>/dev/null | sort | tail -n 1 || true)"
+  fi
+  [[ -n "$runner_logs" ]] || return 0
+  mkdir -p "$debug_dir"
+  while IFS= read -r runner_log; do
+    cp "$runner_log" "$debug_dir/" || true
+    report_xctest_runner_startup "$runner_log"
+  done <<< "$runner_logs"
+  return 0
+}
+
+# The attempt whose Maestro run is in progress, so a cancellation can still keep its runner logs.
+ACTIVE_FLOW_RESULTS_DIR=""
+
+# The background job running the active attempt's Maestro pipeline (run_flow waits on it, so a
+# cancellation signal is handled at once instead of after Maestro exits).
+MAESTRO_JOB_PID=""
+# Set while the Maestro job is being started and its PID is not recorded yet.
+MAESTRO_JOB_LAUNCHING=0
+PENDING_STOP_SIGNAL=""
+
+# Waits (at most about 1 s) until a process is stopped, or gone: kill returns before a signal sent to
+# another process takes effect.
+wait_until_stopped() {
+  local pid="$1"
+  local tries=0
+  local state=""
+  while [[ $tries -lt 50 ]]; do
+    state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+    if [[ -z "$state" || "$state" == *T* ]]; then
+      return 0
+    fi
+    sleep 0.02
+    tries=$((tries + 1))
+  done
+  return 0
+}
+
+# Sends TERM to a process and all its descendants, deepest first.
+# Each process is frozen, and seen stopped, before its children are listed, so it cannot start one
+# (such as Maestro, from the Python launcher) that the listing misses; it then gets TERM and resumes
+# to act on it.
+kill_process_tree() {
+  local pid="$1"
+  local child=""
+  kill -STOP "$pid" 2>/dev/null || true
+  wait_until_stopped "$pid"
+  for child in $(pgrep -P "$pid" 2>/dev/null); do
+    kill_process_tree "$child"
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  kill -CONT "$pid" 2>/dev/null || true
+}
+
+# INT/TERM handler of run_flow (the runner cancels with INT, then TERM): keeps the active attempt's
+# XCTest driver logs, stops its Maestro job, then ends the script with the same signal.
+stop_flow_on_signal() {
+  local signal="$1"
+  if [[ "$MAESTRO_JOB_LAUNCHING" == 1 && -z "$MAESTRO_JOB_PID" ]]; then
+    # The job is starting but its PID is not known yet: track_maestro_job finishes this stop.
+    PENDING_STOP_SIGNAL="$signal"
+    return 0
+  fi
+  if [[ -n "$ACTIVE_FLOW_RESULTS_DIR" ]]; then
+    keep_xctest_runner_logs "$ACTIVE_FLOW_RESULTS_DIR/.maestro-started" "$ACTIVE_FLOW_RESULTS_DIR/debug"
+  fi
+  if [[ -n "$MAESTRO_JOB_PID" ]]; then
+    kill_process_tree "$MAESTRO_JOB_PID"
+  fi
+  trap - INT TERM
+  kill -"$signal" "$$"
+}
+
+# Records the Maestro job just started in the background, then finishes a stop that arrived while it
+# was starting, so a signal at any point after the launch stops the job.
+track_maestro_job() {
+  MAESTRO_JOB_PID="$1"
+  MAESTRO_JOB_LAUNCHING=0
+  if [[ -n "$PENDING_STOP_SIGNAL" ]]; then
+    stop_flow_on_signal "$PENDING_STOP_SIGNAL"
+  fi
+}
+
+# Prints when Maestro's XCTest driver reached each startup step, counted from the xcodebuild start
+# (the log file name), so a driver that is not ready in time shows where it stopped.
+report_xctest_runner_startup() {
+  local runner_log="$1"
+  python3 - "$runner_log" <<'PY' || true
+import datetime
+import pathlib
+import re
+import sys
+
+path = pathlib.Path(sys.argv[1])
+name = re.match(r"xctest_runner_(\d{4}-\d{2}-\d{2}_\d{6})\.log$", path.name)
+if not name:
+    sys.exit(0)
+start = datetime.datetime.strptime(name.group(1), "%Y-%m-%d_%H%M%S")
+steps = [
+    # xcodebuild can prefix this line ("--- xcodebuild: WARNING:2026-...Runner[...] Running tests...").
+    ("runner launched", re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\S* \S*Runner\[\d+:\d+\].*Running tests\.\.\.")),
+    ("test suite started", re.compile(r"^Test Suite 'Selected tests' started at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")),
+    ("driver server started", re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\S* .*\[FlyingFox\] starting server")),
+]
+found = {}
+for line in path.read_text(errors="replace").splitlines():
+    for label, pattern in steps:
+        match = pattern.search(line)
+        if label not in found and match:
+            found[label] = datetime.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+parts = []
+for label, _ in steps:
+    if label in found:
+        parts.append(f"{label} {(found[label] - start).total_seconds():.0f}s")
+    else:
+        parts.append(f"{label} not seen")
+        break
+print(f"Maestro iOS driver ({path.name}): " + ", ".join(parts))
+PY
+}
+
 cleanup() {
+  if [[ -f "$IOS_MAESTRO_BIN_DIR/driver-started" ]]; then
+    run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
+  fi
+  rm -rf "$IOS_MAESTRO_BIN_DIR"
+
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -140,10 +387,14 @@ try:
 except subprocess.TimeoutExpired:
     sys.exit(124)
 
-sys.exit(completed.returncode)
+status = completed.returncode
+sys.exit(128 - status if status < 0 else status)
 PY
   return $?
 }
+
+# shellcheck source=scripts/maestro/ios-driver-timeout.sh
+source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 
 run_cleanup_command() {
   local timeout_seconds="$1"
@@ -357,12 +608,14 @@ reinstall_example_app() {
     run_cleanup_command 20 xcrun simctl uninstall "$SIMULATOR_ID" "$APP_ID"
   fi
 
-  xcrun simctl install "$SIMULATOR_ID" "$APP_PATH"
+  xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
   echo "Installed iOS app in $((SECONDS - started))s."
   ASSUME_CLEAN_INSTALL=0
 }
 
 reset_ios_maestro_driver() {
+  IOS_LIVE_DRIVER_READY=0
+  IOS_DRIVER_USED_BY_FLOW=0
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests
   run_cleanup_command 5 pkill -f 'maestro-driver-iosUITests'
@@ -372,7 +625,12 @@ reset_ios_maestro_driver() {
 control_server() {
   local action="$1"
   local scenario="$2"
-  curl --silent --show-error --fail -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null
+  # Control calls are instant on a healthy fake server: bound them so a hung server fails the step instead of the job.
+  if ! curl --silent --show-error --fail --connect-timeout 5 --max-time 15 \
+    -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null; then
+    echo "Fake server control request failed or timed out: $action ($scenario)" >&2
+    return 1
+  fi
 }
 
 assert_server_debug_state() {
@@ -438,6 +696,24 @@ read_app_marketing_version() {
   return 0
 }
 
+# In CI the bootstrap may still be starting the Maestro driver when this script begins: the app install
+# and fault setup do not need it, so wait for it only right before the first app launch or Maestro
+# command.
+await_ios_bootstrap_driver() {
+  if [[ "${CAPGO_MAESTRO_IOS_DRIVER_PENDING:-0}" == "1" ]]; then
+    "$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait "${CAPGO_MAESTRO_IOS_DRIVER_WAIT_SECONDS:-300}" || return 1
+    CAPGO_MAESTRO_IOS_DRIVER_PENDING=0
+  fi
+}
+
+start_live_driver() {
+  local flow_seconds="$1"
+  run_ios_driver_startup "$flow_seconds" bash \
+    "$ROOT_DIR/scripts/maestro/start-ios-live-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
+    "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
+  IOS_LIVE_DRIVER_READY=1
+}
+
 run_flow() {
   local label="$1"
   local flow_path="$2"
@@ -457,57 +733,102 @@ run_flow() {
   done
 
   mkdir -p "$flow_results_root"
+  await_ios_bootstrap_driver || return 1
+  local -a flow_env=("${IOS_MAESTRO_ENV[@]}")
+  local flow_timeout
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
+    flow_env+=("USE_XCODE_TEST_RUNNER=1")
+  fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
+    flow_timeout=$MAESTRO_TIMEOUT_SECONDS
+    if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
+      local driver_start=$SECONDS
+      start_live_driver "$flow_timeout" || return $?
+      flow_timeout=$((flow_timeout - (SECONDS - driver_start)))
+      (( flow_timeout > 0 )) || return 124
+    fi
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
     output_file="$flow_results_dir/console.log"
 
     echo "Running iOS Maestro flow: ${label} (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
+    touch "$flow_results_dir/.maestro-started"
+    ACTIVE_FLOW_RESULTS_DIR="$flow_results_dir"
+    IOS_DRIVER_USED_BY_FLOW=1
+    # The startup guard must only see release offers made during this attempt, not before a reinstall.
+    if [[ -n "${release_offers_scenario:-}" ]]; then
+      control_server clear-release-offers "$release_offers_scenario" || return 1
+    fi
 
     set +e
-    if ((${#maestro_args[@]} > 0)); then
-      run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
-          --config "$MAESTRO_WORKSPACE_CONFIG" \
-          -p ios \
-          --device "$SIMULATOR_ID" \
-          --no-reinstall-driver \
-          "${maestro_args[@]}" \
-          "$flow_path" \
-          --format junit \
-          --output "$flow_results_dir/junit.xml" \
-          --debug-output "$flow_results_dir/debug" \
-          --flatten-debug-output \
-          --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
-    else
-      run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
-          --config "$MAESTRO_WORKSPACE_CONFIG" \
-          -p ios \
-          --device "$SIMULATOR_ID" \
-          --no-reinstall-driver \
-          "$flow_path" \
-          --format junit \
-          --output "$flow_results_dir/junit.xml" \
-          --debug-output "$flow_results_dir/debug" \
-          --flatten-debug-output \
-          --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
-    fi
-    status=${PIPESTATUS[0]}
+    # A background job, so INT/TERM run the handler while Maestro still runs. The handlers are only
+    # installed for this Maestro attempt: during retry setup (boot, reinstall), a signal ends the
+    # script as before instead of waiting for a foreground command to finish.
+    trap 'stop_flow_on_signal INT' INT
+    trap 'stop_flow_on_signal TERM' TERM
+    MAESTRO_JOB_LAUNCHING=1
+    (
+      if ((${#maestro_args[@]} > 0)); then
+        run_with_timeout "$flow_timeout" \
+          "${flow_env[@]}" maestro test \
+            --config "$MAESTRO_WORKSPACE_CONFIG" \
+            -p ios \
+            --device "$SIMULATOR_ID" \
+            --no-reinstall-driver \
+            "${maestro_args[@]}" \
+            "$flow_path" \
+            --format junit \
+            --output "$flow_results_dir/junit.xml" \
+            --debug-output "$flow_results_dir/debug" \
+            --flatten-debug-output \
+            --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
+      else
+        run_with_timeout "$flow_timeout" \
+          "${flow_env[@]}" maestro test \
+            --config "$MAESTRO_WORKSPACE_CONFIG" \
+            -p ios \
+            --device "$SIMULATOR_ID" \
+            --no-reinstall-driver \
+            "$flow_path" \
+            --format junit \
+            --output "$flow_results_dir/junit.xml" \
+            --debug-output "$flow_results_dir/debug" \
+            --flatten-debug-output \
+            --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
+      fi
+      exit "${PIPESTATUS[0]}"
+    ) &
+    track_maestro_job "$!"
+    wait "$MAESTRO_JOB_PID"
+    status=$?
+    MAESTRO_JOB_PID=""
     set -e
+    # The handlers stay until this attempt's runner logs are kept: a signal here still keeps them.
+    report_maestro_startup "$flow_results_dir/debug/maestro.log"
+    keep_xctest_runner_logs "$flow_results_dir/.maestro-started" "$flow_results_dir/debug"
+    trap - INT TERM
+    ACTIVE_FLOW_RESULTS_DIR=""
 
     if [[ $status -eq 0 ]]; then
       return 0
     fi
 
+    local guard_failure='The update check succeeded \([0-9]+ release offers\), but nothing was applied or queued|Reading the fake server state failed with HTTP [0-9]+|assert-update-check-failed\.js.*FAILED'
+    if grep -Eiq "$guard_failure" "$output_file" || {
+      [[ -f "$flow_results_dir/debug/maestro.log" ]] && grep -Eiq "$guard_failure" "$flow_results_dir/debug/maestro.log"
+    }; then
+      echo "Startup guard failed; preserving this attempt." >&2
+      return 1
+    fi
+
     if [[ $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
-      echo "Maestro flow passed but CLI teardown exceeded ${MAESTRO_TIMEOUT_SECONDS}s; resetting iOS driver." >&2
+      echo "Maestro flow passed but CLI teardown exceeded ${flow_timeout}s; resetting iOS driver." >&2
       reset_ios_maestro_driver
       return 0
     fi
 
     if [[ $status -eq 124 ]]; then
-      echo "Maestro flow timed out after ${MAESTRO_TIMEOUT_SECONDS} seconds: ${flow_path}" >&2
+      echo "Maestro flow timed out after ${flow_timeout} seconds: ${flow_path}" >&2
     fi
 
     if [[ $attempt -lt $MAESTRO_TEST_RETRIES ]] && {
@@ -614,12 +935,15 @@ run_startup_update_assert() {
     'Last completed download: none' \
     "No need update event: $builtin_version")"
 
-  run_flow \
+  # Scoped to this run_flow invocation: each attempt starts with no recorded release offers.
+  release_offers_scenario="$scenario_id" run_flow \
     "${scenario_id}-first-release" \
     "$ROOT_DIR/.maestro/ios/live-update-startup.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
     "QUEUED_PATTERN=$queued_pattern" \
-    "FAILED_CHECK_PATTERN=$failed_check_pattern"
+    "FAILED_CHECK_PATTERN=$failed_check_pattern" \
+    "HOST_SERVER_URL=$HOST_SERVER_URL" \
+    "SCENARIO_ID=$scenario_id"
 }
 
 run_download_assert() {
@@ -697,7 +1021,24 @@ build_and_install_scenario() {
 }
 
 launch_example_app() {
-  xcrun simctl launch "$SIMULATOR_ID" "$APP_ID" >/dev/null
+  # The app's first launch must not race the driver prewarm: while the XCUITest runner was still
+  # starting, the app's update check and stats reached the fake server about a minute late, the
+  # plugin reported timeout_error, and edge-kill-download never saw the bundle download start.
+  await_ios_bootstrap_driver || return 1
+  # A blocked launch can otherwise consume the entire recovery window.
+  local started_at=$SECONDS
+  # Install can return before the device resolves the bundle ID. Poll only
+  # registration, then launch once under the same deadline, even on failure.
+  echo "Waiting for $APP_ID registration on $SIMULATOR_ID"
+  run_driver_with_timeout 90 bash -ec '
+    until app=$(xcrun simctl get_app_container "$1" "$2" app 2>/dev/null) &&
+      [[ -n "$app" && -f "$app/Info.plist" ]]; do
+      sleep 0.5
+    done
+    echo "Registered $2 after ${SECONDS}s, launching on $1"
+    exec xcrun simctl launch "$1" "$2"
+  ' edge-launch "$SIMULATOR_ID" "$APP_ID" || return $?
+  echo "Launched $APP_ID in $((SECONDS - started_at))s"
 }
 
 # Simulator apps are host processes under the device's data directory.
@@ -764,6 +1105,22 @@ run_edge_case_once() {
   control_server reset "$app_scenario" || return 1
   apply_edge_case_fault "$edge_case_id" "$app_scenario" || return 1
   reinstall_example_app || return 1
+  # Replace a used session before the first launch. Resetting after the
+  # kill-download relaunch can crash the app during recovery.
+  if [[ "$IOS_DRIVER_USED_BY_FLOW" == 1 ]]; then
+    reset_ios_maestro_driver || return 1
+  fi
+  # Registration and UI queries can succeed while the first foreground launch
+  # still stalls. Start the actual recovery XCTest session first and charge
+  # its startup to this edge flow only.
+  local recovery_timeout="$MAESTRO_TIMEOUT_SECONDS"
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
+    await_ios_bootstrap_driver || return 1
+    local driver_start=$SECONDS
+    start_live_driver "$recovery_timeout" || return $?
+    recovery_timeout=$((recovery_timeout - (SECONDS - driver_start)))
+    (( recovery_timeout > 0 )) || return 124
+  fi
   launch_example_app || return 1
 
   wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
@@ -811,11 +1168,6 @@ run_edge_case_once() {
     "$ASSERT_SOURCE_DOWNLOADED" \
     "Current bundle version: $first_release")"
 
-  # kill-download just relaunched the app; resetting the XCTest driver here can crash it mid-recovery.
-  if [[ "$edge_case_id" != "edge-kill-download" ]]; then
-    reset_ios_maestro_driver
-  fi
-
   local downloaded_pattern=""
   downloaded_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
@@ -824,7 +1176,7 @@ run_edge_case_once() {
     "Next bundle version: $first_release")"
 
   if [[ "$app_scenario" == "edge-direct" ]]; then
-    run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-direct.yaml" \
+    MAESTRO_TIMEOUT_SECONDS="$recovery_timeout" run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-direct.yaml" \
       "CAPGO_MAESTRO_SUMMARY_WAIT_MS=$CAPGO_MAESTRO_SUMMARY_WAIT_MS" \
       "HOST_SERVER_URL=$HOST_SERVER_URL" \
       "SCENARIO_ID=$app_scenario" \
@@ -832,9 +1184,10 @@ run_edge_case_once() {
       "DOWNLOADED_PATTERN=$downloaded_pattern" \
       "APPLIED_PATTERN=$applied_pattern" || return 1
   else
-    run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-deferred.yaml" \
+    MAESTRO_TIMEOUT_SECONDS="$recovery_timeout" run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-deferred.yaml" \
       "CAPGO_MAESTRO_SUMMARY_WAIT_MS=$CAPGO_MAESTRO_SUMMARY_WAIT_MS" \
       "HOST_SERVER_URL=$HOST_SERVER_URL" \
+      "EDGE_CASE_ID=$edge_case_id" \
       "SCENARIO_ID=$app_scenario" \
       "BUILTIN_PATTERN=$builtin_pattern" \
       "DOWNLOADED_PATTERN=$downloaded_pattern" \
@@ -1077,7 +1430,7 @@ if [[ "$SCENARIO_SELECTION" != "all" ]] && ! is_supported_scenario "$SCENARIO_SE
   exit 1
 fi
 
-if [[ -z "${SIMULATOR_ID:-}" ]]; then
+if [[ "$WAIT_FOR_BOOT" != "1" && -z "${SIMULATOR_ID:-}" ]]; then
   echo "No available iPhone simulator found. Please install one via Xcode." >&2
   exit 1
 fi
@@ -1089,7 +1442,10 @@ mkdir -p "$RESULTS_DIR"
 
 echo "Using iOS device server URL: $DEVICE_SERVER_URL"
 
-if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
+if [[ "$WAIT_FOR_BOOT" == "1" || "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" ]]; then
+  # The CI bootstrap owns simulator startup and animation settings.
+  :
+elif [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
   xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
   "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$SIMULATOR_ID"
 else
@@ -1112,6 +1468,12 @@ else
   bun "$ROOT_DIR/scripts/maestro/build-bundles.mjs" "$SCENARIO_SELECTION"
 fi
 
+# Prepare the server and assets while CoreSimulator starts. Only installation needs the device.
 start_fake_server
+if [[ "$WAIT_FOR_BOOT" == "1" ]]; then
+  SIMULATOR_ID="$("$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait-boot-id 300)"
+  [[ -n "$SIMULATOR_ID" ]] || exit 1
+  CAPGO_MAESTRO_IOS_DRIVER_PENDING=1
+fi
 
 run_selected_scenarios

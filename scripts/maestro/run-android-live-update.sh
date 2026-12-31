@@ -37,12 +37,26 @@ DIRECT_UPDATE_BACKGROUND_SETTLE_SECONDS="${CAPGO_MAESTRO_DIRECT_UPDATE_BACKGROUN
 ADB_COMMAND_TIMEOUT_SECONDS="${CAPGO_MAESTRO_ADB_COMMAND_TIMEOUT_SECONDS:-20}"
 ADB_INSTALL_TIMEOUT_SECONDS="${CAPGO_MAESTRO_ADB_INSTALL_TIMEOUT_SECONDS:-180}"
 TIMEOUT_CMD="$(command -v gtimeout || command -v timeout || true)"
+# Every run_adb_command timeout goes through remaining_operation_seconds, which clamps with Bash integer
+# arithmetic, so a fractional value would bypass the deadline.
+for adb_timeout_var in ADB_COMMAND_TIMEOUT_SECONDS ADB_INSTALL_TIMEOUT_SECONDS APP_START_TIMEOUT_SECONDS; do
+  if [[ ! "${!adb_timeout_var}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "CAPGO_MAESTRO_${adb_timeout_var} must be a positive whole number of seconds, got '${!adb_timeout_var}'." >&2
+    exit 1
+  fi
+done
 SCENARIO_SEQUENCE=(deferred always at-install on-launch manual-zip manual-zip-config-guards manual-manifest)
 EDGE_CASE_RETRIES="${CAPGO_MAESTRO_EDGE_CASE_RETRIES:-2}"
 EDGE_CASE_UI_TIMEOUT_SECONDS="${CAPGO_MAESTRO_EDGE_CASE_UI_TIMEOUT_SECONDS:-150}"
 
 # shellcheck source=scripts/maestro/edge-cases.sh
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
+# shellcheck source=scripts/maestro/android-app-liveness.sh
+source "$ROOT_DIR/scripts/maestro/android-app-liveness.sh"
+# shellcheck source=scripts/maestro/android-scroll-gesture.sh
+source "$ROOT_DIR/scripts/maestro/android-scroll-gesture.sh"
+# Set to 1 by waits that expect the app in the foreground the whole time: they return 3 when the process died.
+UI_WAIT_RETURN_ON_APP_EXIT=0
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
 
 if [[ -n "${JAVA_TOOL_OPTIONS:-}" ]]; then
@@ -70,10 +84,12 @@ write_maestro_success_marker() {
 
 # Descendants inherit android_recovery_deadline through Bash function scope, including command substitutions.
 # Zero means the caller is using its ordinary per-operation limits rather than a shared recovery deadline.
+# SECONDS counts whole seconds, so up to one more second may already have passed: allow one second less than the
+# counter shows, so a command can never end after the deadline.
 remaining_operation_seconds() {
   local requested="$1"
   if ((${android_recovery_deadline:-0} > 0)); then
-    local remaining=$((android_recovery_deadline - SECONDS))
+    local remaining=$((android_recovery_deadline - SECONDS - 1))
     if ((remaining <= 0)); then return 1; fi
     if ((requested > remaining)); then requested="$remaining"; fi
   fi
@@ -254,7 +270,7 @@ scroll_page_down() {
   local end_y=""
 
   read -r width height <<<"$(get_device_screen_size)"
-  x=$((width / 2))
+  x="$(android_scroll_gesture_x "$width")"
   start_y=$(((height * 4) / 5))
   end_y=$((height / 5))
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input swipe "$x" "$start_y" "$x" "$end_y" 300 >/dev/null 2>&1 || true
@@ -272,7 +288,7 @@ scroll_page_to_top() {
   local attempt
 
   read -r width height <<<"$(get_device_screen_size)"
-  x=$((width / 2))
+  x="$(android_scroll_gesture_x "$width")"
   start_y=$((height / 4))
   end_y=$(((height * 4) / 5))
 
@@ -340,12 +356,25 @@ wait_for_example_app_ui() {
   return 1
 }
 # Scan only until the deadline; a timely snapshot remains valid if processing finishes later.
+# 0, after printing the crash buffer, when a UI wait that returns on app exit finds the app gone.
+ui_wait_app_exited() {
+  local description="$1"
+
+  if [[ "${UI_WAIT_RETURN_ON_APP_EXIT:-0}" != "1" ]] || ! android_app_exited; then
+    return 1
+  fi
+  print_android_app_crash_log "$description"
+  return 0
+}
+
 wait_for_ui_state_with_timeout() {
   local description="$1"
   local scan_deadline
   scan_deadline="$(operation_deadline "$2")"
   shift 2
   local -a fragments=("$@")
+  # The opt-in timeout dump runs under the caller's deadline, not the expired scan window.
+  local caller_deadline="${android_recovery_deadline:-0}"
   local android_recovery_deadline="$scan_deadline"
   local hierarchy=""
   local observed_at=0
@@ -356,8 +385,24 @@ wait_for_ui_state_with_timeout() {
 
   echo "Waiting for UI state: ${description}"
 
+  if ((SECONDS < scan_deadline)); then
+    # Read the current viewport first: a short window may not leave time for the scroll settles.
+    hierarchy="$(dump_ui_hierarchy)"
+    observed_at=$SECONDS
+    if ((observed_at < android_recovery_deadline)); then
+      tap_android_anr_wait_button_if_present "$hierarchy" || true
+      if hierarchy_contains_all_fragments "$hierarchy" "${fragments[@]}"; then
+        echo "Verified UI state: ${description}"
+        return 0
+      fi
+    fi
+    # A dead app leaves the launcher on screen: stop before spending the window on scrolls.
+    if ui_wait_app_exited "$description"; then return 3; fi
+  fi
+
   while ((SECONDS < android_recovery_deadline)); do
-    scroll_page_to_top
+    # A scroll that hits the deadline ends the scan here, so the timeout report still runs under set -e.
+    scroll_page_to_top || break
     found_fragments=""
 
     for swipe_count in 0 1 2 3 4 5; do
@@ -387,16 +432,26 @@ wait_for_ui_state_with_timeout() {
       fi
 
       if ((SECONDS >= android_recovery_deadline)); then break; fi
-      scroll_page_down
+      if ui_wait_app_exited "$description"; then return 3; fi
+      scroll_page_down || break 2
     done
+
+    if ui_wait_app_exited "$description"; then return 3; fi
 
     if ((SECONDS >= android_recovery_deadline)); then break; fi
     sleep_with_deadline 2 || break
   done
 
+  # A scan cut short by its deadline (a stalled dump or swipe) still reports a dead app with its crash log.
+  # The scan window is spent, so this check runs under the caller's deadline, like the timeout dump below.
+  android_recovery_deadline="$caller_deadline"
+  if ui_wait_app_exited "$description"; then return 3; fi
+
   echo "Timed out waiting for UI state: ${description}" >&2
   printf 'Last captured UI hierarchy:\n%s\n' "$hierarchy" >&2
   if [[ "${CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT:-1}" != "1" ]]; then
+    # Zero restores ordinary ADB limits; an expired recovery deadline still skips the dump.
+    android_recovery_deadline="$caller_deadline"
     dump_ui_hierarchy >&2 || true
   fi
   return 1
@@ -431,8 +486,25 @@ wait_for_activated_or_queued_ui_state() {
 
   echo "Waiting for activated or queued UI state: ${description}"
 
+  ((SECONDS < scan_deadline)) || return 1
+  # Read the current viewport first: a short window may not leave time for the scroll settles.
+  hierarchy="$(dump_ui_hierarchy)"
+  observed_at=$SECONDS
+  if ((observed_at < android_recovery_deadline)); then
+    tap_android_anr_wait_button_if_present "$hierarchy" || true
+    if hierarchy_contains_all_fragments "$hierarchy" "${expected_activated_fragments[@]}"; then
+      echo "Verified activated UI state: ${description}"
+      return 0
+    fi
+    if hierarchy_contains_all_fragments "$hierarchy" "${expected_queued_fragments[@]}"; then
+      echo "Verified queued UI state: ${description}"
+      return 2
+    fi
+  fi
+
   while ((SECONDS < android_recovery_deadline)); do
-    scroll_page_to_top
+    # A scroll that hits the deadline ends the scan here, so the timeout report still runs under set -e.
+    scroll_page_to_top || break
 
     for swipe_count in 0 1 2 3 4 5; do
       if ((SECONDS >= android_recovery_deadline)); then break; fi
@@ -451,7 +523,7 @@ wait_for_activated_or_queued_ui_state() {
       fi
 
       if ((SECONDS >= android_recovery_deadline)); then break; fi
-      scroll_page_down
+      scroll_page_down || break 2
     done
 
     if ((SECONDS >= android_recovery_deadline)); then break; fi
@@ -473,16 +545,28 @@ wait_for_direct_update_ui_state() {
   local description="$1"
   shift
   local -a fragments=("$@")
+  local status=0
 
-  if wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}"; then
+  # Applying a direct update reloads the WebView. When the process dies there (reported as app_crash_native on
+  # the next launch), relaunch right away instead of watching the launcher for the whole settle window.
+  UI_WAIT_RETURN_ON_APP_EXIT=1
+  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}" || status=$?
+  if [[ $status -eq 0 ]]; then
+    UI_WAIT_RETURN_ON_APP_EXIT=0
     return 0
   fi
 
-  echo "Direct update UI did not settle for ${description}; force-stopping and relaunching once." >&2
+  if [[ $status -eq 3 ]]; then
+    echo "App exited before the direct update UI settled for ${description}; relaunching once." >&2
+  else
+    echo "Direct update UI did not settle for ${description}; force-stopping and relaunching once." >&2
+  fi
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
   relaunch_android_app
-  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}"
-  return 0
+  status=0
+  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}" || status=$?
+  UI_WAIT_RETURN_ON_APP_EXIT=0
+  return "$status"
 }
 
 wait_for_at_install_direct_update_ui_state() {
@@ -1299,16 +1383,30 @@ launch_android_app() {
   return 1
 }
 
+# Once the app is ready, reserve time for the caller to verify the active release.
+settle_after_ready() {
+  if ((android_recovery_deadline > 0 && android_recovery_deadline - SECONDS <= 3)); then
+    remaining_operation_seconds 0 >/dev/null
+    return
+  fi
+  sleep_with_deadline 2
+}
+
 # Relaunch and wait for readiness; shared-deadline recovery never re-enters unbounded device preparation.
 relaunch_android_app() {
   local android_recovery_deadline="${1:-${android_recovery_deadline:-0}}"
   remaining_operation_seconds 0 >/dev/null || return 1
-  configure_server_routing || true
+  if ! configure_server_routing; then
+    # Bounded recovery only re-checks a release the app already downloaded, so it may continue without routing.
+    # An ordinary relaunch may need the host server (the next release), so a routing failure stops it.
+    if ((android_recovery_deadline <= 0)); then return 1; fi
+    echo "Continuing deadline-bound recovery without adb reverse." >&2
+  fi
   remaining_operation_seconds 0 >/dev/null || return 1
 
   if launch_android_app && wait_for_example_app_ui; then
-    sleep_with_deadline 2 || return 1
-    return 0
+    settle_after_ready
+    return
   fi
 
   remaining_operation_seconds 0 >/dev/null || return 1
@@ -1317,8 +1415,8 @@ relaunch_android_app() {
     wait_for_package_manager || return 1
     launch_android_app || return 1
     wait_for_example_app_ui || return 1
-    sleep_with_deadline 2 || return 1
-    return 0
+    settle_after_ready
+    return
   fi
   echo "Android relaunch failed; re-preparing the device before retrying." >&2
   prepare_device_for_maestro
@@ -1352,7 +1450,7 @@ install_apk() {
     output_file="$(mktemp)"
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" uninstall "$APP_ID" >/dev/null 2>&1 || true
 
-    if run_adb_command "$ADB_INSTALL_TIMEOUT_SECONDS" install -r "$APK_PATH" >"$output_file" 2>&1; then
+    if run_adb_command "$ADB_INSTALL_TIMEOUT_SECONDS" install -r -g "$APK_PATH" >"$output_file" 2>&1; then
       rm -f "$output_file"
       return 0
     fi

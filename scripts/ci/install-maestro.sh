@@ -59,8 +59,9 @@ fi
 
 INSTALL_ROOT="$(dirname "$(dirname "$INSTALL_PATH")")"
 rm -rf "$HOME/.maestro"
-mkdir -p "$HOME/.maestro"
-cp -R "$INSTALL_ROOT"/. "$HOME/.maestro/"
+mkdir -p "$(dirname "$HOME/.maestro")"
+# Move instead of copy: on slow CI disks a second 250MB write can take minutes.
+mv "$INSTALL_ROOT" "$HOME/.maestro"
 
 if [[ ! -f "$HOME/.maestro/bin/maestro" || ! -d "$HOME/.maestro/lib" ]]; then
   echo "Incomplete Maestro installation for ${MAESTRO_VERSION}" >&2

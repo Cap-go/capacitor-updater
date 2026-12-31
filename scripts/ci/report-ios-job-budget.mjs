@@ -42,7 +42,9 @@ function seconds(start, end) {
 
 console.log('job\tresult\ttotal_s\tbefore_tests_s\ttest_step_s\tafter_tests_s');
 for (const job of jobs) {
-  if (job.name !== 'Build iOS native tests' && !job.name.startsWith('test_ios /')) continue;
+  // Runs of a calling workflow (bump_version.yml) prefix the reusable test.yml jobs with the caller job: `test / test_ios / core-a`.
+  const name = job.name.replace(/^[^/]+ \/ (?=(?:Build iOS native tests|test_ios \/))/, '');
+  if (name !== 'Build iOS native tests' && !name.startsWith('test_ios /')) continue;
   const tests = job.steps.find((step) => step.name.startsWith('Run iOS native tests'));
   console.log(
     [

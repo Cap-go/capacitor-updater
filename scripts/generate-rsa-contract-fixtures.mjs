@@ -105,9 +105,10 @@ const fixture = {
       expect: { throws: true },
     },
     {
-      // Base64 checksums were the pre-x.30.0 CLI format. Support was removed in 9.0.0.
+      // Base64 checksums were the pre-x.30.0 CLI format. Support was removed in 9.0.0. The payload is a valid
+      // 64-byte V4 checksum, so only the base64 encoding makes this case throw.
       id: 'base64-encoded-rsa-ciphertext-removed-in-v9',
-      input: { checksumHex: Buffer.from(checksumCiphertext).toString('base64') },
+      input: { checksumHex: Buffer.from(signedChecksumCiphertext).toString('base64') },
       expect: { throws: true },
     },
     {

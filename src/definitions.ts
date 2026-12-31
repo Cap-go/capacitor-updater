@@ -25,9 +25,9 @@ declare module '@capacitor/cli' {
 
       /**
        * Configure the number of seconds the native plugin should wait before considering an HTTP timeout.
-       * Applies to update checks and file downloads. On Android these are idle connect/read/write
-       * timeouts and do not cap total download time; on iOS the request timeout also bounds the
-       * total download duration.
+       * Applies to update checks and file downloads. Android caps each connect, read and write
+       * timeout at 600 seconds. These limits do not cap total download time. On iOS the request
+       * timeout also bounds the total download duration.
        *
        * Only available for Android and iOS.
        *
@@ -77,7 +77,8 @@ declare module '@capacitor/cli' {
        *
        * Instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) apply while the user is waiting.
        * Upload with `npx @capgo/cli@latest bundle upload --delta` so only changed files download. A full zip upload slows the user experience.
-       * These modes require `autoSplashscreen: true` and `@capacitor/splash-screen` installed with `launchAutoHide: false`.
+       * They apply without `autoSplashscreen`, but `autoSplashscreen: true` (with `@capacitor/splash-screen` installed and
+       * `launchAutoHide: false`) is recommended so the splash screen covers the wait and hides itself afterwards.
        *
        * Only available for Android and iOS.
        *
@@ -131,6 +132,12 @@ declare module '@capacitor/cli' {
        * `metadata.error` and optional `metadata.status_code`, not as `download_fail`.
        * Self-hosted Capgo backends must allow the `update_check_error` stats action.
        *
+       * On iOS, `cap copy` / `cap sync` automatically copies `capgo-webview-stats-bootstrap.js`
+       * into the native `public` folder and injects it into `<head>` (when `statsUrl` is not `""`)
+       * so entry-script resource failures are captured without native `WKUserScript` injection.
+       * Standalone or OTA web builds can also load `dist/webview-stats-bootstrap.js` before their
+       * entry script.
+       *
        * @default https://plugin.capgo.app/stats
        * @example https://example.com/api/stats
        */
@@ -145,6 +152,10 @@ declare module '@capacitor/cli' {
        * ships inside the app, and anyone holding the app can recover the session key and read the bundle. If you
        * also need Capgo to be unable to find your app (and so its public key), use a Capgo app id that is not your
        * store bundle id (`appId` in this plugin config) so the app is not identifiable from the dashboard.
+       *
+       * On iOS, native decryption code (`AES.swift`, `RSA.swift`, `CapgoRawRsa.swift`) is excluded from compilation
+       * by default and compiled in only when a non-empty `publicKey` is set in `capacitor.config` before running
+       * `cap sync`. If a non-empty key is supplied at runtime without compiling encryption in, decryption fails closed.
        *
        * Only available for Android and iOS.
        *
@@ -165,10 +176,15 @@ declare module '@capacitor/cli' {
       version?: string;
 
       /**
-       * Automatically hide the splashscreen after instant apply updates finish, or when no update is needed.
-       * Required when using the instant apply {@link autoUpdate} modes (`"atInstall"`, `"onLaunch"`, `"always"`).
+       * Let the plugin handle the splashscreen: keep it up while an instant apply update runs, then hide it when the
+       * update finishes, when no update is needed, or after {@link autoSplashscreenTimeout}. It controls splash handling
+       * only, not whether an update applies immediately (that is {@link autoUpdate}); it is recommended with the instant
+       * apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) so users do not see the app reload.
        * `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`.
        * This removes the need to manually listen for appReady events and call SplashScreen.hide().
+       *
+       * On iOS, native splashscreen WebView bridge code is excluded from compilation by default and compiled in only
+       * when this option is set to `true` in `capacitor.config` before running `cap sync`.
        *
        * Only available for Android and iOS.
        *
@@ -283,6 +299,8 @@ declare module '@capacitor/cli' {
       /**
        * Allow the plugin to modify the updateUrl, statsUrl and channelUrl dynamically from the JavaScript side.
        *
+       * On iOS, native URL mutation code is excluded from compilation by default and compiled in only when this option
+       * is set to `true` in `capacitor.config` before running `cap sync`.
        *
        * @default false
        * @since  5.4.0
@@ -349,15 +367,22 @@ declare module '@capacitor/cli' {
        * Refuse to download or install a bundle whose version is lower than the native app version
        * (`version` config override, else `CFBundleShortVersionString` / `versionName`). This is the on-device
        * counterpart of the Capgo channel setting "disable auto update under native" and protects against a
-       * replayed old update response rolling the app back below its store version. Only the numeric
-       * `major.minor.patch` part is compared (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`), and
-       * versions that do not parse as semver skip the check. Rejections are reported as the
+       * replayed old update response rolling the app back below its store version. This is not strict semver
+       * validation: both versions are read as a numeric core, ignoring whitespace and `+build` metadata, cutting the
+       * prerelease at the first `-`, and taking the leading digits of the first three dot-separated parts (missing or
+       * non-numeric parts count as `0`, extra parts are ignored). So a `1.2.3-beta.1` bundle is accepted on native
+       * `1.2.3`, `1.2.preview` is read as `1.2.0`, and native `2.0.0.4` compares as `2.0.0`. Only a version that does
+       * not start with a digit (after whitespace is removed) skips the check. Rejections are reported as the
        * `version_below_native` stat. Set it to `false` if you version web bundles independently of the native
-       * app (for example native `2.0.0` with bundle `1.4.7`).
+       * app (for example native `2.0.0` with bundle `1.4.7`). The default was `false` before 9.0.0.
+       *
+       * When {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true` the default is `false`: a preview
+       * container app loads other apps' bundles, whose versions have nothing to do with the container's own native
+       * version. Set `builtinMinimum: true` explicitly to keep the floor in such an app.
        *
        * Only available for Android and iOS.
        *
-       * @default true (was `false` before 9.0.0)
+       * @default true (false when allowPreview is true)
        * @since 8.54.0
        */
       builtinMinimum?: boolean;
@@ -365,6 +390,8 @@ declare module '@capacitor/cli' {
       /**
        * Allow the plugin to modify the appId dynamically from the JavaScript side.
        *
+       * On iOS, native appId mutation code is excluded from compilation by default and compiled in only when this
+       * option is set to `true` in `capacitor.config` before running `cap sync`.
        *
        * @default false
        * @since  7.14.0
@@ -384,6 +411,10 @@ declare module '@capacitor/cli' {
        * Allow JavaScript to start a native preview session and temporarily request updates for another app id.
        * This is intended for trusted container apps that implement Expo Go-style preview flows.
        *
+       * On iOS, native preview session code (`PreviewSession.swift`) and the associated shake menu are excluded from
+       * compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before
+       * running `cap sync`.
+       *
        * Only available for Android and iOS.
        *
        * @default false
@@ -395,10 +426,11 @@ declare module '@capacitor/cli' {
        * Persist the customId set through {@link CapacitorUpdaterPlugin.setCustomId} across app restarts.
        * Set it to `false` to keep the customId in memory only, so it resets on every app launch.
        * Calling `setCustomId({ customId: '' })` clears the saved value even when persistence is disabled.
+       * The default was `false` before 9.0.0.
        *
        * Only available for Android and iOS.
        *
-       * @default true (was `false` before 9.0.0)
+       * @default true
        * @since  7.17.3
        */
       persistCustomId?: boolean;
@@ -495,10 +527,33 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
+       * By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true`
+       * to keep it, or use `keepShakeMenu: true` to enable it only at runtime.
+       *
        * @default false
        * @since  7.5.0
        */
       shakeMenu?: boolean;
+
+      /**
+       * Keep the native gesture code on iOS and Android without enabling either menu at startup.
+       * Set this to `true` before running `cap sync` if you use `setShakeMenu` or `setShakeChannelSelector`
+       * to enable a menu at runtime. This takes precedence over `stripShakeMenu: true`.
+       *
+       * @default false
+       */
+      keepShakeMenu?: boolean;
+
+      /**
+       * Strip native shake and three-finger pinch gestures during `cap sync`. Set this to `false` to keep
+       * the code, just like `keepShakeMenu: true`. If any of `shakeMenu`, `allowShakeChannelSelector`,
+       * `allowPreview` or `keepShakeMenu` is `true`, the code stays in the build even when this option is `true`.
+       * The Capacitor 5 CLI skips plugin sync hooks, so the `lts-v5` package ships with gesture support
+       * compiled in. These sync options have no effect on Capacitor 5.
+       *
+       * @default true
+       */
+      stripShakeMenu?: boolean;
 
       /**
        * Choose which native gesture opens the preview/channel menu.
@@ -517,6 +572,9 @@ declare module '@capacitor/cli' {
        * If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active,
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
+       *
+       * By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true`
+       * to keep it, or use `keepShakeMenu: true` to enable it only at runtime.
        *
        * Only available for Android and iOS.
        *
@@ -708,6 +766,20 @@ export interface CapacitorUpdaterPlugin {
    *
    * For encrypted bundles, provide the `sessionKey` and `checksum` parameters.
    * For multi-file delta updates, provide the `manifest` array.
+   *
+   * On Android, a rejection with code `DOWNLOAD_UNCONFIRMED` means the plugin
+   * could not confirm the transfer status while waiting. The download may still
+   * finish in the same process if Android loses track of the queued request
+   * by name but continues observing the request by ID. For a timeout or
+   * interruption of a non-preview manifest download, Android tries to cancel
+   * the transfer. It may still finish after restart if the app exits before
+   * cancellation takes effect. A `downloadFailed` event for the same version
+   * may follow the rejection if Android confirms failure.
+   *
+   * Check `list({ raw: true })` before retrying. The default list can omit
+   * an in-progress manifest. A `downloading` row is still unresolved.
+   * A completed manual download still requires
+   * `next()` or `set()` to activate it.
    *
    * **Android Background Runner note:** `@capacitor/background-runner` loads its
    * configured runner script from native APK assets. Live updates cannot replace
@@ -932,6 +1004,12 @@ export interface CapacitorUpdaterPlugin {
    * - Delete old bundles with {@link delete}
    * - Monitor bundle download status
    *
+   * After `DOWNLOAD_UNCONFIRMED`, use `list({ raw: true })` to include downloads
+   * that have no bundle directory yet. Avoid retrying while the status is
+   * `downloading`. If Android cannot save the failure status to disk,
+   * the current process can show `error` while the saved status is still
+   * `downloading`. Check the raw list again after restart before retrying.
+   *
    * @param options The {@link ListOptions} for customizing the bundle list output.
    * @returns {Promise<BundleListResult>} A promise containing the array of {@link BundleInfo} objects.
    * @throws {Error} If the operation fails.
@@ -952,6 +1030,22 @@ export interface CapacitorUpdaterPlugin {
    * - Emergency recovery when an update causes critical issues
    * - Testing rollback functionality
    * - Providing users a "reset to factory" option
+   *
+   * Android requests cancellation of pending downloads without waiting for it to finish. A successful
+   * reset does not confirm that all downloads stopped. Once Android starts switching bundles, older
+   * manifest downloads can no longer publish their results. If Android restores the previous bundle
+   * after a failed switch, it also blocks unfinished manifest downloads started during the switch.
+   * Restart any downloads you still need after the rollback.
+   *
+   * On Android, a manifest download that finishes before cancellation but cannot publish its files
+   * can still trigger `downloadFailed` after a successful reset. A download stopped by cancellation
+   * may emit no event. Check that you still want the reported version before retrying it.
+   *
+   * If the reset takes effect but Android cannot save the marker that prevents older manifest downloads
+   * from resuming after a restart, the native plugin logs a warning and rejects the call with
+   * `RESET_CANCELLATION_UNCONFIRMED`. This code reports the failed marker write, not the outcome of cancellation.
+   * The reload may already have destroyed the calling JavaScript context, so do not rely on catching the
+   * rejection. After reload, use `current()` to check the active bundle before retrying.
    *
    * @param options {@link ResetOptions} to control reset behavior.
    * If `toLastSuccessful` is `false` (or omitted), resets to builtin.
@@ -998,9 +1092,14 @@ export interface CapacitorUpdaterPlugin {
    * - Testing update flows during development
    *
    * If no update is pending (no call to {@link next}), this simply reloads the current bundle.
-   * If `builtinMinimum` rejects a pending bundle below the native version, the promise rejects with
-   * code `VERSION_BELOW_NATIVE` and a message naming both versions. The current bundle and pending
-   * update remain unchanged, so you can reset to builtin or choose another bundle.
+   * If `builtinMinimum` rejects a pending bundle below the native version, that rejected pending
+   * update is cleared from the queue if it is still queued, and the promise rejects with code
+   * `VERSION_BELOW_NATIVE` and a message naming both versions. On Android, if committing the
+   * preference removal fails, the rejected bundle may remain queued, `failed to clear pending
+   * bundle from queue` is appended to the rejection message, and a subsequent `reload()` can
+   * reject the same bundle again. Otherwise the current bundle remains unchanged, and a
+   * subsequent `reload()` re-evaluates the queue (reloading the current bundle when no other
+   * bundle is queued, or applying a newly queued bundle).
    *
    * @returns {Promise<void>} A promise that may never resolve because the app will be reloaded.
    * @throws {Error} If the reload operation fails.
@@ -1081,9 +1180,14 @@ export interface CapacitorUpdaterPlugin {
    * bundle without reimplementing the update protocol in JavaScript.
    *
    * The promise resolves after the native background work has been queued, not
-   * after the update has been downloaded or installed. Listen to `updaterEvent`
-   * and its `updateAvailable`, `downloadComplete`, `downloadFailed`, and
-   * `noNeedUpdate` types for the final result.
+   * after the update has been downloaded or installed. Listen to `updaterEvent`:
+   * its `updateCheckResult` type reports classified responses (`kind` with the
+   * backend error or message), including blocked and up-to-date results, which
+   * both emit `noNeedUpdate`. A successful offer of a new bundle is not always
+   * classified: it can go straight to `download` and `updateAvailable` events
+   * without an `updateCheckResult`, so do not wait for one after every check.
+   * Use `updateAvailable`, `downloadComplete`, `downloadFailed`, and
+   * `noNeedUpdate` for download and activation progress.
    *
    * Native support is available on iOS and Android. On Web, this method returns
    * a result with `status: 'unavailable'`. Native platforms also return
@@ -1147,7 +1251,7 @@ export interface CapacitorUpdaterPlugin {
    *
    * Pass the result from {@link getLatest} directly when it includes a `manifest`.
    * The native plugin compares each manifest entry with the files already available
-   * in the builtin bundle and the local delta cache. Entries that can be reused are
+   * in the builtin bundle, the local delta cache, and the current bundle. Entries that can be reused are
    * omitted from the returned `missing` list.
    *
    * For encrypted manifests, pass the `sessionKey` returned by {@link getLatest} so
@@ -1445,8 +1549,12 @@ export interface CapacitorUpdaterPlugin {
    * (`addListener('download', ...)`, `addListener('appReady', ...)`, ...) and the `majorAvailable`
    * alias were removed: switch on `event.type` instead.
    *
-   * `set` and `appReady` are retained natively until a listener attaches, so they are still
-   * delivered after a reload even when the listener is registered later in app startup.
+   * Some events are retained natively until a listener attaches: `set`, `appReady`, `noNeedUpdate`, and
+   * `updateAvailable` from the automatic update when `autoUpdate` is `onlyDownload`. Do not rely on retention for an
+   * `updateAvailable` from a manual `download()` (iOS does not retain it): register the listener before calling it.
+   * The first `updaterEvent` listener receives every
+   * retained event in emission order, so these are still delivered after a reload or a fast update check
+   * even when the listener is registered later in app startup.
    *
    * ```typescript
    * CapacitorUpdater.addListener('updaterEvent', (event) => {
@@ -1553,8 +1661,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+   * warns and leaves the menu disabled. Use {@link isShakeMenuEnabled} to confirm the current state.
+   * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
+   *
    * @param options {@link SetShakeMenuOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied.
+   * @returns {Promise<void>} Resolves when the plugin has handled the request.
    * @throws {Error} If the operation fails.
    * @since 7.5.0
    */
@@ -1565,6 +1677,7 @@ export interface CapacitorUpdaterPlugin {
    *
    * Returns the current state of the shake menu feature that can be toggled via
    * {@link setShakeMenu} or configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
+   * If `cap sync` stripped the gesture code, this call warns and returns `enabled: false` with the gesture.
    *
    * Use this to:
    * - Check if debug features are enabled
@@ -1587,8 +1700,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+   * warns and leaves the menu disabled. Use {@link isShakeChannelSelectorEnabled} to confirm the current state.
+   * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
+   *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied.
+   * @returns {Promise<void>} Resolves when the plugin has handled the request.
    * @throws {Error} If the operation fails.
    * @since 8.43.0
    */
@@ -1750,8 +1867,9 @@ export interface CapacitorUpdaterPlugin {
    * - The update must allow flexible updates (`flexibleUpdateAllowed: true`)
    *
    * **Typical flow:**
-   * 1. Call `startFlexibleUpdate()` to begin download
-   * 2. Listen to `updaterEvent` and handle `onFlexibleUpdateStateChange` for progress
+   * 1. Register `addListener('updaterEvent', ...)` and await it, handling `onFlexibleUpdateStateChange`
+   *    for progress, so no state change is missed
+   * 2. Call `startFlexibleUpdate()` to begin download
    * 3. When status is `DOWNLOADED`, prompt user to restart
    * 4. Call `completeFlexibleUpdate()` to install and restart
    *
@@ -1935,6 +2053,10 @@ export interface BreakingAvailableEvent {
   /**
    * Version of the breaking update that the backend blocked for this native app.
    *
+   * This is the target version when the backend sends one. When the backend omits it,
+   * the native code can fall back to the current bundle version, so do not show this
+   * value as the required upgrade without checking that it differs from the running bundle.
+   *
    * @since 7.22.0
    */
   version: string;
@@ -2012,24 +2134,34 @@ export interface ChannelPrivateEvent {
  * Switch on `type` to get a typed `data`.
  *
  * - `download`: download progress of a bundle, from start to finish (`percent` between 0 and 100).
- * - `noNeedUpdate`: the update check found nothing to install.
+ * - `noNeedUpdate`: the update pipeline run completed. It does not mean nothing is pending: a bundle can already be
+ *   downloaded and waiting (iOS can queue one to apply on background), so use `getNextBundle()` for what is queued
+ *   and `updateCheckResult.kind` for the backend's classification. `data.bundle` is usually the running
+ *   bundle, but after a download waiting on install conditions (for example `autoUpdate: 'always'` with delay
+ *   conditions) it is that downloaded bundle, not the active one; use `current()` for the running bundle.
+ *   It is not proof that no update existed (it also follows a blocked check and a background install).
+ *   Retained natively until a listener consumes it.
  * - `updateCheckResult`: classified result of an update check, before the updater decides whether to download.
  *   In the background update pipeline, `up_to_date` and `blocked` are emitted before `noNeedUpdate` and no
  *   `downloadFailed` follows. A `failed` result is emitted before `downloadFailed`, and native code sends an
  *   `update_check_error` stat instead of `download_fail` because no bundle download was attempted.
  *   Periodic checks (`periodCheckDelay`) may emit only `updateCheckResult`, without those follow-up events or stats.
- * - `updateAvailable`: a new bundle is downloaded and ready.
+ * - `updateAvailable`: a new bundle is downloaded and ready. When `autoUpdate` is `onlyDownload`, the one from the
+ *   automatic update is retained natively until a listener consumes it, because the app must apply that bundle
+ *   itself. Do not rely on retention for one from a manual `download()` (iOS does not retain it).
  * - `downloadComplete`: a bundle download finished.
  * - `downloadFailed`: a bundle download or update check failed.
  * - `breakingAvailable`: the backend blocked an update as incompatible with the current native app.
- * - `updateFailed`: a bundle failed to install at the next app start and was rolled back.
+ * - `updateFailed`: a bundle failed its readiness check (no `notifyAppReady()` in time) and was rolled back. This happens
+ *   at the next app start or after an in-session reload (for example `set()`, `next()` applied on background, or an
+ *   instant apply update).
  * - `set`: a bundle was applied. Retained natively until a listener consumes it.
  * - `setNext`: a bundle was queued as the next bundle to install.
  * - `appReloaded`: the app reloaded.
  * - `appReady`: the app is ready to use. Retained natively until a listener consumes it.
  * - `channelPrivate`: `setChannel()` targeted a channel that does not allow device self-assignment.
  * - `onFlexibleUpdateStateChange`: Android flexible in-app update progress and install status.
- *   When `installStatus` is `DOWNLOADED`, prompt the user and call
+ *   `installStatus` is numeric: when it equals `FlexibleUpdateInstallStatus.DOWNLOADED` (`11`), prompt the user and call
  *   {@link CapacitorUpdaterPlugin.completeFlexibleUpdate}.
  *
  * @since 8.53.0
@@ -2106,7 +2238,7 @@ export interface GetMissingBundleFilesResult {
    */
   missingCount: number;
   /**
-   * Number of entries that can be reused from builtin files or local cache.
+   * Number of entries that can be reused from builtin files, local cache, or the current bundle.
    *
    * @since 8.47.0
    */
@@ -2521,7 +2653,9 @@ export interface ChannelUrl {
 
 /**
  * This URL and versions are used to download the bundle from the server, If you use backend all information will be given by the method getLatest.
- * If you don't use backend, you need to provide the URL and version of the bundle. Checksum and sessionKey are required if you encrypted the bundle with the CLI command encrypt, you should receive them as result of the command.
+ * If you don't use backend, you need to provide the URL and version of the bundle. Encrypted ZIP downloads require checksum and sessionKey. Encrypted manifest downloads require
+ * sessionKey and a signed file_hash for each manifest entry. For updater 9, take them from the Capgo CLI upload flow, which produces the v9 checksum format when it
+ * detects updater 9 in the project; see "Migration to v9" in the README. A standalone encrypt command may not produce it.
  */
 export interface DownloadOptions {
   /**
@@ -2542,8 +2676,9 @@ export interface DownloadOptions {
    * The checksum for the update, it should be in sha256 and encrypted with private key if the bundle is encrypted.
    *
    * Since 9.0.0, the checksum of an encrypted bundle must sign both the SHA-256 of the bundle zip and the
-   * SHA-256 of the encrypted bytes (the format `npx @capgo/cli@latest bundle encrypt` produces for updater 9).
-   * The plugin checks the downloaded bytes against it before decrypting them.
+   * SHA-256 of the encrypted bytes. The plugin checks the downloaded bytes against it before decrypting them.
+   * The Capgo CLI upload flow produces this format when it detects updater 9 in the project; for self-hosted
+   * updates, follow "Migration to v9" in the README instead of relying on a standalone encrypt command.
    * @since 4.0.0
    * @default undefined
    */

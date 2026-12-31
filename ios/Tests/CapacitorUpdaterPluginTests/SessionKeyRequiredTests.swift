@@ -87,9 +87,18 @@ final class SessionKeyRequiredTests: XCTestCase {
             }
             return nil
         }
+
+        override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+            getBundleInfoByVersionName(version: version).map { [$0] } ?? []
+        }
     }
 
     private final class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
+        override init() {
+            super.init()
+            useQuietTestLogger()
+        }
+
         override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
             work()
         }
@@ -140,6 +149,14 @@ final class SessionKeyRequiredTests: XCTestCase {
         XCTAssertTrue(implementation.sentStatsActions.contains("session_key_required"))
     }
 
+    func testSessionKeyFormatMatchesFoundation() {
+        for key in ["abc:def:", "abc::def", " : ", "é:🔑", "iv:\u{301}", "iv:\u{301}:key", "iv:key\u{301}"] {
+            let parts = key.components(separatedBy: ":")
+            let expected = parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty
+            XCTAssertEqual(CryptoCipher.isValidSessionKey(key), expected, key)
+        }
+    }
+
     func testIsValidSessionKeyRejectsEmptyComponents() {
         XCTAssertFalse(CryptoCipher.isValidSessionKey(""))
         XCTAssertFalse(CryptoCipher.isValidSessionKey(":"))
@@ -188,5 +205,38 @@ final class SessionKeyRequiredTests: XCTestCase {
         // Invalid URL fails fast after the session-key gate, proving the gate did not block.
         XCTAssertThrowsError(try implementation.downloadManifest(manifest: manifest, version: "1.0.0", sessionKey: ""))
         XCTAssertFalse(implementation.sentStatsActions.contains("session_key_required"))
+    }
+
+    func testDecryptFileFailsClosedWhenPublicKeySetAndSessionKeyInvalid() throws {
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-decrypt-fail-closed-\(UUID().uuidString).bin")
+        let payload = Data(repeating: 0xAB, count: 32)
+        try payload.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let checksum = CryptoCipher.calcChecksum(filePath: tempFile)
+        for badSessionKey in ["", ":", "abc:", ":def", "missing-separator"] {
+            XCTAssertThrowsError(
+                try CryptoCipher.decryptFile(
+                    filePath: tempFile,
+                    publicKey: Fixture.publicKeyPem,
+                    sessionKey: badSessionKey,
+                    version: "1.0.0",
+                    expectedCiphertextSha256: checksum
+                ),
+                "decryptFile must fail closed for invalid sessionKey '\(badSessionKey)'"
+            )
+            XCTAssertEqual(try Data(contentsOf: tempFile), payload)
+        }
+
+        // Empty publicKey remains a no-op.
+        XCTAssertNoThrow(
+            try CryptoCipher.decryptFile(
+                filePath: tempFile,
+                publicKey: "",
+                sessionKey: "",
+                version: "1.0.0",
+                expectedCiphertextSha256: nil
+            )
+        )
     }
 }

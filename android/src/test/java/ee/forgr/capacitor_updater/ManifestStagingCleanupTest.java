@@ -34,9 +34,12 @@ import java.util.Map;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.json.JSONArray;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.mockito.MockedStatic;
 import org.robolectric.RobolectricTestRunner;
@@ -234,6 +237,83 @@ public class ManifestStagingCleanupTest {
         assertFalse("Stale legacy staging should be deleted after age gate", Files.exists(freshLegacy));
     }
 
+    @Rule
+    public final TemporaryFolder bundles = new TemporaryFolder();
+
+    private Path finishRoot(boolean manifest, boolean success, String... names) throws Exception {
+        final Path documents = bundles.newFolder().toPath();
+        final PrefsHarness harness = updaterWithPrefs(documents);
+        setIoExecutor(harness.updater, directExecutor());
+        final String dest = manifest ? stagingDest("root000001") : "bundle.zip";
+        final Path staging = documents.resolve(dest);
+        if (manifest) {
+            Files.createDirectory(staging);
+            for (String name : names) {
+                final Path file = staging.resolve(name);
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, name);
+            }
+        } else {
+            try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(staging))) {
+                for (String name : names) {
+                    zip.putNextEntry(new ZipEntry(name));
+                    zip.write(name.getBytes(StandardCharsets.UTF_8));
+                    zip.closeEntry();
+                }
+            }
+        }
+        final String checksum = manifest ? "" : CryptoCipher.calcChecksum(staging.toFile());
+        assertEquals(success, harness.updater.finishDownload("root000001", dest, "2.0.0", "", checksum, false, manifest));
+        final Path installed = documents.resolve("versions/root000001");
+        assertEquals(success, Files.exists(installed));
+        if (!success || !manifest) {
+            assertFalse(Files.exists(staging));
+        }
+        return installed;
+    }
+
+    @Test
+    public void finishDownloadSelectsTheSameRootForZipAndManifest() throws Exception {
+        for (boolean manifest : new boolean[] { true, false }) {
+            assertEquals("index.html", Files.readString(finishRoot(manifest, true, "index.html").resolve("index.html")));
+            assertEquals("only.js", Files.readString(finishRoot(manifest, true, "only.js")));
+            final Path wrapped = finishRoot(manifest, true, ".hidden", "__MACOSX-extra/meta", "www/index.html");
+            assertEquals("www/index.html", Files.readString(wrapped.resolve("index.html")));
+            final Path mixed = finishRoot(manifest, true, "www/index.html", "main.js");
+            assertEquals("www/index.html", Files.readString(mixed.resolve("www/index.html")));
+            assertEquals("main.js", Files.readString(mixed.resolve("main.js")));
+            finishRoot(manifest, false, ".DS_Store", "__MACOSX/meta");
+        }
+    }
+
+    @Test
+    public void finishDownloadKeepsEveryFileInWideRoots() throws Exception {
+        final String[] names = new String[10000];
+        for (int i = 0; i < names.length; i++) {
+            names[i] = "chunk-" + i + ".js";
+        }
+        for (boolean manifest : new boolean[] { true, false }) {
+            final Path installed = finishRoot(manifest, true, names);
+            try (var files = Files.list(installed)) {
+                assertEquals(names.length, files.count());
+            }
+        }
+    }
+
+    @Test
+    public void failedRenameCleansStagingAndPreservesExistingBundle() throws Exception {
+        final Path documents = bundles.newFolder().toPath();
+        final String dest = stagingDest("root000001");
+        final Path staging = Files.createDirectory(documents.resolve(dest));
+        Files.writeString(staging.resolve("index.html"), "new");
+        final Path installed = Files.createDirectories(documents.resolve("versions/root000001"));
+        Files.writeString(installed.resolve("index.html"), "old");
+
+        assertFalse(updaterWithPrefs(documents).updater.finishDownload("root000001", dest, "2.0.0", "", "", false, true));
+        assertFalse(Files.exists(staging));
+        assertEquals("old", Files.readString(installed.resolve("index.html")));
+    }
+
     @Test
     public void finishDownloadManifestFailureDeletesStagingFolder() throws Exception {
         final Path tempDir = Files.createTempDirectory("capgo-finish-fail");
@@ -280,6 +360,27 @@ public class ManifestStagingCleanupTest {
     }
 
     @Test
+    public void cancellationWaitsForLastRunButPreemptionRetainsStaging() throws Exception {
+        Path root = Files.createTempDirectory("capgo-cancel-drain");
+        root.toFile().deleteOnExit();
+        String dest = stagingDest("cancel0002");
+        Path staging = Files.createDirectories(root.resolve(dest));
+        PrefsHarness harness = updaterWithPrefs(root);
+        harness.store.put("bundleCan2" + CapgoUpdater.MANIFEST_DEST_SUFFIX, dest);
+        DownloadService.registerManifestStagingRun(dest);
+        DownloadService.unregisterManifestStagingRun(dest);
+        assertTrue(Files.exists(staging));
+        DownloadService.registerManifestStagingRun(dest);
+        try {
+            harness.updater.cleanupManifestStagingAfterDownloadCancelled("bundleCan2");
+            assertTrue(Files.exists(staging));
+        } finally {
+            DownloadService.unregisterManifestStagingRun(dest);
+        }
+        assertFalse(Files.exists(staging));
+    }
+
+    @Test
     public void downloadBackgroundOrphanRestartClearsStaleManifestStaging() throws Exception {
         final Path tempDir = Files.createTempDirectory("capgo-orphan-bg");
         tempDir.toFile().deleteOnExit();
@@ -306,8 +407,11 @@ public class ManifestStagingCleanupTest {
         ) {
             downloadWorkerStatic.when(() -> DownloadWorkerManager.isVersionDownloading(any(Context.class), eq(version))).thenReturn(true);
             downloadWorkerStatic
-                .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(any(Context.class), eq(version)))
-                .thenReturn(true);
+                .when(() -> DownloadWorkerManager.cancelOrphanedDownloads(any(Context.class), eq(version), any(), any()))
+                .thenAnswer((invocation) -> {
+                    invocation.<java.util.function.Consumer<String>>getArgument(3).accept(bundleId);
+                    return true;
+                });
             downloadWorkerStatic
                 .when(() ->
                     DownloadWorkerManager.enqueueDownload(
@@ -332,13 +436,19 @@ public class ManifestStagingCleanupTest {
                         any(String.class),
                         any(String.class),
                         any(String.class),
-                        any(String.class)
+                        any(String.class),
+                        anyBoolean(),
+                        org.mockito.ArgumentMatchers.anyLong(),
+                        any(),
+                        any(),
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((invocation) -> null);
             final WorkManager workManager = mock(WorkManager.class);
             workManagerStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(workManager);
-            when(workManager.getWorkInfosByTagLiveData(any(String.class))).thenReturn(liveData);
+            when(workManager.getWorkInfosForUniqueWorkLiveData(any(String.class))).thenReturn(liveData);
 
             final String newId = harness.updater.downloadBackground("https://example.com/update.zip", version, "", "", manifest, false);
             assertNotNull(newId);
@@ -398,7 +508,7 @@ public class ManifestStagingCleanupTest {
                 .thenAnswer((invocation) -> null);
             final WorkManager workManager = mock(WorkManager.class);
             workManagerStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(workManager);
-            when(workManager.getWorkInfosByTagLiveData(bundleId)).thenReturn(liveData);
+            when(workManager.getWorkInfosForUniqueWorkLiveData("bundle_" + bundleId + "_3.0.0")).thenReturn(liveData);
 
             final Method observe = CapgoUpdater.class.getDeclaredMethod(
                 "observeWorkProgress",
@@ -442,7 +552,7 @@ public class ManifestStagingCleanupTest {
         try (MockedStatic<WorkManager> workManagerStatic = mockStatic(WorkManager.class)) {
             final WorkManager workManager = mock(WorkManager.class);
             workManagerStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(workManager);
-            when(workManager.getWorkInfosByTagLiveData(bundleId)).thenReturn(liveData);
+            when(workManager.getWorkInfosForUniqueWorkLiveData("bundle_" + bundleId + "_4.0.0")).thenReturn(liveData);
 
             final Method observe = CapgoUpdater.class.getDeclaredMethod(
                 "observeWorkProgress",
