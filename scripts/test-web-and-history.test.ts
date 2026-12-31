@@ -873,6 +873,111 @@ describe('src/webview-stats.ts', () => {
   });
 });
 
+describe('WebView stack capture', () => {
+  for (const moduleName of ['webview-stats', 'webview-stats-bootstrap']) {
+    it(`${moduleName} reads only accepted stacks and keeps the first snapshot`, async () => {
+      await withWebViewStatsHarness(
+        { initialPath: '/', readyState: 'loading', withPlugin: false },
+        async ({ env, reported, docListeners }) => {
+          await import(`../src/${moduleName}.ts?test=${++importCounter}`);
+          let reads = 0;
+          let stack = 'first';
+          const error = {
+            message: 'boom',
+            get stack() {
+              reads++;
+              return stack;
+            },
+          };
+          const dispatch = (lineno: number) =>
+            env.dispatchWindowEvent({ type: 'error', message: 'boom', error, lineno } as MockEvent);
+          dispatch(1);
+          stack = 'second';
+          dispatch(1);
+          dispatch(2);
+          env.dispatchWindowEvent({ type: 'unhandledrejection', reason: error } as MockEvent);
+          stack = 'changed before flush';
+          env.dispatchWindowEvent({ type: 'unhandledrejection', reason: error } as MockEvent);
+          expect(reads).toBe(3);
+          installIosUpdater(env, {
+            reportWebViewError: (payload: Record<string, string>) => {
+              reported.push(payload);
+            },
+          });
+          for (const listener of docListeners.get('deviceready') ?? []) listener({});
+          expect(reported.map((p) => p.stack)).toEqual(['first', 'second', 'second']);
+          dispatch(2);
+          expect(reads).toBe(3);
+        },
+      );
+    });
+
+    it(`${moduleName} handles throwing and reentrant stack getters`, async () => {
+      await withWebViewStatsHarness({ initialPath: '/', readyState: 'loading' }, async ({ env, reported }) => {
+        await import(`../src/${moduleName}.ts?test=${++importCounter}`);
+        const reject = (reason: unknown) =>
+          env.dispatchWindowEvent({ type: 'unhandledrejection', reason } as MockEvent);
+        reject({
+          message: 'throw',
+          get stack() {
+            throw new Error('unavailable');
+          },
+        });
+        reject({
+          message: 'repeat',
+          get stack() {
+            reject({ message: 'repeat', stack: 'inner' });
+            return 'outer';
+          },
+        });
+        expect(reported.map((p) => p.stack)).toEqual(['', 'inner']);
+        env.window.__capgoWebViewReportsSent = 19;
+        reject({
+          message: 'outer',
+          get stack() {
+            reject({ message: 'last', stack: 'last' });
+            return 'over budget';
+          },
+        });
+        expect(reported.map((p) => p.stack)).toEqual(['', 'inner', 'last']);
+        expect(env.window.__capgoWebViewReportsSent).toBe(20);
+      });
+    });
+  }
+
+  it('preserves queued rejection stacks across handoff and reads new stacks only once', async () => {
+    await withWebViewStatsHarness(
+      { initialPath: '/', readyState: 'loading', withPlugin: false },
+      async ({ env, reported }) => {
+        await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+        let reads = 0;
+        const reject = (message: string) =>
+          env.dispatchWindowEvent({
+            type: 'unhandledrejection',
+            reason: {
+              message,
+              get stack() {
+                return String(++reads);
+              },
+            },
+          } as MockEvent);
+        reject('early');
+        installIosUpdater(env, {
+          reportWebViewError: (payload: Record<string, string>) => {
+            reported.push(payload);
+          },
+        });
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        reject('early');
+        reject('late');
+        reject('late');
+        expect(reported.map((p) => p.stack)).toEqual(['1', '2']);
+        expect(reads).toBe(2);
+      },
+    );
+  });
+});
+
 describe('src/webview-stats-bootstrap.ts', () => {
   it('captures failed entry-script resource errors independently of src/index.ts', async () => {
     const reported: Record<string, string>[] = [];

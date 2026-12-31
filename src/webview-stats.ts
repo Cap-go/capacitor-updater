@@ -246,19 +246,27 @@ export function installWebViewStatsReporter(): void {
     }
   };
 
-  const send = (payload: ReporterPayload): void => {
+  const send = (payload: ReporterPayload, readStack?: () => string): void => {
     try {
-      const sentCount = getReportsSentCount(win);
+      let sentCount = getReportsSentCount(win);
       if (sentCount >= MAX_REPORTS) {
         return;
       }
-      payload.href = payload.href || win.location?.href || '';
-      payload.user_agent = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-      payload.session_id = sessionId;
       const key = getReportDedupeKey(payload);
       if (seen[key]) {
         return;
       }
+      if (readStack) {
+        payload.stack = readStack();
+        // A stack getter can dispatch another event before this one is queued.
+        sentCount = getReportsSentCount(win);
+        if (seen[key] || sentCount >= MAX_REPORTS) {
+          return;
+        }
+      }
+      payload.href = payload.href || win.location?.href || '';
+      payload.user_agent = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+      payload.session_id = sessionId;
       seen[key] = true;
       win.__capgoWebViewReportsSent = sentCount + 1;
       queue.push(payload);
