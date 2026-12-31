@@ -84,6 +84,20 @@ public class LoggerSecurityTest {
     }
 
     @Test
+    public void capWebViewLogPayload_respectsUtf8ByteLimitAroundShortPayloadThreshold() {
+        String prefix = "界".repeat(Logger.MAX_WEBVIEW_LOG_PAYLOAD_CHARS / 3);
+        assertEquals(prefix, Logger.capWebViewLogPayload(prefix));
+        assertEquals(prefix + "a", Logger.capWebViewLogPayload(prefix + "a"));
+        assertEquals(prefix + "...", Logger.capWebViewLogPayload(prefix + "界"));
+    }
+
+    @Test
+    public void capWebViewLogPayload_preservesShortUnicodeAndUnpairedSurrogates() {
+        String payload = "💡界\uD800x\uDC00";
+        assertEquals(payload, Logger.capWebViewLogPayload(payload));
+    }
+
+    @Test
     public void capWebViewLogPayload_truncatesOversizedMessages() {
         String oversized = "x".repeat(Logger.MAX_WEBVIEW_LOG_PAYLOAD_CHARS + 10);
         String capped = Logger.capWebViewLogPayload(oversized);

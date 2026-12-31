@@ -12,10 +12,14 @@ import androidx.work.OneTimeWorkRequest;
 import androidx.work.OutOfQuotaPolicy;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
+import androidx.work.WorkQuery;
 import androidx.work.WorkRequest;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -177,6 +181,16 @@ public class DownloadWorkerManager {
 
     private static volatile boolean isInitialized = false;
     private static final long WORK_QUERY_TIMEOUT_SECONDS = 10;
+    private static final List<WorkInfo.State> UNFINISHED_WORK_STATES = Collections.unmodifiableList(
+        Arrays.asList(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED)
+    );
+
+    private static WorkQuery unfinishedWorkQueryByTag(String tag) {
+        return WorkQuery.Builder.fromTags(Collections.singletonList(Objects.requireNonNull(tag, "Work tag must not be null")))
+            .addStates(UNFINISHED_WORK_STATES)
+            .build();
+    }
+
     private static final java.util.concurrent.ExecutorService cancelExecutor = Executors.newSingleThreadExecutor();
     private static final java.util.concurrent.ExecutorService ownerReads = Executors.newFixedThreadPool(2);
     // Cancellation can block on WorkManager queries. Keep confirmation timers off that queue.
@@ -215,7 +229,9 @@ public class DownloadWorkerManager {
         try {
             WorkManager manager = WorkManager.getInstance(context);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
-            for (WorkInfo work : manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            for (WorkInfo work : manager
+                .getWorkInfos(unfinishedWorkQueryByTag(version))
+                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 if (activeDownload(manager, work, version, deadline) != null) return ActiveDownloadState.ACTIVE;
             }
             return ActiveDownloadState.INACTIVE;
@@ -1134,7 +1150,7 @@ public class DownloadWorkerManager {
                         }
                     }
                     if (cutoff != null) cancellingVersions.add(version);
-                    query = manager.getWorkInfosByTag(version);
+                    query = manager.getWorkInfos(unfinishedWorkQueryByTag(version));
                 }
             }
             List<WorkInfo> snapshot = query.get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
@@ -1392,7 +1408,7 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
         try {
             List<WorkInfo> workInfos = WorkManager.getInstance(context)
-                .getWorkInfosByTag("capacitor_updater_download")
+                .getWorkInfos(unfinishedWorkQueryByTag("capacitor_updater_download"))
                 .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             Set<String> activeTags = new HashSet<>();
             for (WorkInfo workInfo : workInfos) {
@@ -1432,7 +1448,7 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
         try {
             return WorkManager.getInstance(context)
-                .getWorkInfosByTag(id)
+                .getWorkInfos(unfinishedWorkQueryByTag(id))
                 .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .stream()
                 .anyMatch((workInfo) -> !workInfo.getState().isFinished() && (completed == null || !completed.equals(workInfo.getId())));
@@ -1456,7 +1472,7 @@ public class DownloadWorkerManager {
         DataManager data = DataManager.getInstance();
         Runnable cleanup = data.captureIdleCleanup(context, id);
         if (cleanup == null) return;
-        var remaining = manager.getWorkInfosByTag(id);
+        var remaining = manager.getWorkInfos(unfinishedWorkQueryByTag(id));
         Runnable sweep = () -> {
             try {
                 List<WorkInfo> work = deadline == 0 ? remaining.get() : remaining.get(remainingNanos(deadline), TimeUnit.NANOSECONDS);

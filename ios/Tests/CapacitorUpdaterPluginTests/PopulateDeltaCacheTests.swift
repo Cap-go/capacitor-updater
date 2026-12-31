@@ -242,6 +242,37 @@ final class PopulateDeltaCacheTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: realCacheFile.path))
     }
 
+    func testCachedZipSkipsBuiltinHashTable() throws {
+        let file = try write("cached \(bundleId!)", named: "cached.js", in: bundleDir)
+        let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: file), name: "cached.js")
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: file, to: cached)
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 0)
+        XCTAssertEqual(try Data(contentsOf: cached), try Data(contentsOf: file))
+    }
+
+    func testPartiallyCachedZipStillChecksBuiltinAndCachesNewFiles() throws {
+        let hit = try write("hit \(bundleId!)", named: "hit.js", in: bundleDir)
+        let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: hit), name: "hit.js")
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: hit, to: cached)
+        let shared = try write("shared \(bundleId!)", named: "shared.js", in: bundleDir)
+        try write("shared \(bundleId!)", named: "shared.js", in: builtinFolder)
+        let builtin = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: shared), name: "shared.js")
+        let fresh = try write("new \(bundleId!)", named: "new.js", in: bundleDir)
+        let added = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: fresh), name: "new.js")
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: builtin.path))
+        XCTAssertEqual(try Data(contentsOf: added), try Data(contentsOf: fresh))
+        XCTAssertEqual(try Data(contentsOf: cached), try Data(contentsOf: hit))
+    }
+
     // MARK: - populateDeltaCache: (b) skip caching builtin-origin files
 
     func testPopulateDeltaCacheSkipsFilesAlreadyAvailableFromBuiltin() throws {

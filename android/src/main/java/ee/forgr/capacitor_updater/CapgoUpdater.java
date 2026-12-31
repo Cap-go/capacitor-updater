@@ -37,7 +37,10 @@ import java.io.FilenameFilter;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
@@ -305,7 +308,7 @@ public class CapgoUpdater {
     private final AtomicBoolean statsFlushInFlight = new AtomicBoolean(false);
     private final AtomicBoolean statsStopped = new AtomicBoolean(false);
     private static final long STATS_FLUSH_INTERVAL_MS = 1000;
-    // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
+    // Failed sends wait about 1, 2, 4 ... s, up to this cap. A server Retry-After can be longer.
     private static final long STATS_BACKOFF_MAX_MS = 60 * 1000L;
     private final Object statsBackoffLock = new Object();
     private int statsFailedAttempts = 0;
@@ -1950,21 +1953,56 @@ public class CapgoUpdater {
         return resolveInsideCanonicalBase(baseDirectory.getCanonicalFile(), relativePath);
     }
 
-    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+    static File resolveInsideFreshCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+        if (canonicalBase == null) {
+            throw new IOException("Invalid base directory");
+        }
         if (relativePath == null || relativePath.isEmpty()) {
             throw new IOException("Invalid empty path");
         }
-        if (relativePath.contains("\\") || relativePath.indexOf('\0') >= 0) {
-            throw new IOException("Invalid path separator");
-        }
-        if (containsPathTraversalSegment(relativePath)) {
-            throw new IOException("Path traversal segments are not allowed");
-        }
-        if (new File(relativePath).isAbsolute()) {
+        final int len = relativePath.length();
+        if (relativePath.charAt(0) == '/' || (File.separatorChar != '/' && new File(relativePath).isAbsolute())) {
             throw new IOException("Absolute paths are not allowed");
         }
+        final String basePath = canonicalBase.getPath();
+        final String normalizedBasePath = basePath.endsWith(File.separator) ? basePath : basePath + File.separator;
+        final StringBuilder normalized = new StringBuilder(normalizedBasePath.length() + len);
+        normalized.append(normalizedBasePath);
+        int segmentCount = 0;
+        int start = 0;
+        for (int i = 0; i <= len; i++) {
+            final char c = i < len ? relativePath.charAt(i) : '/';
+            if (c == '\\' || c == '\0') {
+                throw new IOException("Invalid path separator");
+            }
+            if (c == '/') {
+                final int segLen = i - start;
+                if (segLen == 2 && relativePath.charAt(start) == '.' && relativePath.charAt(start + 1) == '.') {
+                    throw new IOException("Path traversal segments are not allowed");
+                }
+                if (segLen > 0 && !(segLen == 1 && relativePath.charAt(start) == '.')) {
+                    if (segmentCount > 0) {
+                        normalized.append(File.separatorChar);
+                    }
+                    normalized.append(relativePath, start, i);
+                    segmentCount++;
+                }
+                start = i + 1;
+            }
+        }
+        if (segmentCount == 0) {
+            throw new IOException("Path escapes base directory: " + relativePath);
+        }
+        final String targetPath = normalized.toString();
+        if (!targetPath.startsWith(normalizedBasePath) || targetPath.length() <= normalizedBasePath.length()) {
+            throw new IOException("Path escapes base directory: " + relativePath);
+        }
+        return new File(targetPath);
+    }
 
-        final File canonicalTarget = new File(canonicalBase, relativePath).getCanonicalFile();
+    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+        final File lexicalTarget = resolveInsideFreshCanonicalBase(canonicalBase, relativePath);
+        final File canonicalTarget = lexicalTarget.getCanonicalFile();
         final String basePath = canonicalBase.getPath();
         final String targetPath = canonicalTarget.getPath();
         final String normalizedBasePath = basePath.endsWith(File.separator) ? basePath : basePath + File.separator;
@@ -2087,7 +2125,7 @@ public class CapgoUpdater {
                 long lengthRead = 0;
                 long totalUncompressedBytes = 0;
                 int entryCount = 0;
-                int percent = 0;
+                int lastNotifiedPercent = 75;
 
                 ZipEntry entry;
                 while ((entry = zis.getNextEntry()) != null) {
@@ -2128,10 +2166,11 @@ public class CapgoUpdater {
                         lengthRead += compressedSize;
                     }
                     if (lengthTotal > 0) {
-                        final int newPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
-                        if (newPercent != percent) {
-                            percent = newPercent;
-                            this.notifyDownload(id, this.calcTotalPercent(percent, 75, 90));
+                        final int rawPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
+                        final int percent = this.calcTotalPercent(rawPercent, 75, 90);
+                        if (percent != lastNotifiedPercent) {
+                            lastNotifiedPercent = percent;
+                            this.notifyDownload(id, percent);
                         }
                     }
                 }
@@ -2154,21 +2193,34 @@ public class CapgoUpdater {
         }
         assertPathInsideBundleRoot(destinationFile);
         Objects.requireNonNull(destinationFile.getParentFile()).mkdirs();
-        final String[] entries = sourceFile.list(this.filter);
-        if (entries == null || entries.length == 0) {
-            throw new IOException("Source file was not a directory or was empty: " + sourceFile.getPath());
-        }
-        if (entries.length == 1 && !"index.html".equals(entries[0])) {
-            final File child = new File(sourceFile, entries[0]);
-            if (!child.renameTo(destinationFile)) {
-                throw new IOException("Failed to move bundle contents: " + child.getPath() + " -> " + destinationFile.getPath());
-            }
-        } else {
-            if (!sourceFile.renameTo(destinationFile)) {
-                throw new IOException("Failed to move bundle contents: " + sourceFile.getPath() + " -> " + destinationFile.getPath());
-            }
+        final File root = selectBundleRoot(sourceFile);
+        if (!root.renameTo(destinationFile)) {
+            throw new IOException("Failed to move bundle contents: " + root.getPath() + " -> " + destinationFile.getPath());
         }
         sourceFile.delete();
+    }
+
+    private File selectBundleRoot(final File sourceFile) throws IOException {
+        // Only a single non-index entry can be unwrapped. Close the stream before moving it.
+        String first = null;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(sourceFile.toPath())) {
+            for (final Path entry : entries) {
+                final String name = entry.getFileName().toString();
+                if (!this.filter.accept(sourceFile, name)) {
+                    continue;
+                }
+                if (first != null || "index.html".equals(name)) {
+                    return sourceFile;
+                }
+                first = name;
+            }
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
+        }
+        if (first == null) {
+            throw new IOException("Source file was not a directory or was empty: " + sourceFile.getPath());
+        }
+        return new File(sourceFile, first);
     }
 
     private void cacheBundleFilesAsync(final String id) {
@@ -6649,7 +6701,6 @@ public class CapgoUpdater {
                 public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
                     try (ResponseBody responseBody = response.body()) {
                         final int statusCode = response.code();
-                        if (response.isSuccessful()) resetStatsBackoff(); // The network and backend are reachable again.
                         final String responseData = responseBody != null ? responseBody.string() : "";
                         JSONObject jsonResponse = null;
                         if (!responseData.isEmpty()) {
@@ -7356,6 +7407,10 @@ public class CapgoUpdater {
             if (!canQueueStats()) {
                 return false;
             }
+            // A cleanup burst must not displace earlier reports from the combined retry snapshot.
+            if ("delete".equals(action) && statsQueue.size() + statsInFlight.size() >= MAX_PENDING_STATS) {
+                return false;
+            }
             while (statsQueue.size() >= MAX_PENDING_STATS) {
                 statsQueue.remove(0);
             }
@@ -7873,7 +7928,7 @@ public class CapgoUpdater {
         }
     }
 
-    /** Lets the next periodic flush send right away: a request succeeded, or the app returned to the foreground. */
+    /** Lets the next periodic flush send right away: the stats server answered, or the app returned to the foreground. */
     void resetStatsBackoff() {
         synchronized (statsBackoffLock) {
             statsFailedAttempts = 0;
@@ -7892,9 +7947,10 @@ public class CapgoUpdater {
         }
         if (statsQueue.isEmpty() && !recoveredReportsWaiting) return;
 
-        // While Retry-After is active, keep stats queued and skip the network call.
+        // While Retry-After is active, save new events but skip the network call.
         if (isRemoteBlocked()) {
             logger.debug("Deferring stats flush until Retry-After expires.");
+            if (statsUnsaved) persistStatsQueue();
             return;
         }
 
@@ -8146,8 +8202,7 @@ public class CapgoUpdater {
                 statsQueue.remove(0);
             }
         }
-        // The write before the POST already saved this batch; write again only for newer events or a failed write.
-        if (statsUnsaved) persistStatsQueue();
+        persistStatsQueue();
         ensureStatsTimerStarted();
     }
 

@@ -266,11 +266,7 @@ public class CurrentBundleReuseTest {
         manifest.put(entry("packed.js.br", "packed", null));
         manifest.put(entry("changed.js", "new", "old"));
         write(new File(current, "packed.js"), "packed");
-        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
-        updater.appContext = context;
-        updater.documentsDir = context.getFilesDir();
-        updater.prefs = prefs();
-        updater.CAP_SERVER_PATH = WebView.CAP_SERVER_PATH;
+        CapgoUpdater updater = newUpdater();
 
         JSONArray missing = updater.getMissingBundleFiles(manifest, "");
 
@@ -278,6 +274,30 @@ public class CurrentBundleReuseTest {
         assertEquals("changed.js", missing.getJSONObject(0).getString("file_name"));
         install(manifest);
         assertRequests("changed.js");
+    }
+
+    @Test
+    public void fileOverTheSizeLimitIsNeitherReportedNorReused() throws Exception {
+        long limit = DownloadService.MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES;
+        File root = DownloadService.resolveCurrentBundleRoot(context.getFilesDir(), current.getPath());
+        File big = new File(root, "big.bin");
+        // Sparse, so it takes no disk space. The hash is the real one of limit + 1 zero bytes.
+        String hash = "7c40fe5ce847740d0f0d0cdde3949d6585804cdec3ae61a15b923165699c8137";
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(big, "rw")) {
+            file.setLength(limit + 1);
+        }
+        JSONArray manifest = new JSONArray().put(
+            new JSONObject().put("file_name", "big.bin").put("file_hash", hash).put("download_url", server.url("/big.bin").toString())
+        );
+        CapgoUpdater updater = newUpdater();
+
+        assertEquals(1, updater.getMissingBundleFiles(manifest, "").length());
+        assertFalse(DownloadService.tryCopyCurrentBundleFile(root, "big.bin", new File(cache, "copy.bin"), hash, null));
+
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(big, "rw")) {
+            file.setLength(limit);
+        }
+        assertEquals(big, DownloadService.resolveCurrentBundleFile(root, "big.bin"));
     }
 
     @Test
@@ -334,6 +354,15 @@ public class CurrentBundleReuseTest {
         download.setAccessible(true);
         download.invoke(worker, id, context.getFilesDir().getPath(), "staging_" + id, "2.0.0", "", "", manifest);
         return new File(context.getFilesDir(), "staging_" + id);
+    }
+
+    private CapgoUpdater newUpdater() {
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+        updater.appContext = context;
+        updater.documentsDir = context.getFilesDir();
+        updater.prefs = prefs();
+        updater.CAP_SERVER_PATH = WebView.CAP_SERVER_PATH;
+        return updater;
     }
 
     private SharedPreferences prefs() {

@@ -289,8 +289,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private Boolean isPreviousMainActivity = true;
 
     private volatile Thread backgroundDownloadTask;
-    // Guarded by this. Check readiness and accepted update work have separate owners.
-    private CapgoUpdater.BackgroundDownloadContext backgroundDownloadContext;
+    // Written under this; volatile for isLaunchWaitingForUpdate(). Check readiness and accepted update work have separate owners.
+    private volatile CapgoUpdater.BackgroundDownloadContext backgroundDownloadContext;
     private CapgoUpdater.BackgroundDownloadContext backgroundUpdateContext;
     private long backgroundCheckSequence;
     private long acceptedBackgroundCheckSequence;
@@ -872,16 +872,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private JSArray listPreviewInfos(final boolean cleanup) {
         synchronized (this.previewSessionsLock) {
             final JSONObject sessions = this.previewSessionsJson();
-            final Set<String> availableBundleIds = this.availableBundleIds();
-            final String currentBundleId = this.implementation.getCurrentBundle().getId();
             final JSArray previews = new JSArray();
-            final List<String> staleIds = new ArrayList<>();
-
             final JSONArray names = sessions.names();
             if (names == null) {
                 return previews;
             }
 
+            final Set<String> availableBundleIds = this.availableBundleIds();
+            final String currentBundleId = this.implementation.getCurrentBundle().getId();
+            final List<String> staleIds = new ArrayList<>();
             final List<JSObject> sortedPreviews = new ArrayList<>();
             for (int i = 0; i < names.length(); i++) {
                 final String id = names.optString(i, "");
@@ -2604,6 +2603,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    /**
+     * True while the launch splash, or a direct update that may still install, waits on an update check. Manifest
+     * retries read it from download threads to keep their waits short; it never changes launch state.
+     */
+    boolean isLaunchWaitingForUpdate() {
+        synchronized (this.splashscreenTimeoutLock) {
+            // The deadline also counts while the timer is paused in the background.
+            if (this.launchSplashAttemptActive) return this.monotonicNowMs() < this.launchSplashDeadlineMs;
+        }
+        final CapgoUpdater.BackgroundDownloadContext check = this.backgroundDownloadContext;
+        return (
+            check != null &&
+            this.downloadStartTimeMs > 0 &&
+            this.isDirectUpdateCurrentlyAllowed(check.directUpdate, check.timeoutGeneration)
+        );
+    }
+
     private long getSplashscreenTimeoutGeneration() {
         synchronized (this.splashscreenTimeoutLock) {
             return this.splashscreenTimeoutGeneration;
@@ -4254,8 +4270,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
         }
+        final boolean changed = !url.equals(this.implementation.statsUrl);
         this.implementation.statsUrl = url;
-        this.implementation.resetStatsBackoff();
+        if (changed) this.implementation.resetStatsBackoff();
         call.resolve();
     }
 

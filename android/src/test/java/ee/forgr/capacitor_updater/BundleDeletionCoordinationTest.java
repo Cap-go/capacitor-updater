@@ -644,7 +644,7 @@ public class BundleDeletionCoordinationTest {
             final com.google.common.util.concurrent.ListenableFuture<List<WorkInfo>> query = mock(
                 com.google.common.util.concurrent.ListenableFuture.class
             );
-            when(harness.manager.getWorkInfosByTag(VERSION)).thenReturn(query);
+            when(harness.manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(VERSION))).thenReturn(query);
             when(harness.manager.getWorkInfosForUniqueWork("bundle_" + ID + "_" + VERSION)).thenReturn(query);
             when(query.get(anyLong(), any(TimeUnit.class))).thenReturn(List.of(work));
             harness.downloads
@@ -654,7 +654,7 @@ public class BundleDeletionCoordinationTest {
                 .when(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(harness.context), eq(VERSION), any(), any()))
                 .thenCallRealMethod();
             assertNull(foreground.downloadBackground("https://example.com/update", VERSION, "", "", new JSONArray(), true));
-            verify(harness.manager).getWorkInfosByTag(VERSION);
+            verify(harness.manager).getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(VERSION));
             verify(harness.manager, never()).cancelWorkById(any());
             assertNotNull(DataManager.getInstance().getManifest(ID));
             harness.complete(WorkInfo.State.CANCELLED, harness.enqueuedDest);
