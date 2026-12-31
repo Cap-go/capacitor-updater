@@ -230,6 +230,30 @@ public struct ManifestEntry: Codable {
     let file_name: String?
     let file_hash: String?
     let download_url: String?
+    /// Pre-decrypted checksum attached during manifest validation so downloadManifest does not RSA-decrypt twice.
+    /// Excluded from Codable encoding/decoding and bound to `predecryptedForPublicKey`.
+    internal var predecryptedChecksum: CryptoCipher.BundleChecksum?
+    internal var predecryptedForPublicKey: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case file_name
+        case file_hash
+        case download_url
+    }
+
+    internal init(
+        file_name: String?,
+        file_hash: String?,
+        download_url: String?,
+        predecryptedChecksum: CryptoCipher.BundleChecksum? = nil,
+        predecryptedForPublicKey: String? = nil
+    ) {
+        self.file_name = file_name
+        self.file_hash = file_hash
+        self.download_url = download_url
+        self.predecryptedChecksum = predecryptedChecksum
+        self.predecryptedForPublicKey = predecryptedForPublicKey
+    }
 }
 // swiftlint:enable identifier_name
 

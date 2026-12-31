@@ -60,4 +60,43 @@ final class RedirectPolicyTests: XCTestCase {
         updater.allowHttpsToHttpRedirect = true
         XCTAssertTrue(updater.allowHttpsToHttpRedirect)
     }
+
+    /// Before iOS 15 a task cannot carry its own delegate, so the session delegate forwards to the registered one.
+    func testDataDelegateReceivesOnlyItsOwnTaskUntilCompletion() {
+        final class Recorder: NSObject, URLSessionDataDelegate {
+            var events: [String] = []
+            func urlSession(
+                _: URLSession, dataTask _: URLSessionDataTask, didReceive _: URLResponse,
+                completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+            ) {
+                events.append("response")
+                completionHandler(.cancel)
+            }
+            func urlSession(_: URLSession, dataTask _: URLSessionDataTask, didReceive data: Data) {
+                events.append("data \(data.count)")
+            }
+            func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError _: Error?) {
+                events.append("complete")
+            }
+        }
+        let policy = RedirectPolicyDelegate()
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let url = URL(string: "https://a.com/x")!
+        let response = URLResponse(url: url, mimeType: nil, expectedContentLength: 3, textEncodingName: nil)
+        let task = session.dataTask(with: url)
+        let other = session.dataTask(with: url)
+        let recorder = Recorder()
+        policy.setDataDelegate(recorder, for: task)
+
+        var dispositions: [URLSession.ResponseDisposition] = []
+        for dataTask in [task, other] {
+            policy.urlSession(session, dataTask: dataTask, didReceive: response) { dispositions.append($0) }
+            policy.urlSession(session, dataTask: dataTask, didReceive: Data([1, 2, 3]))
+            policy.urlSession(session, task: dataTask, didCompleteWithError: nil)
+        }
+        policy.urlSession(session, dataTask: task, didReceive: Data([4]))
+        XCTAssertEqual(dispositions, [.cancel, .allow])
+        XCTAssertEqual(recorder.events, ["response", "data 3", "complete"])
+    }
 }

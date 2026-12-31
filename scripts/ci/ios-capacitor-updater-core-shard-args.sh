@@ -26,4 +26,14 @@ if (selected.length === 0) {
 for (const name of selected) {
   console.log(`-only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/${name}`)
 }
+// Whole classes that have no shard of their own in the workflow.
+const extraClasses = {
+  a: ['ZipResumeTests', 'BundleInfoCacheTests'],
+  b: ['ZipResumeFaultTests', 'DeviceIdHelperFastPathTests'],
+  c: ['CurrentBundleReuseTests', 'PendingDeleteStoreTests'],
+  d: ['ManifestCacheCleanupTests', 'StatsRetryBackoffTests'],
+}
+for (const name of extraClasses[shard]) {
+  console.log(`-only-testing:CapacitorUpdaterPluginTests/${name}`)
+}
 EOF

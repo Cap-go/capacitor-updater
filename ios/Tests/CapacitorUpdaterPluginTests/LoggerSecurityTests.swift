@@ -115,6 +115,37 @@ final class LoggerSecurityTests: XCTestCase {
         XCTAssertEqual(1, callCount)
     }
 
+    func testLogAtLevelRespectsCanLogBeforeCallingJSLogHandler() {
+        let logger = Logger(withTag: "CapgoUpdater", options: Logger.Options(level: .error))
+        var captured: [(level: String, message: String)] = []
+        logger.setJSLogHandler { level, message in
+            captured.append((level, message))
+        }
+
+        logger.log(atLevel: .info, message: "should-be-filtered")
+        logger.log(atLevel: .debug, message: "also-filtered")
+        XCTAssertTrue(captured.isEmpty, "Filtered log levels must not forward to JS log handler")
+
+        logger.log(atLevel: .error, message: "allowed-error")
+        XCTAssertEqual(1, captured.count)
+        XCTAssertEqual("error", captured[0].level)
+        XCTAssertEqual("🔴 CapgoUpdater : allowed-error", captured[0].message)
+    }
+
+    func testLoggerMutableStateIsThreadSafeUnderConcurrentAccess() {
+        let logger = Logger(withTag: "ConcurrencyTests", options: Logger.Options(level: .silent))
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            logger.level = index.isMultiple(of: 2) ? .silent : .error
+            logger.labels = ["info": "I\(index)"]
+            _ = logger.labels
+            logger.setJSLogHandler(index.isMultiple(of: 3) ? nil : { _, _ in /* no-op handler for concurrency stress test */ })
+            logger.time("t-\(index % 4)")
+            logger.timeLog("t-\(index % 4)")
+            logger.timeEnd("t-\(index % 4)")
+            logger.log(atLevel: .info, message: "msg-\(index)")
+        }
+    }
+
     func testPreListenerLogBufferingFlushesInOrderAndCapsAtLimit() {
         let logger = Logger(withTag: "CapgoUpdater")
         var captured: [(level: String, message: String)] = []

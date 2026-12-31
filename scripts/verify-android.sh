@@ -16,4 +16,4 @@ if (( major <= 5 )); then
   expected=true
 fi
 grep -Fxq "capgoUpdater.shakeMenu.include=$expected" gradle.properties
-./gradlew testDebugUnitTest --tests ee.forgr.capacitor_updater.CapacitorUpdaterUnitTest.shakeSettersRespectCompiledGestureSupport
+./gradlew testDebugUnitTest --tests ee.forgr.capacitor_updater.CapacitorUpdaterUnitTest.shakeSettersResolveAndReportOnlyCompiledGestures

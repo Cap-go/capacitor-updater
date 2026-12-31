@@ -8,78 +8,130 @@ import Foundation
 import CryptoKit
 
 public struct CryptoCipher {
-    private static var logger: Logger!
+    private static var logger: Logger?
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     public static func setLogger(_ logger: Logger) {
         self.logger = logger
     }
 
+    internal static func setLoggerForTesting(_ logger: Logger?) {
+        self.logger = logger
+    }
+
+    @inline(__always)
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x61...0x66: return byte - 0x61 + 10
+        case 0x41...0x46: return byte - 0x41 + 10
+        default: return nil
+        }
+    }
+
     private static func hexStringToData(_ hex: String) -> Data? {
-        var data = Data()
-        var hexIterator = hex.makeIterator()
-        while let char1 = hexIterator.next(), let char2 = hexIterator.next() {
-            guard let byte = UInt8(String([char1, char2]), radix: 16) else {
+        let utf8 = hex.utf8
+        let byteLength = utf8.count
+        guard byteLength.isMultiple(of: 2) else {
+            return nil
+        }
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(byteLength / 2)
+        var iterator = utf8.makeIterator()
+        while let hiChar = iterator.next(), let loChar = iterator.next() {
+            guard let hi = hexNibble(hiChar), let lo = hexNibble(loChar) else {
                 return nil
             }
-            data.append(byte)
+            bytes.append((hi << 4) | lo)
         }
-        return data
+        return Data(bytes)
     }
 
     private static func isHexString(_ str: String) -> Bool {
-        let hexCharacterSet = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
-        return str.unicodeScalars.allSatisfy { hexCharacterSet.contains($0) }
+        return str.utf8.allSatisfy { hexNibble($0) != nil }
     }
 
-    /// Logged when a non-empty publicKey reaches a build compiled without `CAPGO_UPDATER_ENCRYPTION`.
-    static let encryptionNotCompiledMessage =
-        "Encryption is not compiled into this build. Set publicKey in capacitor.config, then run cap sync and rebuild."
-
-    public static func decryptChecksum(checksum: String, publicKey: String) throws -> String {
-        if publicKey.isEmpty {
-            logger.info("No encryption set (public key) ignored")
-            return checksum
+    private static func dataToHex<S: Sequence>(_ bytes: S, byteCount: Int) -> String where S.Element == UInt8 {
+        var chars = [UInt8]()
+        chars.reserveCapacity(byteCount * 2)
+        for byte in bytes {
+            chars.append(hexDigits[Int(byte >> 4)])
+            chars.append(hexDigits[Int(byte & 0x0F)])
         }
+        return String(decoding: chars, as: UTF8.self)
+    }
+
+    /// Plaintext and ciphertext SHA-256 digests recovered from a signed bundle checksum, as lowercase hex.
+    public struct BundleChecksum {
+        /// SHA-256 of the decrypted bundle or file, compared after decryption.
+        public let plain: String
+        /// SHA-256 of the encrypted bytes as served, checked before decryption. `nil` without a public key and for
+        /// checksums signed by older CLIs, which only cover the plaintext.
+        public let ciphertext: String?
+    }
+
+    /// Size of the signed checksum payload: SHA-256 of the plaintext followed by SHA-256 of the ciphertext.
+    static let signedChecksumPayloadBytes = 64
+    static let parallelChecksumThreshold = 32
+    private static let maxParallelChecksumWorkers = 8
+
+    #if CAPGO_UPDATER_ENCRYPTION
+    /// Optional test-only hook invoked once per actual RSA checksum decryption.
+    internal static var onRsaChecksumDecryptForTesting: (() -> Void)?
+    #endif
+
+    /// Thrown when encrypted bytes do not match the signed ciphertext checksum. Nothing was decrypted.
+    enum CiphertextChecksumError: Error, LocalizedError {
+        case missing
+        case mismatch
+
+        var errorDescription: String? {
+            switch self {
+            case .missing:
+                return "Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo CLI."
+            case .mismatch:
+                return "Checksum verification failed: encrypted bytes do not match the signed checksum"
+            }
+        }
+    }
+
+    /// Decrypts the RSA encrypted bundle checksum. The signed payload is either the 32-byte SHA-256 of the plaintext,
+    /// or 64 bytes: the SHA-256 of the plaintext followed by the SHA-256 of the encrypted bytes (Capgo CLI "V4"
+    /// checksum). Both hex and the base64 encoding of older CLI uploads are accepted. Returns `checksum` as the plain
+    /// digest when no public key is configured. Throws for anything that is not 256 bytes signed with the matching key.
+    public static func decryptBundleChecksum(checksum: String, publicKey: String) throws -> BundleChecksum {
         #if CAPGO_UPDATER_ENCRYPTION
-        return try decryptRsaChecksum(checksum: checksum, publicKey: publicKey)
+        return try decryptBundleChecksum(checksum: checksum, publicKey: publicKey, cachedKey: nil)
         #else
-        logger.error(encryptionNotCompiledMessage)
+        if publicKey.isEmpty {
+            logger?.info("No encryption set (public key) ignored")
+            return BundleChecksum(plain: checksum, ciphertext: nil)
+        }
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
         throw CustomError.cannotDecode
         #endif
     }
 
     #if CAPGO_UPDATER_ENCRYPTION
-    private static func decryptRsaChecksum(checksum: String, publicKey: String) throws -> String {
+    static func decryptBundleChecksum(checksum: String, publicKey: String, cachedKey: RSAPublicKey?) throws -> BundleChecksum {
+        if publicKey.isEmpty {
+            logger?.info("No encryption set (public key) ignored")
+            return BundleChecksum(plain: checksum, ciphertext: nil)
+        }
         do {
-            // Determine if input is hex or base64 encoded
-            // Hex strings only contain 0-9 and a-f, while base64 contains other characters
-            let checksumBytes: Data
-            let detectedFormat: String
-            if isHexString(checksum) {
-                // Hex encoded (new format from CLI for plugin versions >= 5.30.0, 6.30.0, 7.30.0)
-                guard let hexData = hexStringToData(checksum) else {
-                    logger.error("Cannot decode checksum as hex")
-                    logger.debug("Checksum value: \(checksum)")
-                    throw CustomError.cannotDecode
-                }
-                checksumBytes = hexData
-                detectedFormat = "hex"
-            } else {
-                // TODO: remove backwards compatibility
-                // Base64 encoded (old format for backwards compatibility)
-                guard let base64Data = Data(base64Encoded: checksum) else {
-                    logger.error("Cannot decode checksum as base64")
-                    logger.debug("Checksum value: \(checksum)")
-                    throw CustomError.cannotDecode
-                }
-                checksumBytes = base64Data
-                detectedFormat = "base64"
+            // The encrypted checksum is hex encoded since plugin versions 5.30.0 / 6.30.0 / 7.30.0. CLI uploads made
+            // for older versions are base64 encoded and stay supported on the LTS lines.
+            // An odd-length hex string is rejected: hexStringToData requires an even number of ASCII hex digits.
+            let isHex = isHexString(checksum)
+            guard let checksumBytes = isHex ? hexStringToData(checksum) : Data(base64Encoded: checksum) else {
+                logger?.error("Cannot decode checksum as hex or base64. Re-upload the bundle with a current Capgo CLI.")
+                logger?.debug("Checksum value: \(checksum)")
+                throw CustomError.cannotDecode
             }
-            // swiftlint:disable:next line_length
-            logger.debug("Received checksum format: \(detectedFormat) (length: \(checksum.count) chars, \(checksumBytes.count) bytes)")
+            logger?.debug("Received checksum format: \(isHex ? "hex" : "base64") (length: \(checksum.utf8.count) chars, \(checksumBytes.count) bytes)")
 
             if checksumBytes.isEmpty {
-                logger.error("Decoded checksum is empty")
+                logger?.error("Decoded checksum is empty")
                 throw CustomError.cannotDecode
             }
 
@@ -87,45 +139,220 @@ public struct CryptoCipher {
             // If the checksum is not 256 bytes, the bundle was not encrypted properly
             if checksumBytes.count != 256 {
                 // swiftlint:disable:next line_length
-                logger.error("Checksum is not RSA encrypted (size: \(checksumBytes.count) bytes, expected 256 for RSA-2048). Bundle must be uploaded with encryption when public key is configured.")
+                logger?.error("Checksum is not RSA encrypted (size: \(checksumBytes.count) bytes, expected 256 for RSA-2048). Bundle must be uploaded with encryption when public key is configured.")
                 throw CustomError.cannotDecode
             }
 
-            guard let rsaPublicKey = RSAPublicKey.load(rsaPublicKey: publicKey) else {
-                logger.error("The public key is not a valid RSA Public key")
+            guard let rsaPublicKey = cachedKey ?? RSAPublicKey.load(rsaPublicKey: publicKey) else {
+                logger?.error("The public key is not a valid RSA Public key")
                 throw CustomError.cannotDecode
             }
 
+            onRsaChecksumDecryptForTesting?()
             guard let decryptedChecksum = rsaPublicKey.decrypt(data: checksumBytes) else {
-                logger.error("decryptChecksum fail")
+                logger?.error("decryptChecksum fail")
                 throw NSError(domain: "Failed to decrypt session key data", code: 2, userInfo: nil)
             }
 
-            // Return as hex string to match calcChecksum output format
-            let result = decryptedChecksum.map { String(format: "%02x", $0) }.joined()
-
-            // Detect checksum algorithm based on length
-            let detectedAlgorithm: String
-            if decryptedChecksum.count == 32 {
-                detectedAlgorithm = "SHA-256"
-            } else if decryptedChecksum.count == 4 {
-                detectedAlgorithm = "CRC32 (deprecated)"
-                logger.error("CRC32 checksum detected - deprecated algorithm")
-            } else {
-                detectedAlgorithm = "unknown (\(decryptedChecksum.count) bytes)"
-                logger.error("Unknown checksum algorithm detected")
-                logger.debug("Byte count: \(decryptedChecksum.count), Expected: 32 (SHA-256)")
+            let hex = dataToHex(decryptedChecksum, byteCount: decryptedChecksum.count)
+            guard decryptedChecksum.count == signedChecksumPayloadBytes else {
+                // Older CLIs sign only the plaintext digest: it is verified after decryption.
+                logChecksumInfo(label: "Decrypted checksum", hexChecksum: hex)
+                return BundleChecksum(plain: hex, ciphertext: nil)
             }
-            // swiftlint:disable:next line_length
-            logger.debug("Decrypted checksum: \(detectedAlgorithm) hex format (length: \(result.count) chars, \(decryptedChecksum.count) bytes)")
-            return result
+            logger?.debug("Decrypted checksum: SHA-256 of plaintext and ciphertext (64 bytes)")
+            return BundleChecksum(plain: String(hex.prefix(64)), ciphertext: String(hex.suffix(64)))
         } catch {
-            logger.error("Checksum decryption failed")
-            logger.debug("Error: \(error.localizedDescription)")
+            logger?.error("Checksum decryption failed")
+            logger?.debug("Error: \(error.localizedDescription)")
             throw CustomError.cannotDecode
         }
     }
     #endif
+
+    /// Returns the SHA-256 of the plaintext from the signed bundle checksum, or `checksum` unchanged when no public
+    /// key is configured. See `decryptBundleChecksum(checksum:publicKey:)`.
+    public static func decryptChecksum(checksum: String, publicKey: String) throws -> String {
+        try decryptBundleChecksum(checksum: checksum, publicKey: publicKey).plain
+    }
+
+    private static func checksumWorkerCount(for itemCount: Int) -> Int {
+        guard itemCount >= parallelChecksumThreshold else {
+            return 1
+        }
+        let cpus = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        return min(min(maxParallelChecksumWorkers, cpus), (itemCount + 15) / 16)
+    }
+
+    /// Decrypts a batch of bundle checksums, parallelizing across bounded workers when the batch has at least
+    /// `parallelChecksumThreshold` entries and running inline for smaller manifests. Throws the first failing
+    /// index's error deterministically.
+    static func decryptBundleChecksums(checksums: [String], publicKey: String) throws -> [BundleChecksum] {
+        guard !checksums.isEmpty else {
+            return []
+        }
+        if publicKey.isEmpty {
+            logger?.info("No encryption set (public key) ignored")
+            return checksums.map { BundleChecksum(plain: $0, ciphertext: nil) }
+        }
+        #if CAPGO_UPDATER_ENCRYPTION
+        guard let rsaPublicKey = RSAPublicKey.load(rsaPublicKey: publicKey) else {
+            logger?.error("The public key is not a valid RSA Public key")
+            throw CustomError.cannotDecode
+        }
+        let count = checksums.count
+        let workers = checksumWorkerCount(for: count)
+        if workers <= 1 {
+            var results: [BundleChecksum] = []
+            results.reserveCapacity(count)
+            for checksum in checksums {
+                results.append(try decryptBundleChecksum(checksum: checksum, publicKey: publicKey, cachedKey: rsaPublicKey))
+            }
+            return results
+        }
+        var optionalResults = [BundleChecksum?](repeating: nil, count: count)
+        let errorLock = NSLock()
+        var firstErrorIndex = Int.max
+        var firstError: Error?
+        let chunkSize = (count + workers - 1) / workers
+
+        optionalResults.withUnsafeMutableBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                let start = worker * chunkSize
+                let end = min(count, start + chunkSize)
+                guard start < end else { return }
+                for index in start..<end {
+                    errorLock.lock()
+                    let stopAt = firstErrorIndex
+                    errorLock.unlock()
+                    if index >= stopAt {
+                        break
+                    }
+                    do {
+                        let signed = try decryptBundleChecksum(
+                            checksum: checksums[index],
+                            publicKey: publicKey,
+                            cachedKey: rsaPublicKey
+                        )
+                        (baseAddress + index).pointee = signed
+                    } catch {
+                        errorLock.lock()
+                        if index < firstErrorIndex {
+                            firstErrorIndex = index
+                            firstError = error
+                        }
+                        errorLock.unlock()
+                        break
+                    }
+                }
+            }
+        }
+        if let firstError {
+            throw firstError
+        }
+        return optionalResults.compactMap { $0 }
+        #else
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
+        throw CustomError.cannotDecode
+        #endif
+    }
+
+    /// Decrypts a batch of optional bundle checksums (inline below `parallelChecksumThreshold`, parallel above),
+    /// recording per-entry results without aborting sibling entries. `nil` or empty inputs leave their slot `nil`.
+    static func decryptBundleChecksumsLenient(checksums: [String?], publicKey: String) -> [Result<BundleChecksum, Error>?] {
+        guard !checksums.isEmpty else {
+            return []
+        }
+        let count = checksums.count
+        var results = [Result<BundleChecksum, Error>?](repeating: nil, count: count)
+        if publicKey.isEmpty {
+            for index in 0..<count {
+                if let raw = checksums[index], !raw.isEmpty {
+                    results[index] = .success(BundleChecksum(plain: raw, ciphertext: nil))
+                }
+            }
+            return results
+        }
+        #if CAPGO_UPDATER_ENCRYPTION
+        guard let rsaPublicKey = RSAPublicKey.load(rsaPublicKey: publicKey) else {
+            logger?.error("The public key is not a valid RSA Public key")
+            for index in 0..<count where !(checksums[index]?.isEmpty ?? true) {
+                results[index] = .failure(CustomError.cannotDecode)
+            }
+            return results
+        }
+        let workers = checksumWorkerCount(for: count)
+        if workers <= 1 {
+            for index in 0..<count {
+                guard let raw = checksums[index], !raw.isEmpty else {
+                    continue
+                }
+                do {
+                    results[index] = .success(try decryptBundleChecksum(checksum: raw, publicKey: publicKey, cachedKey: rsaPublicKey))
+                } catch {
+                    results[index] = .failure(error)
+                }
+            }
+            return results
+        }
+        let chunkSize = (count + workers - 1) / workers
+        results.withUnsafeMutableBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                let start = worker * chunkSize
+                let end = min(count, start + chunkSize)
+                guard start < end else { return }
+                for index in start..<end {
+                    guard let raw = checksums[index], !raw.isEmpty else {
+                        continue
+                    }
+                    do {
+                        let signed = try decryptBundleChecksum(checksum: raw, publicKey: publicKey, cachedKey: rsaPublicKey)
+                        (baseAddress + index).pointee = .success(signed)
+                    } catch {
+                        (baseAddress + index).pointee = .failure(error)
+                    }
+                }
+            }
+        }
+        return results
+        #else
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
+        for index in 0..<count where !(checksums[index]?.isEmpty ?? true) {
+            results[index] = .failure(CustomError.cannotDecode)
+        }
+        return results
+        #endif
+    }
+
+    /// Rejects `filePath` unless its SHA-256 equals the signed ciphertext checksum. Runs before decryption, so
+    /// CBC padding is only ever checked on signed ciphertext. `nil` means the checksum was signed by a CLI that only
+    /// signs the plaintext digest: that digest is then the only check, made after decryption.
+    static func verifyCiphertextChecksum(filePath: URL, expectedCiphertextSha256: String?) throws {
+        guard let expected = expectedCiphertextSha256 else {
+            return
+        }
+        guard expected.count == 64, isHexString(expected) else {
+            throw CiphertextChecksumError.missing
+        }
+        let actual = try calcChecksumOrThrow(filePath: filePath)
+        try verifyCiphertextDigest(actual: actual, expectedCiphertextSha256: expected)
+    }
+
+    static func verifyCiphertextDigest(actual: String?, expectedCiphertextSha256: String?) throws {
+        guard let expected = expectedCiphertextSha256 else {
+            return
+        }
+        guard expected.count == 64, isHexString(expected) else {
+            throw CiphertextChecksumError.missing
+        }
+        guard let actual, actual.lowercased() == expected.lowercased() else {
+            logger?.error("Encrypted file checksum mismatch, refusing to decrypt")
+            logger?.debug("Expected: \(expected), Got: \(actual ?? "nil")")
+            throw CiphertextChecksumError.mismatch
+        }
+    }
 
     /// Detect checksum algorithm based on hex string length.
     /// SHA-256 = 64 hex chars (32 bytes)
@@ -147,12 +374,12 @@ public struct CryptoCipher {
     /// Log checksum info and warn if deprecated algorithm detected.
     public static func logChecksumInfo(label: String, hexChecksum: String) {
         let algorithm = detectChecksumAlgorithm(hexChecksum)
-        logger.debug("\(label): \(algorithm) hex format (length: \(hexChecksum.count) chars)")
+        logger?.debug("\(label): \(algorithm) hex format (length: \(hexChecksum.count) chars)")
         if algorithm.contains("CRC32") {
-            logger.error("CRC32 checksum detected - deprecated algorithm")
+            logger?.error("CRC32 checksum detected - deprecated algorithm")
         } else if algorithm.contains("unknown") {
-            logger.error("Unknown checksum algorithm detected")
-            logger.debug("Char count: \(hexChecksum.count), Expected: 64 (SHA-256)")
+            logger?.error("Unknown checksum algorithm detected")
+            logger?.debug("Char count: \(hexChecksum.count), Expected: 64 (SHA-256)")
         }
     }
 
@@ -176,8 +403,8 @@ public struct CryptoCipher {
         do {
             return try calcChecksumOrThrow(filePath: filePath)
         } catch {
-            logger.error("Cannot calculate checksum")
-            logger.debug("Path: \(filePath.path), Error: \(error)")
+            logger?.error("Cannot calculate checksum")
+            logger?.debug("Path: \(filePath.path), Error: \(error)")
             return ""
         }
     }
@@ -197,6 +424,16 @@ public struct CryptoCipher {
         return hexString(from: sha256)
     }
 
+    static func sha256Hex(_ data: Data) -> String {
+        var sha256 = SHA256()
+        data.withUnsafeBytes { raw in
+            if raw.count > 0 {
+                sha256.update(bufferPointer: raw)
+            }
+        }
+        return hexString(from: sha256)
+    }
+
     final class RunningChecksum {
         private var sha256 = SHA256()
 
@@ -207,13 +444,43 @@ public struct CryptoCipher {
             sha256.update(data: data)
         }
 
+        func update(_ buffer: UnsafeRawBufferPointer) {
+            guard !buffer.isEmpty else {
+                return
+            }
+            sha256.update(bufferPointer: buffer)
+        }
+
         func hex() -> String {
             CryptoCipher.hexString(from: sha256)
         }
+
+        func matchesHex(_ expectedHex: String) -> Bool {
+            CryptoCipher.digestMatchesHex(sha256.finalize(), expectedHex: expectedHex)
+        }
+    }
+
+    static func digestMatchesHex(_ digest: SHA256.Digest, expectedHex: String) -> Bool {
+        let utf8 = expectedHex.utf8
+        guard utf8.count == SHA256.byteCount * 2 else {
+            return false
+        }
+        var iterator = utf8.makeIterator()
+        for byte in digest {
+            guard let hiChar = iterator.next(),
+                  let loChar = iterator.next(),
+                  let highNibble = hexNibble(hiChar),
+                  let lowNibble = hexNibble(loChar),
+                  ((highNibble << 4) | lowNibble) == byte else {
+                return false
+            }
+        }
+        return true
     }
 
     static func hexString(from sha256: SHA256) -> String {
-        return sha256.finalize().compactMap { String(format: "%02x", $0) }.joined()
+        let digest = sha256.finalize()
+        return dataToHex(digest, byteCount: SHA256.byteCount)
     }
 
     static func shortPathKey(_ fileName: String) -> String {
@@ -226,6 +493,23 @@ public struct CryptoCipher {
         if sessionKey.isEmpty {
             return false
         }
+        // Only accept the common ASCII form here. Leave all other inputs to Foundation.
+        let validASCII = sessionKey.utf8.withContiguousStorageIfAvailable { bytes in
+            var separator = -1
+            for index in bytes.indices {
+                let byte = bytes[index]
+                guard byte < 128 else { return false }
+                if byte == 0x3A { // ":"
+                    guard separator == -1 else { return false }
+                    separator = index
+                }
+            }
+            return separator > 0 && separator < bytes.count - 1
+        }
+        if validASCII == true {
+            return true
+        }
+
         let sessionKeyParts = sessionKey.components(separatedBy: ":")
         return sessionKeyParts.count == 2 && !sessionKeyParts[0].isEmpty && !sessionKeyParts[1].isEmpty
     }
@@ -238,17 +522,22 @@ public struct CryptoCipher {
         _ = try prepareDecryptionKey(publicKey: publicKey, sessionKey: sessionKey)
         #else
         _ = sessionKey
-        logger.error(encryptionNotCompiledMessage)
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
         throw CustomError.cannotDecode
         #endif
     }
 
-    public static func decryptFile(filePath: URL, publicKey: String, sessionKey: String, version: String) throws {
-        if publicKey.isEmpty || !isValidSessionKey(sessionKey) {
-            logger.info("Encryption not set, no public key or session, ignored")
+    /// Decrypts `filePath` in place. `expectedCiphertextSha256` is `BundleChecksum.ciphertext`: the file is hashed
+    /// and rejected before any AES work when it does not match.
+    public static func decryptFile(
+        filePath: URL, publicKey: String, sessionKey: String, version _: String, expectedCiphertextSha256: String? = nil
+    ) throws {
+        if publicKey.isEmpty {
+            logger?.info("Encryption not set, no public key, ignored")
             return
         }
-        try DecryptionSession(publicKey: publicKey, sessionKey: sessionKey).decryptFile(filePath: filePath)
+        try DecryptionSession(publicKey: publicKey, sessionKey: sessionKey)
+            .decryptFile(filePath: filePath, expectedCiphertextSha256: expectedCiphertextSha256)
     }
 
     // Scoped to one manifest. Key material is immutable; CBC state stays local to each file.
@@ -280,16 +569,85 @@ public struct CryptoCipher {
             !publicKey.isEmpty
         }
 
-        func decryptFile(filePath: URL) throws {
+        func decryptFile(
+            filePath: URL,
+            expectedCiphertextSha256: String?,
+            checksum: RunningChecksum? = nil,
+            precomputedCiphertextSha256: String? = nil
+        ) throws {
+            try decryptFile(
+                from: filePath,
+                to: filePath,
+                expectedCiphertextSha256: expectedCiphertextSha256,
+                checksum: checksum,
+                precomputedCiphertextSha256: precomputedCiphertextSha256
+            )
+        }
+
+        func decryptFile(
+            from sourcePath: URL,
+            to targetPath: URL,
+            expectedCiphertextSha256: String?,
+            checksum: RunningChecksum? = nil,
+            precomputedCiphertextSha256: String? = nil
+        ) throws {
             guard isEncrypted else {
-                CryptoCipher.logger.info("Encryption not set, no public key or session, ignored")
+                CryptoCipher.logger?.info("Encryption not set, no public key, ignored")
                 return
             }
             #if CAPGO_UPDATER_ENCRYPTION
-            try CryptoCipher.decryptPreparedFile(filePath: filePath, aesPrivateKey: key())
+            // Authenticate the encrypted bytes first: tampered ciphertext never reaches the cipher.
+            if let precomputed = precomputedCiphertextSha256, !precomputed.isEmpty {
+                try CryptoCipher.verifyCiphertextDigest(actual: precomputed, expectedCiphertextSha256: expectedCiphertextSha256)
+            } else {
+                try CryptoCipher.verifyCiphertextChecksum(filePath: sourcePath, expectedCiphertextSha256: expectedCiphertextSha256)
+            }
+            try CryptoCipher.decryptPreparedFile(from: sourcePath, to: targetPath, aesPrivateKey: key(), checksum: checksum)
             #else
-            _ = filePath
-            CryptoCipher.logger.error(CryptoCipher.encryptionNotCompiledMessage)
+            _ = sourcePath
+            _ = targetPath
+            _ = expectedCiphertextSha256
+            _ = checksum
+            _ = precomputedCiphertextSha256
+            CryptoCipher.logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
+            throw CustomError.cannotDecode
+            #endif
+        }
+
+        func decryptData(
+            _ data: Data,
+            expectedCiphertextSha256: String?,
+            precomputedCiphertextSha256: String? = nil,
+            checksum: RunningChecksum? = nil
+        ) throws -> Data {
+            guard isEncrypted else {
+                CryptoCipher.logger?.info("Encryption not set, no public key, ignored")
+                checksum?.update(data)
+                return data
+            }
+            #if CAPGO_UPDATER_ENCRYPTION
+            if expectedCiphertextSha256 != nil {
+                let actualCipher = (precomputedCiphertextSha256?.isEmpty == false)
+                    ? precomputedCiphertextSha256!
+                    : CryptoCipher.sha256Hex(data)
+                try CryptoCipher.verifyCiphertextDigest(actual: actualCipher, expectedCiphertextSha256: expectedCiphertextSha256)
+            }
+            guard !data.isEmpty else {
+                CryptoCipher.logger?.error("Encrypted file data is empty")
+                throw CustomError.cannotDecode
+            }
+            guard let plain = try key().decrypt(data: data) else {
+                CryptoCipher.logger?.error("File decryption failed")
+                throw CustomError.cannotDecode
+            }
+            checksum?.update(plain)
+            return plain
+            #else
+            _ = data
+            _ = expectedCiphertextSha256
+            _ = precomputedCiphertextSha256
+            _ = checksum
+            CryptoCipher.logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
             throw CustomError.cannotDecode
             #endif
         }
@@ -298,15 +656,11 @@ public struct CryptoCipher {
     #if CAPGO_UPDATER_ENCRYPTION
     private static func prepareDecryptionKey(publicKey: String, sessionKey: String) throws -> AES128Key {
         guard isValidSessionKey(sessionKey) else { throw CustomError.cannotDecode }
-        // The bundle is encrypted from here on: an unusable key must fail, never leave it encrypted.
-        if !publicKey.hasPrefix("-----BEGIN RSA PUBLIC KEY-----") {
-            logger.error("The public key is not a valid RSA Public key")
-            throw CustomError.cannotDecode
-        }
 
         do {
+            // The bundle is encrypted from here on: an unusable key must fail, never leave it encrypted.
             guard let rsaPublicKey = RSAPublicKey.load(rsaPublicKey: publicKey) else {
-                logger.error("The public key is not a valid RSA Public key")
+                logger?.error("The public key is not a valid RSA Public key")
                 throw CustomError.cannotDecode
             }
 
@@ -315,57 +669,52 @@ public struct CryptoCipher {
             let encryptedKeyBase64 = sessionKeyComponents[1]
 
             guard let ivData = Data(base64Encoded: ivBase64) else {
-                logger.error("Cannot decode sessionKey IV")
-                logger.debug("IV value: \(ivBase64)")
+                logger?.error("Cannot decode sessionKey IV")
+                logger?.debug("IV value: \(ivBase64)")
                 throw CustomError.cannotDecode
             }
 
             if ivData.count != 16 {
-                logger.error("IV data has invalid length")
-                logger.debug("Length: \(ivData.count), Expected: 16")
+                logger?.error("IV data has invalid length")
+                logger?.debug("Length: \(ivData.count), Expected: 16")
                 throw CustomError.cannotDecode
             }
 
             guard let sessionKeyDataEncrypted = Data(base64Encoded: encryptedKeyBase64) else {
-                logger.error("Cannot decode sessionKey data")
-                logger.debug("Key value: \(encryptedKeyBase64)")
+                logger?.error("Cannot decode sessionKey data")
+                logger?.debug("Key value: \(encryptedKeyBase64)")
                 throw NSError(domain: "Invalid session key data", code: 1, userInfo: nil)
             }
 
             guard let sessionKeyDataDecrypted = rsaPublicKey.decrypt(data: sessionKeyDataEncrypted) else {
-                logger.error("Failed to decrypt session key data")
+                logger?.error("Failed to decrypt session key data")
                 throw NSError(domain: "Failed to decrypt session key data", code: 2, userInfo: nil)
             }
 
             if sessionKeyDataDecrypted.count != 16 {
-                logger.error("Decrypted session key has invalid length")
-                logger.debug("Length: \(sessionKeyDataDecrypted.count), Expected: 16")
+                logger?.error("Decrypted session key has invalid length")
+                logger?.debug("Length: \(sessionKeyDataDecrypted.count), Expected: 16")
                 throw NSError(domain: "Invalid decrypted session key", code: 5, userInfo: nil)
             }
 
             return AES128Key(iv: ivData, aes128Key: sessionKeyDataDecrypted, logger: logger)
         } catch {
-            logger.error("File decryption failed")
+            logger?.error("File decryption failed")
             throw CustomError.cannotDecode
         }
     }
 
-    private static func decryptPreparedFile(filePath: URL, aesPrivateKey: AES128Key) throws {
+    private static func decryptPreparedFile(from sourcePath: URL, to targetPath: URL, aesPrivateKey: AES128Key, checksum: RunningChecksum?) throws {
         do {
-            let encryptedSize = (try FileManager.default.attributesOfItem(atPath: filePath.path)[.size] as? NSNumber)?.uint64Value ?? 0
-            if encryptedSize == 0 {
-                logger.error("Encrypted file data is empty")
+            var statBuf = Darwin.stat()
+            guard stat(sourcePath.path, &statBuf) == 0, statBuf.st_size > 0 else {
+                logger?.error("Encrypted file data is empty")
                 throw NSError(domain: "Empty encrypted data", code: 6, userInfo: nil)
             }
 
-            try aesPrivateKey.decrypt(from: filePath, to: filePath)
-            let decryptedSize = (try FileManager.default.attributesOfItem(atPath: filePath.path)[.size] as? NSNumber)?.uint64Value ?? 0
-            if decryptedSize == 0 {
-                logger.error("Decrypted data is empty")
-                throw NSError(domain: "Empty decrypted data", code: 7, userInfo: nil)
-            }
+            try aesPrivateKey.decrypt(from: sourcePath, to: targetPath, checksum: checksum)
         } catch {
-            logger.error("File decryption failed")
+            logger?.error("File decryption failed")
             throw CustomError.cannotDecode
         }
     }
@@ -384,6 +733,8 @@ public struct CryptoCipher {
         let cleanedKey = publicKey
             .replacingOccurrences(of: "-----BEGIN RSA PUBLIC KEY-----", with: "")
             .replacingOccurrences(of: "-----END RSA PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----BEGIN PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----END PUBLIC KEY-----", with: "")
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: " ", with: "")

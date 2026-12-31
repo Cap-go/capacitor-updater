@@ -1,5 +1,6 @@
 package ee.forgr.capacitor_updater;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -18,9 +19,11 @@ import android.content.res.AssetManager;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -193,11 +196,132 @@ public class BuiltinHashesTest {
         final String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
         final String table = tableJson("index.html", hash, content.length);
         final AssetManager assets = assetsWithTable(table, "public/index.html", content);
+        when(assets.open("public/index.html")).thenReturn(
+            new ByteArrayInputStream(content) {
+                @Override
+                public int read(byte[] buffer, int offset, int length) {
+                    assertEquals(8192, buffer.length);
+                    return super.read(buffer, offset, length);
+                }
+            }
+        );
         final File dest = File.createTempFile("capgo-builtin-test-", ".dat");
         dest.deleteOnExit();
         assertTrue(DownloadService.tryCopyBuiltinAsset(assets, "index.html", dest, hash));
         assertTrue(dest.exists());
         assertEquals(hash, CryptoCipher.calcChecksum(dest));
+    }
+
+    @Test
+    public void bufferHintsStayBoundedWithoutNarrowingLargeLengths() {
+        assertEquals(256 * 1024, CryptoCipher.ioBufferBytes(-1));
+        assertEquals(8192, CryptoCipher.ioBufferBytes(0));
+        assertEquals(8192, CryptoCipher.ioBufferBytes(2048));
+        assertEquals(12000, CryptoCipher.ioBufferBytes(12000));
+        assertEquals(256 * 1024, CryptoCipher.ioBufferBytes(Long.MAX_VALUE));
+    }
+
+    @Test
+    public void fallbackUsesAssetHintsOnlyForAllocation() throws Exception {
+        checkFallback(0, 0, 256 * 1024);
+        checkFallback(2048, 2048, 8192);
+        checkFallback(300000, 300000, 256 * 1024);
+        checkFallback(300000, 1, 8192);
+        checkFallback(2048, Integer.MAX_VALUE, 256 * 1024);
+        checkFallback(2048, 0, 256 * 1024);
+    }
+
+    @Test
+    public void unavailableLengthFallsBackToHashingDespiteTableEntry() throws Exception {
+        checkFallback(2048, -1, 256 * 1024);
+    }
+
+    private static void checkFallback(int size, int hint, int expectedBuffer) throws Exception {
+        byte[] content = new byte[size];
+        if (size > 0) content[size - 1] = 42;
+        String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
+        String table = hint < 0 ? tableJson("app.js", hash, size) : null;
+        AssetManager assets = assetsWithTable(table, null, null);
+        if (table != null) when(assets.openFd("public/app.js")).thenThrow(new IOException("Compressed"));
+        when(assets.open("public/app.js")).thenAnswer((invocation) ->
+            new FilterInputStream(new ByteArrayInputStream(content)) {
+                @Override
+                public int available() throws IOException {
+                    if (hint < 0) throw new IOException("Length unavailable");
+                    return hint;
+                }
+
+                @Override
+                public int read(byte[] buffer, int offset, int length) throws IOException {
+                    assertEquals(expectedBuffer, buffer.length);
+                    return super.read(buffer, offset, Math.min(997, length));
+                }
+            }
+        );
+        File dest = File.createTempFile("capgo-fallback-", ".js");
+        try {
+            assertTrue(DownloadService.builtinAssetMatches(assets, "app.js", hash));
+            assertTrue(DownloadService.tryCopyBuiltinAsset(assets, "app.js", dest, hash));
+            assertArrayEquals(content, Files.readAllBytes(dest.toPath()));
+        } finally {
+            Files.deleteIfExists(dest.toPath());
+        }
+    }
+
+    @Test
+    public void fallbackRejectsWrongHashAndStoppedTransfersWithoutReplacingDestination() throws Exception {
+        byte[] content = new byte[300000];
+        String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
+        String wrongHash = CryptoCipher.calcChecksum(new ByteArrayInputStream(new byte[256 * 1024]));
+        AssetManager assets = assetsWithTable(null, "public/app.js", content);
+        File dest = File.createTempFile("capgo-fallback-", ".js");
+        try {
+            assertFalse(DownloadService.builtinAssetMatches(assets, "app.js", wrongHash));
+            assertFalse(DownloadService.tryCopyBuiltinAsset(assets, "app.js", dest, wrongHash));
+            ByteArrayInputStream stream = new ByteArrayInputStream(content);
+            when(assets.open("public/app.js")).thenReturn(stream);
+            assertFalse(DownloadService.tryCopyBuiltinAsset(assets, "app.js", dest, hash, () -> stream.available() < content.length));
+            assertTrue(stream.available() > 0);
+            Thread.currentThread().interrupt();
+            try {
+                assertFalse(DownloadService.builtinAssetMatches(assets, "app.js", hash));
+                assertFalse(DownloadService.tryCopyBuiltinAsset(assets, "app.js", dest, hash));
+            } finally {
+                Thread.interrupted();
+            }
+            assertArrayEquals(new byte[0], Files.readAllBytes(dest.toPath()));
+        } finally {
+            Files.deleteIfExists(dest.toPath());
+        }
+    }
+
+    @Test
+    public void staleSizeHintsNeverLimitCopyOrChecksum() throws Exception {
+        final byte[] content = new byte[256 * 1024 + 17];
+        content[content.length - 1] = 42;
+        final File dest = File.createTempFile("capgo-size-", ".dat");
+        dest.deleteOnExit();
+        final String expected = CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(content));
+        for (long hint : new long[] { 1, Long.MAX_VALUE }) {
+            final ByteArrayInputStream input = new ByteArrayInputStream(content) {
+                @Override
+                public int available() {
+                    throw new AssertionError("Arbitrary streams need no length probe");
+                }
+            };
+            assertTrue(DownloadService.copyStreamUnchecked(input, dest, null, hint));
+            assertArrayEquals(content, Files.readAllBytes(dest.toPath()));
+            final File stale = new File(dest.getPath()) {
+                @Override
+                public long length() {
+                    return hint;
+                }
+            };
+            assertEquals(expected, CryptoCipher.calcChecksumOrThrow(stale));
+            assertEquals(expected, CryptoCipher.calcChecksum(stale));
+            input.reset();
+            assertEquals(expected, CryptoCipher.calcChecksumOrThrow(input));
+        }
     }
 
     @Test
