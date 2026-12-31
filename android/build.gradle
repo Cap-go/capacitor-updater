@@ -43,8 +43,8 @@ android {
     if (localPropsFile.exists()) {
         localPropsFile.withInputStream { localProps.load(it) }
     }
-    def propValue = project.findProperty('capgoUpdater.shakeMenu.include')
-        ?: localProps.getProperty('capgoUpdater.shakeMenu.include', 'true')
+    // Only the generated file decides: an app-level property must not bring stripped code back.
+    def propValue = localProps.getProperty('capgoUpdater.shakeMenu.include', 'true')
     def includeShakeMenu = propValue?.toString()?.toBoolean() ?: false
     sourceSets {
         main {
