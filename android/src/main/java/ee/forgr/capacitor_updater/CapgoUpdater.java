@@ -1550,21 +1550,23 @@ public class CapgoUpdater {
     }
 
     private void sweepOrphanedZipTempFiles() {
-        if (this.documentsDir == null || !this.documentsDir.isDirectory()) {
+        final File root = this.documentsDir;
+        if (root == null || !root.isDirectory()) {
             return;
         }
-        final File[] entries = this.documentsDir.listFiles();
+        final String[] entries = root.list();
         if (entries == null) {
             return;
         }
         // Group temp files by bundle ID first so WorkManager is queried at most once outside deleteLock.
         final Map<String, List<File>> filesByBundleId = new HashMap<>();
-        for (final File entry : entries) {
-            if (!entry.isFile()) {
+        for (final String name : entries) {
+            final String id = extractZipTempBundleId(name);
+            if (id == null) {
                 continue;
             }
-            final String id = extractZipTempBundleId(entry.getName());
-            if (id == null) {
+            final File entry = new File(root, name);
+            if (!entry.isFile()) {
                 continue;
             }
             filesByBundleId.computeIfAbsent(id, (k) -> new ArrayList<>()).add(entry);
@@ -1700,12 +1702,13 @@ public class CapgoUpdater {
     }
 
     public void cleanupOrphanedManifestStagingFolders(final Thread threadToCheck) {
-        if (this.documentsDir == null) {
+        final File root = this.documentsDir;
+        if (root == null) {
             logger.warn("Documents directory is null, skipping manifest staging cleanup");
             return;
         }
 
-        final File[] entries = this.documentsDir.listFiles();
+        final String[] entries = root.list();
         if (entries == null) {
             return;
         }
@@ -1713,16 +1716,16 @@ public class CapgoUpdater {
         DataManager.getInstance().cleanupFinishedManifests(this.context());
         final Set<String> protectedDests = this.activeManifestStagingDests();
 
-        for (final File entry : entries) {
+        for (final String folderName : entries) {
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
                 logger.warn("cleanupOrphanedManifestStagingFolders was cancelled");
                 return;
             }
-            if (!entry.isDirectory()) {
+            if (!isManifestStagingFolderName(folderName)) {
                 continue;
             }
-            final String folderName = entry.getName();
-            if (!isManifestStagingFolderName(folderName)) {
+            final File entry = new File(root, folderName);
+            if (!entry.isDirectory()) {
                 continue;
             }
             if (protectedDests.contains(folderName)) {
@@ -1742,21 +1745,23 @@ public class CapgoUpdater {
     }
 
     private void cleanupLegacyBareManifestStagingFolders(final Thread threadToCheck, final Set<String> protectedDests) {
-        final File[] entries = this.documentsDir.listFiles();
+        final File root = this.documentsDir;
+        final String[] entries = root.list();
         if (entries == null) {
             return;
         }
 
-        for (final File entry : entries) {
+        for (final String folderName : entries) {
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
                 logger.warn("cleanupLegacyBareManifestStagingFolders was cancelled");
                 return;
             }
-            if (!entry.isDirectory()) {
+            // Only ten-character names can match. Avoid compiling the legacy regex for regular files.
+            if (folderName.length() != 10) {
                 continue;
             }
-            final String folderName = entry.getName();
-            if (!isLegacyBareManifestStagingFolderName(folderName)) {
+            final File entry = new File(root, folderName);
+            if (!entry.isDirectory() || !isLegacyBareManifestStagingFolderName(folderName)) {
                 continue;
             }
             if (protectedDests.contains(folderName)) {
@@ -4411,31 +4416,29 @@ public class CapgoUpdater {
     }
 
     public void cleanupOrphanedTempFolders(final Thread threadToCheck) {
-        if (this.documentsDir == null) {
+        final File root = this.documentsDir;
+        if (root == null) {
             logger.warn("Documents directory is null, skipping temp folder cleanup");
             return;
         }
 
-        final File[] entries = this.documentsDir.listFiles();
+        final String[] entries = root.list();
         if (entries == null) {
             return;
         }
 
-        for (final File entry : entries) {
+        for (final String folderName : entries) {
             // Check if thread was interrupted (cancelled)
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
                 logger.warn("cleanupOrphanedTempFolders was cancelled");
                 return;
             }
 
-            if (!entry.isDirectory()) {
+            if (!folderName.startsWith(TEMP_UNZIP_PREFIX)) {
                 continue;
             }
-
-            final String folderName = entry.getName();
-
-            // Only delete folders with the temp unzip prefix
-            if (!folderName.startsWith(TEMP_UNZIP_PREFIX)) {
+            final File entry = new File(root, folderName);
+            if (!entry.isDirectory()) {
                 continue;
             }
 
