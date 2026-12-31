@@ -897,6 +897,16 @@ public class DownloadService extends Worker {
         return Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean());
     }
 
+    // Only fresh APK assets report their remaining uncompressed length. Zero can also mean unknown.
+    private static long builtinAssetSizeHint(InputStream input) {
+        try {
+            int remaining = input.available();
+            return remaining > 0 ? remaining : -1;
+        } catch (IOException ignored) {
+            return -1;
+        }
+    }
+
     static boolean copyStreamIfChecksumMatches(final InputStream input, final File dest, final String expectedHash) throws IOException {
         return copyStreamIfChecksumMatches(input, dest, expectedHash, null);
     }
@@ -906,6 +916,16 @@ public class DownloadService extends Worker {
         final File dest,
         final String expectedHash,
         final BooleanSupplier shouldStop
+    ) throws IOException {
+        return copyStreamIfChecksumMatches(input, dest, expectedHash, shouldStop, -1);
+    }
+
+    private static boolean copyStreamIfChecksumMatches(
+        final InputStream input,
+        final File dest,
+        final String expectedHash,
+        final BooleanSupplier shouldStop,
+        final long sizeHint
     ) throws IOException {
         if (shouldStopTransfer(shouldStop)) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
@@ -931,7 +951,7 @@ public class DownloadService extends Worker {
         final File tempFile = File.createTempFile("capgo_asset_", ".tmp", parent);
         try {
             try (FileOutputStream outStream = new FileOutputStream(tempFile)) {
-                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes(sizeHint)];
                 int length;
                 while ((length = input.read(buffer)) != -1) {
                     if (shouldStopTransfer(shouldStop)) {
@@ -1316,15 +1336,11 @@ public class DownloadService extends Worker {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
-                // AssetInputStream.available() reports the remaining uncompressed length on a fresh stream.
-                Boolean verdict = null;
-                if (entry != null && expectedHash != null && (entry.size < 0 || (entry.size > 0 && in.available() == entry.size))) {
-                    verdict = entry.hash.equalsIgnoreCase(expectedHash);
-                    if (!verdict) return false;
+                final long sizeHint = entry != null && entry.size < 0 ? -1 : builtinAssetSizeHint(in);
+                if (entry != null && expectedHash != null && (entry.size < 0 || (entry.size > 0 && sizeHint == entry.size))) {
+                    return entry.hash.equalsIgnoreCase(expectedHash) && copyStreamUnchecked(in, dest, shouldStop, entry.size);
                 }
-                return verdict != null
-                    ? copyStreamUnchecked(in, dest, shouldStop, entry.size)
-                    : copyStreamIfChecksumMatches(in, dest, expectedHash, shouldStop);
+                return copyStreamIfChecksumMatches(in, dest, expectedHash, shouldStop, sizeHint);
             }
         } catch (IOException e) {
             return false;
@@ -1345,7 +1361,7 @@ public class DownloadService extends Worker {
                 if (entry != null && (entry.size < 0 || (entry.size > 0 && in.available() == entry.size))) {
                     return entry.hash.equalsIgnoreCase(expectedHash);
                 }
-                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in));
+                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, builtinAssetSizeHint(in)));
             }
         } catch (IOException e) {
             return false;
