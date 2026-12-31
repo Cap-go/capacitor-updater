@@ -9726,7 +9726,8 @@ public class AndroidCoreHardeningTest {
         File zipFile = new File(docs, "two-entries.zip");
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
             zos.putNextEntry(new ZipEntry("a.txt"));
-            zos.write("first".getBytes(StandardCharsets.UTF_8));
+            // Make the first entry large enough to advance scaled progress beyond 75%.
+            zos.write("abcdefghijklmnopqrstuvwxyz0123456789".getBytes(StandardCharsets.UTF_8));
             zos.closeEntry();
             zos.putNextEntry(new ZipEntry("b.txt"));
             zos.write("second".getBytes(StandardCharsets.UTF_8));
