@@ -2496,7 +2496,7 @@ public class CapgoUpdater {
     private static final int FILE_KIND_OTHER = 3;
     private static final File INVALID_CANONICAL_DIR = new File("");
 
-    private static int inspectFileNoFollow(final File file) {
+    private static int inspectFileNoFollow(final File file, final long maxBytes) {
         // Fast negative check via File.isFile(): avoids Path allocation and NoSuchFileException stack traces on misses.
         if (!file.isFile()) {
             return FILE_KIND_MISSING;
@@ -2507,7 +2507,7 @@ public class CapgoUpdater {
                 return FILE_KIND_SYMLINK;
             }
             if (attrs.isRegularFile()) {
-                return FILE_KIND_REGULAR;
+                return attrs.size() <= maxBytes ? FILE_KIND_REGULAR : FILE_KIND_OTHER;
             }
             return FILE_KIND_OTHER;
         } catch (IOException | SecurityException missing) {
@@ -2716,7 +2716,7 @@ public class CapgoUpdater {
                 return null;
             }
             final File candidate = new File(this.canonicalPublicDir, normalizedRelPath);
-            final int kind = inspectFileNoFollow(candidate);
+            final int kind = inspectFileNoFollow(candidate, Long.MAX_VALUE);
             if (kind == FILE_KIND_MISSING || kind == FILE_KIND_OTHER) {
                 return null;
             }
@@ -2767,7 +2767,7 @@ public class CapgoUpdater {
             }
             final File candidate = new File(this.canonicalCurrentBundle, normalizedRelPath);
             // Current bundle never follows symlinks (neither leaf nor parent directories).
-            if (inspectFileNoFollow(candidate) != FILE_KIND_REGULAR) {
+            if (inspectFileNoFollow(candidate, DownloadService.MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) != FILE_KIND_REGULAR) {
                 return null;
             }
             final int lastSlash = normalizedRelPath.lastIndexOf('/');
