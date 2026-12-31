@@ -396,6 +396,44 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void orphanScansRespectCancellationAndEntryTypes() throws Exception {
+        Path root = temporary.newFolder("mixed-root").toPath();
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = root.toFile();
+        Path unzip = Files.createDirectory(root.resolve("capgo_unzip_old"));
+        Path target = Files.createDirectory(root.resolve("app-data"));
+        Path keep = Files.createFile(target.resolve("index.html"));
+        Path staging = Files.createSymbolicLink(root.resolve("capgo_manifest_1234567890"), target);
+        Path legacy = Files.createSymbolicLink(root.resolve("abcdefghij"), target);
+        Path manifestFile = Files.createFile(root.resolve("capgo_manifest_abcdefghij"));
+        Path unzipFile = Files.createFile(root.resolve("capgo_unzip_file"));
+        Path zipDirectory = Files.createDirectory(root.resolve("temp_1234567890.tmp"));
+        Path invalid = Files.createDirectory(root.resolve("12345-7890"));
+        Files.createFile(invalid.resolve("index.html"));
+        assertTrue(invalid.toFile().setLastModified(1L));
+
+        Thread cancelled = mock(Thread.class);
+        when(cancelled.isInterrupted()).thenReturn(true);
+        updater.cleanupOrphanedManifestStagingFolders(cancelled);
+        updater.cleanupOrphanedTempFolders(cancelled);
+        assertTrue(Files.isSymbolicLink(staging));
+        assertTrue(Files.isDirectory(unzip));
+
+        updater.sweepAbandonedZips();
+        updater.cleanupOrphanedManifestStagingFolders(null);
+        updater.cleanupOrphanedTempFolders(null);
+        assertFalse(Files.isSymbolicLink(staging));
+        assertFalse(Files.exists(unzip));
+        assertTrue(Files.isSymbolicLink(legacy));
+        assertTrue(Files.exists(keep));
+        assertTrue(Files.isRegularFile(manifestFile));
+        assertTrue(Files.isRegularFile(unzipFile));
+        assertTrue(Files.isDirectory(zipDirectory));
+        assertTrue(Files.isDirectory(invalid));
+        updater.shutdown(false);
+    }
+
+    @Test
     public void sweepAbandonedZipsRemovesOrphanedTempAndInfoFilesWhileProtectingActive() throws Exception {
         File docs = temporary.newFolder("docs-sweep");
         CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
@@ -788,6 +826,69 @@ public class AndroidCoreHardeningTest {
         assertTrue(entryErr.getCause().getMessage().contains("maximum entry count"));
         assertFalse("targetDirectory must be deleted on entry cap failure", entryTarget.exists());
         updater.shutdown(false);
+    }
+
+    @Test
+    public void writeFileAtomicKeepsSmallReadsThroughEofAndGrowsForLargeFiles() throws Exception {
+        File out = temporary.newFile();
+        for (int size : new int[] { 0, 2048, 8192, 8193, 2 * 1024 * 1024 }) {
+            byte[] data = new byte[size];
+            new java.util.Random(42).nextBytes(data);
+            AtomicInteger largestRead = new AtomicInteger();
+            InputStream input = new ByteArrayInputStream(data) {
+                @Override
+                public int read(byte[] b, int off, int len) {
+                    largestRead.accumulateAndGet(len, Math::max);
+                    return super.read(b, off, len);
+                }
+            };
+            DownloadService.writeFileAtomic(out, input, CryptoCipher.calcChecksum(new ByteArrayInputStream(data)), size);
+            assertEquals(size <= 8193 ? 8192 : CryptoCipher.ioBufferBytes(), largestRead.get());
+            assertArrayEquals(data, Files.readAllBytes(out.toPath()));
+        }
+    }
+
+    @Test
+    public void writeFileAtomicHandlesShortReadsAndPreservesTargetOnFailure() throws Exception {
+        File dir = temporary.newFolder();
+        File out = new File(dir, "asset");
+        byte[] data = new byte[32769];
+        new java.util.Random(42).nextBytes(data);
+        String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(data));
+        InputStream shortReads = new ByteArrayInputStream(data) {
+            @Override
+            public int read(byte[] b, int off, int len) {
+                return super.read(b, off, Math.min(len, 509));
+            }
+        };
+        DownloadService.writeFileAtomic(out, shortReads, hash, data.length);
+        assertArrayEquals(data, Files.readAllBytes(out.toPath()));
+
+        byte[] original = { 7 };
+        Files.write(out.toPath(), original);
+        assertThrows(IOException.class, () -> DownloadService.writeFileAtomic(out, new ByteArrayInputStream(data), hash, data.length - 1));
+        assertThrows(IOException.class, () ->
+            DownloadService.writeFileAtomic(out, new ByteArrayInputStream(data, 0, data.length - 1), hash)
+        );
+        InputStream dropped = new java.io.FilterInputStream(new ByteArrayInputStream(data)) {
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (in.available() < data.length) {
+                    throw new SocketException("connection reset");
+                }
+                return super.read(b, off, len);
+            }
+        };
+        assertThrows(SocketException.class, () -> DownloadService.writeFileAtomic(out, dropped, hash));
+        ByteArrayInputStream interrupted = new ByteArrayInputStream(data);
+        IOException stopped = assertThrows(IOException.class, () ->
+            DownloadService.writeFileAtomic(out, interrupted, hash, data.length, () -> interrupted.available() == 0)
+        );
+        assertEquals("download_stopped", stopped.getMessage());
+        data[data.length - 1] ^= 1;
+        assertThrows(IOException.class, () -> DownloadService.writeFileAtomic(out, new ByteArrayInputStream(data), hash));
+        assertArrayEquals(original, Files.readAllBytes(out.toPath()));
+        assertArrayEquals(new String[] { "asset" }, dir.list());
     }
 
     @Test
@@ -3114,7 +3215,8 @@ public class AndroidCoreHardeningTest {
             0,
             observe,
             () -> {},
-            failed
+            failed,
+            false
         );
     }
 
@@ -5670,7 +5772,10 @@ public class AndroidCoreHardeningTest {
             owner.recoveryRequestId = UUID.randomUUID();
             // The first editor checks the retry charge. Reject the three ERROR writes only.
             org.mockito.Mockito.doReturn(prefs.edit(), failed, failed, failed, prefs.edit()).when(owner.prefs).edit();
+            String summary = new JSONObject().put("files_failed", "2").toString();
+            owner.recoveryFailureDetail = summary;
             assertFalse(owner.failRecoveredManifest(id, dest, version, false, false));
+            owner.recoveryFailureDetail = null;
             assertTrue(owner.hasPendingFailureSettlement(id, dest));
             assertFalse(owner.hasPendingFailureSettlement(id, dest + "new"));
             prefs
@@ -5681,7 +5786,12 @@ public class AndroidCoreHardeningTest {
             assertEquals(dest, prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
             assertNotNull(data.loadManifest(context, id, digest));
             org.mockito.Mockito.doReturn(failed, prefs.edit(), prefs.edit()).when(owner.prefs).edit();
-            assertTrue(owner.failRecoveredManifest(id, dest, version, false, false));
+            try (var work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+                work.when(() -> DownloadWorkerManager.isBundleWorkUnfinished(context, id, owner.recoveryRequestId)).thenReturn(false);
+                assertTrue(owner.failRecoveredManifest(id, dest, version, false, false));
+            }
+            assertEquals(summary, owner.recoveryFailureDetail);
+            assertFalse(prefs.contains(id + "_failure_settlement_detail"));
             assertFalse(owner.hasPendingFailureSettlement(id, dest));
             assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
             assertFalse(prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
@@ -7568,6 +7678,34 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void recoveredDiskFailureReportsOnceAcrossLaunches() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        var owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.prefs = context.getSharedPreferences("diskRecovery", Context.MODE_PRIVATE);
+        owner.statsUrl = "https://example.com/stats";
+        String id = "diskfail01",
+            dest = "capgo_manifest_" + id,
+            version = "2.0.0";
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+            stageTestManifest(owner, id, dest);
+            owner.recoveryFailureDetail = "insufficient_disk_space";
+            assertTrue(owner.failRecoveredManifest(id, dest, version, false, false));
+            owner.reconcileInterruptedDownloadsOnLaunch();
+            owner.reconcileInterruptedDownloadsOnLaunch();
+            assertEquals(List.of("insufficient_disk_space"), owner.pendingStatsActionsForTests());
+            assertFalse(owner.prefs.contains("capgo_recovered_disk_" + id));
+        } finally {
+            owner.shutdown(false);
+            owner.prefs.edit().clear().commit();
+            CapgoUpdater.resetStatsFlushForTests();
+        }
+    }
+
+    @Test
     public void recoveryRetrySettlesFailureBeforeAttemptingTransfer() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         var owner = new CapgoUpdater(new Logger("test"));
@@ -7801,7 +7939,7 @@ public class AndroidCoreHardeningTest {
             Files.write(transfer.toPath(), Arrays.copyOf(content, 5));
             WorkerParameters params = mock(WorkerParameters.class);
             when(params.getId()).thenReturn(retainedId);
-            when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+            when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
                     .putString(DownloadService.APP_ID, "app.queued")
@@ -7974,7 +8112,7 @@ public class AndroidCoreHardeningTest {
         data.markSubmitted(id, request);
         WorkerParameters params = mock(WorkerParameters.class);
         when(params.getId()).thenReturn(request);
-        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
         when(params.getInputData()).thenReturn(
             inputs
                 .putString(DownloadService.ID, id)
@@ -8089,7 +8227,7 @@ public class AndroidCoreHardeningTest {
 
             WorkerParameters params = mock(WorkerParameters.class);
             when(params.getId()).thenReturn(UUID.randomUUID());
-            when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+            when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
                     .putString(DownloadService.ID, id)
@@ -8543,7 +8681,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -8642,7 +8781,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -8730,7 +8870,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -9343,7 +9484,7 @@ public class AndroidCoreHardeningTest {
 
         WorkerParameters params = mock(WorkerParameters.class);
         when(params.getId()).thenReturn(UUID.randomUUID());
-        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
         when(params.getInputData()).thenReturn(
             new Data.Builder()
                 .putString(DownloadService.ID, id)
@@ -10390,7 +10531,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -10479,7 +10621,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -10850,6 +10993,7 @@ public class AndroidCoreHardeningTest {
 
     private DownloadService createDownloadServiceMock() {
         DownloadService service = mock(DownloadService.class);
+        when(service.setProgressAsync(any())).thenReturn(DownloadProgressTest.ProgressWrite.done());
         when(service.getApplicationContext()).thenReturn(RuntimeEnvironment.getApplication());
         when(service.getInputData()).thenReturn(Data.EMPTY);
         when(service.isStopped()).thenReturn(false);

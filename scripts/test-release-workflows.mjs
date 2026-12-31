@@ -250,6 +250,8 @@ try {
   assert.equal(backportConfig.v9Backport.stateBranch, 'backport/v9-to-v8-state');
   assert.ok(Array.isArray(backportConfig.v9Backport.skipCommits));
   assert.equal(backportConfig.v9Backport.conflictDrafts, true, 'CI must route failed candidates to resolution drafts');
+  assert.equal(backportConfig.v9Backport.autoMergeCleanPrs, true, 'v9Backport.autoMergeCleanPrs must be enabled for recurring automation');
+  assert.ok(backportConfig.reconcile?.maxRerunAttempts >= 2, 'reconcile.maxRerunAttempts must allow transient flake recovery');
   assert.ok(backportConfig.v9Backport.maxOpenPrs >= 2, 'v9Backport.maxOpenPrs must allow independent commits past open PRs');
   assert.ok(v9Script.includes('collectOpenManagedBackportPrs'), 'backport-v9-to-v8.mjs must export collectOpenManagedBackportPrs');
   assert.ok(v9Script.includes('refreshExistingPr'), 'backport-v9-to-v8.mjs must support auto-refreshing stale open PRs');
@@ -346,6 +348,28 @@ try {
     'prepare backport step must pass DRY_RUN from workflow_dispatch dry_run input',
   );
 
+  const reconcileJob = backportWorkflow.jobs['reconcile-lts-releases'];
+  assert.ok(reconcileJob, 'Missing reconcile-lts-releases job');
+  assert.equal(reconcileJob.concurrency?.['cancel-in-progress'], false, 'reconcile-lts-releases concurrency must keep cancel-in-progress: false');
+  const reconcileIf = String(reconcileJob.if || '').trim();
+  assert.ok(reconcileIf.startsWith('!cancelled() &&'), 'reconcile-lts-releases if must start with !cancelled() &&');
+  assert.ok(!reconcileIf.includes('always()'), 'reconcile-lts-releases if must not use always()');
+  const reconcileCheckoutStep = reconcileJob.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(reconcileCheckoutStep?.with?.['persist-credentials'], false, 'reconcile checkout must set persist-credentials: false');
+  const reconcileStepsText = JSON.stringify(reconcileJob.steps);
+  assert.ok(!reconcileStepsText.includes('setup-bun') && !/\bbun\b/.test(reconcileStepsText), 'reconcile job must not run bun');
+  const reconcileRunStep = reconcileJob.steps.find(
+    (step) =>
+      String(step.run || '').includes('reconcile-lts-publish.mjs') &&
+      !String(step.run || '').includes('--self-test'),
+  );
+  assert.ok(reconcileRunStep, 'reconcile job must define the reconcile-lts-publish.mjs execution step');
+  assert.equal(
+    reconcileRunStep.env?.RUN_V9_BACKPORT,
+    '${{ needs.matrix.outputs.run_v9_backport }}',
+    'reconcile step must bind env.RUN_V9_BACKPORT to needs.matrix.outputs.run_v9_backport',
+  );
+
   for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {
     assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 10, `${jobName} must cap timeout-minutes <= 10`);
   }
@@ -363,7 +387,7 @@ try {
   assert.ok(v9Script.includes("'.github/actions'"), 'backport-v9-to-v8.mjs must protect .github/actions');
 
   const rootDir = fileURLToPath(root);
-  const selfTestScripts = ['.github/scripts/restore-lts-constraints.mjs'];
+  const selfTestScripts = ['.github/scripts/restore-lts-constraints.mjs', '.github/scripts/reconcile-lts-publish.mjs'];
   if (process.platform !== 'win32') {
     selfTestScripts.push('.github/scripts/backport-v9-to-v8.mjs');
   }
