@@ -607,6 +607,8 @@ public class DownloadService extends Worker {
     }
 
     private int lastProgressPercent = -1;
+    private int sentProgressPercent = -1;
+    private boolean progressWriting;
     private volatile Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
     long manifestShutdownGraceTimeoutMs = 10_000L;
 
@@ -637,6 +639,8 @@ public class DownloadService extends Worker {
     public void onStopped() {
         super.onStopped();
         cancelActiveCalls();
+        // Last: this can wait for a progress write that is being queued.
+        resetProgress(Integer.MAX_VALUE);
     }
 
     private void cancelActiveCalls() {
@@ -776,8 +780,29 @@ public class DownloadService extends Worker {
     private synchronized void setProgress(int percent) {
         if (percent <= lastProgressPercent) return;
         lastProgressPercent = percent;
-        Data progress = new Data.Builder().putInt(PERCENT, percent).build();
-        setProgressAsync(progress);
+        if (!progressWriting) writeProgress();
+    }
+
+    // WorkManager writes progress on the serial queue that also settles the job, one or more fsyncs per row on
+    // low-RAM phones. Keep a single write in flight, so a finished download never waits behind old percentages.
+    private synchronized void writeProgress() {
+        progressWriting = true;
+        sentProgressPercent = lastProgressPercent;
+        setProgressAsync(new Data.Builder().putInt(PERCENT, sentProgressPercent).build()).addListener(
+            this::onProgressWritten,
+            Runnable::run
+        );
+    }
+
+    // Also runs for failed and cancelled writes, and inline for a write that is already complete.
+    private synchronized void onProgressWritten() {
+        progressWriting = false;
+        if (lastProgressPercent > sentProgressPercent) writeProgress();
+    }
+
+    private synchronized void resetProgress(int percent) {
+        lastProgressPercent = percent;
+        sentProgressPercent = percent;
     }
 
     private Result createFailureResult(String error) {
@@ -1369,6 +1394,16 @@ public class DownloadService extends Worker {
     @NonNull
     @Override
     public Result doWork() {
+        resetProgress(-1);
+        try {
+            return runDownload();
+        } finally {
+            // Nothing may be queued behind the result: drop the waiting percentage and ignore late ones.
+            resetProgress(Integer.MAX_VALUE);
+        }
+    }
+
+    private Result runDownload() {
         if (logger == null) {
             setLoggerIfAbsent(new Logger("CapgoUpdater", new Logger.Options(true)));
         }
