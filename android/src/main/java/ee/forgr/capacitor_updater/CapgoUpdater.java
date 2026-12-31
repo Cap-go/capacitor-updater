@@ -2426,29 +2426,29 @@ public class CapgoUpdater {
                 maxBytes = Math.min(MAX_UNZIP_BYTES, usableSpace);
             }
         }
+        final boolean capFromFreeSpace = maxBytes < MAX_UNZIP_BYTES && this.documentsDir != null;
         try {
-            return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES, stopped);
+            // A free-space-capped size-limit failure may be retried, so it is not reported as unzip_fail yet.
+            return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES, stopped, !capFromFreeSpace);
         } catch (IOException limitError) {
-            // The compressed-size heuristic can skip the drain for highly compressible archives. When the cap came
-            // from free space and trash is still pending, drain, re-sample and retry once; the hard limit stays.
-            if (
-                !isZipSizeLimitFailure(limitError) ||
-                maxBytes >= MAX_UNZIP_BYTES ||
-                this.documentsDir == null ||
-                !hasPendingBundleDeletions()
-            ) {
+            if (!capFromFreeSpace || !isZipSizeLimitFailure(limitError)) {
                 throw limitError;
             }
-            drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+            // The compressed-size heuristic can skip the drain for highly compressible archives. Pending trash may
+            // have been freed meanwhile (or still be pending): drain if needed, always re-sample, and retry once
+            // when the free-space cap grew. The hard MAX_UNZIP_BYTES limit is unchanged.
+            if (hasPendingBundleDeletions()) {
+                drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+            }
             if (stopped != null && stopped.getAsBoolean()) {
                 throw new CancellationException();
             }
-            final long refreshedSpace = this.documentsDir.getUsableSpace();
-            final long retryMaxBytes = Math.min(MAX_UNZIP_BYTES, refreshedSpace);
+            final long retryMaxBytes = Math.min(MAX_UNZIP_BYTES, this.documentsDir.getUsableSpace());
             if (retryMaxBytes <= maxBytes) {
+                this.sendStats("unzip_fail");
                 throw limitError;
             }
-            return unzip(id, zipFile, dest, bufferSize, retryMaxBytes, MAX_UNZIP_ENTRIES, stopped);
+            return unzip(id, zipFile, dest, bufferSize, retryMaxBytes, MAX_UNZIP_ENTRIES, stopped, true);
         }
     }
 
@@ -2472,7 +2472,7 @@ public class CapgoUpdater {
         final long maxUnzipBytes,
         final int maxUnzipEntries
     ) throws IOException {
-        return unzip(id, zipFile, dest, bufferSize, maxUnzipBytes, maxUnzipEntries, () -> false);
+        return unzip(id, zipFile, dest, bufferSize, maxUnzipBytes, maxUnzipEntries, () -> false, true);
     }
 
     private File unzip(
@@ -2482,7 +2482,8 @@ public class CapgoUpdater {
         int bufferSize,
         long maxUnzipBytes,
         int maxUnzipEntries,
-        java.util.function.BooleanSupplier stopped
+        java.util.function.BooleanSupplier stopped,
+        boolean reportSizeLimitFailure
     ) throws IOException {
         final File targetDirectory = resolvePathInsideDirectory(this.documentsDir, dest);
         final boolean freshRoot = !java.nio.file.Files.exists(targetDirectory.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
@@ -2579,7 +2580,9 @@ public class CapgoUpdater {
             succeeded = true;
             return targetDirectory;
         } catch (IOException e) {
-            this.sendStats("unzip_fail");
+            if (reportSizeLimitFailure || !isZipSizeLimitFailure(e)) {
+                this.sendStats("unzip_fail");
+            }
             throw new IOException("Failed to unzip: " + zipFile.getPath() + ": " + e.getMessage(), e);
         } finally {
             if (!succeeded) {

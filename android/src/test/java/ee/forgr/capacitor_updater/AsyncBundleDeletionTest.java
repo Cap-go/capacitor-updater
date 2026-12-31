@@ -551,8 +551,17 @@ public class AsyncBundleDeletionTest {
         final AtomicBoolean freed = new AtomicBoolean(false);
         final AtomicInteger usableChecks = new AtomicInteger(0);
         final File spyDocs = spy(docs);
+        final CountDownLatch allowUnlink = new CountDownLatch(1);
         doAnswer((inv) -> {
-            usableChecks.incrementAndGet();
+            if (usableChecks.incrementAndGet() == 1) {
+                // Release the blocked unlink only after the first (stale) reading, so timing cannot skip the drain.
+                new Thread(() -> {
+                    try {
+                        Thread.sleep(60L);
+                    } catch (InterruptedException ignored) {}
+                    allowUnlink.countDown();
+                }).start();
+            }
             return freed.get() ? DownloadService.MIN_ZIP_FREE_BYTES * 8L : 0L;
         })
             .when(spyDocs)
@@ -563,7 +572,6 @@ public class AsyncBundleDeletionTest {
         populateBundle(updater, id, 10);
 
         final CountDownLatch unlinkStarted = new CountDownLatch(1);
-        final CountDownLatch allowUnlink = new CountDownLatch(1);
         CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
             unlinkStarted.countDown();
             try {
@@ -580,21 +588,13 @@ public class AsyncBundleDeletionTest {
             // Trash still counts as pending (not yet freed) while the unlink is blocked.
             assertTrue(CapgoUpdater.hasPendingBundleDeletions());
 
-            final Thread releaser = new Thread(() -> {
-                try {
-                    Thread.sleep(60L);
-                } catch (InterruptedException ignored) {}
-                allowUnlink.countDown();
-            });
             final File dummyZip = new File(docs, "dummy-zero.zip");
             Files.write(dummyZip.toPath(), new byte[] { 1, 2, 3, 4 });
-            releaser.start();
             try {
                 updater.unzip("u-zero", dummyZip, "capgo_unzip_zero", 4096, () -> false);
             } catch (Exception ignored) {
                 // The dummy archive is invalid; only the drain/recheck ordering matters here.
             }
-            releaser.join(5_000L);
             assertTrue("Zero usable bytes must wait for pending trash to be freed", freed.get());
             assertTrue("Free space must be re-checked after the drain", usableChecks.get() >= 2);
             assertFalse(CapgoUpdater.hasPendingBundleDeletions());
@@ -609,7 +609,20 @@ public class AsyncBundleDeletionTest {
         final AtomicBoolean freed = new AtomicBoolean(false);
         final File spyDocs = spy(docs);
         // Not "low" by the compressed-size heuristic (>= MIN_ZIP_FREE_BYTES), yet below the expanded size.
-        doAnswer((inv) -> freed.get() ? DownloadService.MIN_ZIP_FREE_BYTES * 3L : DownloadService.MIN_ZIP_FREE_BYTES)
+        final AtomicInteger reads = new AtomicInteger(0);
+        final CountDownLatch allowUnlink = new CountDownLatch(1);
+        doAnswer((inv) -> {
+            if (reads.incrementAndGet() == 1) {
+                // Release the blocked unlink only after the first (stale) reading has been taken.
+                new Thread(() -> {
+                    try {
+                        Thread.sleep(60L);
+                    } catch (InterruptedException ignored) {}
+                    allowUnlink.countDown();
+                }).start();
+            }
+            return freed.get() ? DownloadService.MIN_ZIP_FREE_BYTES * 3L : DownloadService.MIN_ZIP_FREE_BYTES;
+        })
             .when(spyDocs)
             .getUsableSpace();
 
@@ -618,7 +631,6 @@ public class AsyncBundleDeletionTest {
         populateBundle(updater, id, 5);
 
         final CountDownLatch unlinkStarted = new CountDownLatch(1);
-        final CountDownLatch allowUnlink = new CountDownLatch(1);
         CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
             unlinkStarted.countDown();
             try {
@@ -630,6 +642,25 @@ public class AsyncBundleDeletionTest {
         };
 
         final File zip = new File(temporary.getRoot(), "compressible.zip");
+        final int entries = writeCompressibleZip(zip);
+        assertTrue(zip.length() * 4L < DownloadService.MIN_ZIP_FREE_BYTES);
+
+        try {
+            assertTrue(updater.delete(id, true, false));
+            assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
+            final File extracted = updater.unzip("u-retry", zip, "capgo_unzip_retry", 64 * 1024, () -> false);
+            assertTrue("The stale free-space cap must be retried after draining pending trash", freed.get());
+            assertEquals(entries, new File(extracted, "dist").list().length);
+            assertFalse(CapgoUpdater.hasPendingBundleDeletions());
+            assertTrue("The cap must be re-sampled after the size-limit failure", reads.get() >= 2);
+            verify(updater, never()).sendStats("unzip_fail");
+        } finally {
+            allowUnlink.countDown();
+        }
+    }
+
+    /** 32 entries of zeros, slightly above MIN_ZIP_FREE_BYTES expanded, tiny compressed (ParallelZip path). */
+    private int writeCompressibleZip(final File zip) throws Exception {
         final int entries = 32;
         final int entryBytes = (int) (DownloadService.MIN_ZIP_FREE_BYTES / entries) + 64 * 1024;
         final byte[] zeros = new byte[entryBytes];
@@ -640,26 +671,44 @@ public class AsyncBundleDeletionTest {
                 zos.closeEntry();
             }
         }
-        assertTrue(zip.length() * 4L < DownloadService.MIN_ZIP_FREE_BYTES);
+        return entries;
+    }
 
+    @Test
+    public void staleFreeSpaceCapIsRetriedEvenWhenTrashFinishedBeforeTheFailure() throws Exception {
+        final File docs = temporary.newFolder("docs-zip-retry-freed");
+        final AtomicInteger reads = new AtomicInteger(0);
+        final File spyDocs = spy(docs);
+        // First reading predates the release of trash blocks; nothing is pending when the cap is hit.
+        doAnswer((inv) -> reads.getAndIncrement() == 0 ? DownloadService.MIN_ZIP_FREE_BYTES : DownloadService.MIN_ZIP_FREE_BYTES * 3L)
+            .when(spyDocs)
+            .getUsableSpace();
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final File zip = new File(temporary.getRoot(), "compressible-freed.zip");
+        final int entries = writeCompressibleZip(zip);
+        assertFalse(CapgoUpdater.hasPendingBundleDeletions());
+
+        final File extracted = updater.unzip("u-freed", zip, "capgo_unzip_freed", 64 * 1024, () -> false);
+        assertEquals(entries, new File(extracted, "dist").list().length);
+        assertTrue("Free space must be re-sampled after the size-limit failure", reads.get() >= 2);
+        verify(updater, never()).sendStats("unzip_fail");
+    }
+
+    @Test
+    public void persistentFreeSpaceCapReportsUnzipFailOnce() throws Exception {
+        final File docs = temporary.newFolder("docs-zip-cap-persistent");
+        final File spyDocs = spy(docs);
+        doReturn(DownloadService.MIN_ZIP_FREE_BYTES).when(spyDocs).getUsableSpace();
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final File zip = new File(temporary.getRoot(), "compressible-persistent.zip");
+        writeCompressibleZip(zip);
         try {
-            assertTrue(updater.delete(id, true, false));
-            assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
-            final Thread releaser = new Thread(() -> {
-                try {
-                    Thread.sleep(60L);
-                } catch (InterruptedException ignored) {}
-                allowUnlink.countDown();
-            });
-            releaser.start();
-            final File extracted = updater.unzip("u-retry", zip, "capgo_unzip_retry", 64 * 1024, () -> false);
-            releaser.join(5_000L);
-            assertTrue("The stale free-space cap must be retried after draining pending trash", freed.get());
-            assertEquals(entries, new File(extracted, "dist").list().length);
-            assertFalse(CapgoUpdater.hasPendingBundleDeletions());
-        } finally {
-            allowUnlink.countDown();
+            updater.unzip("u-persist", zip, "capgo_unzip_persist", 64 * 1024, () -> false);
+            fail("Expected the free-space cap to reject the archive");
+        } catch (java.io.IOException expected) {
+            assertTrue(CapgoUpdater.isZipSizeLimitFailure(expected));
         }
+        verify(updater, times(1)).sendStats("unzip_fail");
     }
 
     @Test
