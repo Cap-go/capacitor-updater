@@ -2,7 +2,9 @@ name: Build source code and test it
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Called by bump_version.yml, github.workflow is "Bump version". A merge must not cancel the tests of the
+  # release before it: with frequent merges none would ever finish. The newest merge waits, and replaces a waiting one.
+  cancel-in-progress: ${{ github.workflow != 'Bump version' }}
 
 on:
   push:
@@ -20,6 +22,34 @@ env:
 permissions: {}
 
 jobs:
+  # At most five macOS jobs run at once for the whole organization. Pull requests
+  # that cannot affect iOS skip them. Every other event runs everything.
+  changes:
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    outputs:
+      ios: ${{ steps.ios.outputs.ios }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          # The merge commit and its first parent, the base branch.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check whether iOS jobs are needed
+        id: ios
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ios=true
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            ios=$(git diff --name-only --no-renames -z HEAD^1 HEAD | bash scripts/ci/needs-ios.sh)
+          fi
+          echo "ios=$ios" | tee -a "$GITHUB_OUTPUT"
+
   check_wiring:
     permissions:
       contents: read
@@ -226,6 +256,8 @@ jobs:
         run: ./gradlew compileDebugUnitTestJavaWithJavac
 
   build_ios:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
     # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
@@ -270,6 +302,8 @@ jobs:
           CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs
 
   verify_packed_ios:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
     # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
@@ -295,6 +329,8 @@ jobs:
         run: bash scripts/ci/test-ios-stripped-shake.sh
 
   test_ios_build:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
     # Keep compilation separate from simulator startup and test teardown under the same hard cap.
@@ -405,9 +441,11 @@ jobs:
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/BuiltinHashesTests
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
+              -only-testing:CapacitorUpdaterPluginTests/BundleInfoCacheTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
+              -only-testing:CapacitorUpdaterPluginTests/DeviceIdHelperFastPathTests
           - shard: core-c-rest-b
             parallel_testing: '0'
             select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh c
@@ -426,6 +464,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/NetworkTransportTests
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
               -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
+              -only-testing:CapacitorUpdaterPluginTests/ZipAndManifestPreflightFastPathTests
               -only-testing:CapacitorUpdaterPluginTests/SessionKeyRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/StatsRetryBackoffTests
               -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
@@ -623,6 +662,8 @@ jobs:
             ${{ runner.temp }}/emulator.log
 
   e2e_ios:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
     timeout-minutes: 10

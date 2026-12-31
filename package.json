@@ -77,7 +77,7 @@
     "clean": "rimraf ./dist",
     "watch": "tsc --watch",
     "prepublishOnly": "bun run build",
-    "check:wiring": "node scripts/check-capacitor-plugin-wiring.mjs && bun scripts/test-release-workflows.mjs && bun scripts/test-cli-crypto-output-guard.mjs && node scripts/test-builtin-hashes-hook.mjs && node scripts/test-configure-dependencies.mjs && node scripts/check-ios-app-store-2-5-2.mjs && node scripts/check-ios-app-store-2-5-2.mjs --self-test && node scripts/check-ios-test-shards.mjs && bash scripts/ci/test-ios-stripped-shake.sh && node scripts/maestro/test-helpers.mjs && node scripts/maestro/test-smoke-sequence.mjs && node scripts/maestro/test-local-plugin-manifest.mjs && node scripts/e2e/test-channel.mjs",
+    "check:wiring": "node scripts/check-capacitor-plugin-wiring.mjs && bun scripts/test-release-workflows.mjs && bun scripts/test-cli-crypto-output-guard.mjs && node scripts/test-builtin-hashes-hook.mjs && node scripts/test-configure-dependencies.mjs && node scripts/check-ios-app-store-2-5-2.mjs && node scripts/check-ios-app-store-2-5-2.mjs --self-test && node scripts/check-ios-test-shards.mjs && bash scripts/ci/test-ios-stripped-shake.sh && bash scripts/ci/test-needs-ios.sh && node scripts/maestro/test-helpers.mjs && node scripts/maestro/test-smoke-sequence.mjs && node scripts/maestro/test-local-plugin-manifest.mjs && node scripts/e2e/test-channel.mjs",
     "check:cap9-deprecated": "bun scripts/check-cap9-deprecated.mjs",
     "check:android-gradle10": "bun scripts/check-android-gradle10.mjs",
     "changelog:ai": "node scripts/generate-ai-changelog.mjs",

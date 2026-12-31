@@ -5,6 +5,7 @@
  */
 
 import Foundation
+import zlib
 
 /// Parses the ZIP end of central directory (including ZIP64) and the central directory entries.
 /// Every offset and length is bounds-checked; malformed input throws `ZipError`.
@@ -168,15 +169,22 @@ enum ZipCentralDirectory {
         }
 
         // Same path decoding as ZIPFoundation: UTF-8 when general purpose bit 11 is set, CP437 otherwise.
-        let nameData = data.subdata(in: (data.startIndex + nameStart)..<(data.startIndex + extraStart))
+        let nameData = data[(data.startIndex + nameStart)..<(data.startIndex + extraStart)]
         let encoding: String.Encoding = flags & (1 << 11) != 0 ? .utf8 : codePage437
-        let path = String(data: nameData, encoding: encoding) ?? ""
+        let path = nameData.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> String in
+            // Printable ASCII is identical in CP437 and UTF-8. Bound the extra scan for long legacy names.
+            if encoding == codePage437, bytes.count <= 128, bytes.allSatisfy({ (32...126).contains($0) }) {
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            return String(data: nameData, encoding: encoding) ?? ""
+        }
 
         let entry = ZipEntry(
             path: path,
             type: entryType(path: path, versionMadeBy: versionMadeBy, externalAttributes: externalAttributes),
             generalPurposeFlags: flags,
             compressionMethod: ZipBytes.uint16(data, offset + 10),
+            crc32: ZipBytes.uint32(data, offset + 16),
             compressedSize: sizes.compressed,
             uncompressedSize: sizes.uncompressed,
             localHeaderOffset: sizes.localHeaderOffset
@@ -312,5 +320,18 @@ enum ZipBytes {
             value |= UInt64(data[base + byteIndex]) << (8 * UInt64(byteIndex))
         }
         return value
+    }
+
+    static func updateCRC32(_ crc: UInt32, bytes: UnsafePointer<UInt8>, count: Int) -> UInt32 {
+        guard count > 0 else { return crc }
+        var running = uLong(crc)
+        var offset = 0
+        let maxChunk = Int(uInt.max)
+        while offset < count {
+            let chunk = min(count - offset, maxChunk)
+            running = zlib.crc32(running, bytes.advanced(by: offset), uInt(chunk))
+            offset += chunk
+        }
+        return UInt32(truncatingIfNeeded: running)
     }
 }
