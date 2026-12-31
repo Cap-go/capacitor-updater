@@ -2,7 +2,9 @@ name: Build source code and test it
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Called by bump_version.yml, github.workflow is "Bump version". A merge must not cancel the tests of the
+  # release before it: with frequent merges none would ever finish. The newest merge waits, and replaces a waiting one.
+  cancel-in-progress: ${{ github.workflow != 'Bump version' }}
 
 on:
   push:
@@ -460,6 +462,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/NetworkTransportTests
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
               -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
+              -only-testing:CapacitorUpdaterPluginTests/ZipAndManifestPreflightFastPathTests
           - shard: rest-d
             parallel_testing: '0'
             select: >-
