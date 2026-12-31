@@ -234,10 +234,10 @@ extension CapacitorUpdaterPlugin {
             }
         }
 
-        if cleanup && !staleIds.isEmpty {
+        // Pruning is best effort: never wait here, because the lock owner may be waiting for the main queue.
+        if cleanup && !staleIds.isEmpty && self.previewSessionsPersistLock.try() {
             // A session may have changed during the targeted bundle lookups. Compare and prune atomically with
             // every other session mutation; bundle lookups stay outside the lock. Refresh once if it changed.
-            self.previewSessionsPersistLock.lock()
             self.previewSessionsLock.lock()
             let latest = self.previewSessions()
             let unchanged = NSDictionary(dictionary: sessions).isEqual(to: latest)
