@@ -23,7 +23,26 @@ env:
   HEAD_SHA: ${{ github.sha }}
 
 jobs:
+  # Android-only changes must not wait for one of the few macOS runners.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ios: ${{ steps.ios.outputs.ios }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: ios
+        run: |
+          set -euo pipefail
+          ios=$(git diff --name-only --no-renames -z HEAD^1 HEAD | bash scripts/ci/needs-ios.sh)
+          echo "ios=$ios" | tee -a "$GITHUB_OUTPUT"
+
   ios:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
     runs-on: macos-latest
     timeout-minutes: 10
     steps:
