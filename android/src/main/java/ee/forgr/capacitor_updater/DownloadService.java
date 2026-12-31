@@ -1110,6 +1110,15 @@ public class DownloadService extends Worker {
     }
 
     static boolean copyStreamUnchecked(final InputStream input, final File dest, final BooleanSupplier shouldStop) throws IOException {
+        return copyStreamUnchecked(input, dest, shouldStop, -1);
+    }
+
+    static boolean copyStreamUnchecked(
+        final InputStream input,
+        final File dest,
+        final BooleanSupplier shouldStop,
+        final long sizeHint
+    ) throws IOException {
         if (shouldStopTransfer(shouldStop)) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
         }
@@ -1123,7 +1132,7 @@ public class DownloadService extends Worker {
         final File tempFile = File.createTempFile("capgo_asset_", ".tmp", parent);
         try {
             try (FileOutputStream outStream = new FileOutputStream(tempFile)) {
-                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes(sizeHint)];
                 int length;
                 while ((length = input.read(buffer)) != -1) {
                     if (shouldStopTransfer(shouldStop)) {
@@ -1173,7 +1182,7 @@ public class DownloadService extends Worker {
                     if (!verdict) return false;
                 }
                 return verdict != null
-                    ? copyStreamUnchecked(in, dest, shouldStop)
+                    ? copyStreamUnchecked(in, dest, shouldStop, entry.size)
                     : copyStreamIfChecksumMatches(in, dest, expectedHash, shouldStop);
             }
         } catch (IOException e) {
