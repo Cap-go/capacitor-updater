@@ -5733,7 +5733,10 @@ public class AndroidCoreHardeningTest {
             owner.recoveryRequestId = UUID.randomUUID();
             // The first editor checks the retry charge. Reject the three ERROR writes only.
             org.mockito.Mockito.doReturn(prefs.edit(), failed, failed, failed, prefs.edit()).when(owner.prefs).edit();
+            String summary = new JSONObject().put("files_failed", "2").toString();
+            owner.recoveryFailureDetail = summary;
             assertFalse(owner.failRecoveredManifest(id, dest, version, false, false));
+            owner.recoveryFailureDetail = null;
             assertTrue(owner.hasPendingFailureSettlement(id, dest));
             assertFalse(owner.hasPendingFailureSettlement(id, dest + "new"));
             prefs
@@ -5744,7 +5747,12 @@ public class AndroidCoreHardeningTest {
             assertEquals(dest, prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
             assertNotNull(data.loadManifest(context, id, digest));
             org.mockito.Mockito.doReturn(failed, prefs.edit(), prefs.edit()).when(owner.prefs).edit();
-            assertTrue(owner.failRecoveredManifest(id, dest, version, false, false));
+            try (var work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+                work.when(() -> DownloadWorkerManager.isBundleWorkUnfinished(context, id, owner.recoveryRequestId)).thenReturn(false);
+                assertTrue(owner.failRecoveredManifest(id, dest, version, false, false));
+            }
+            assertEquals(summary, owner.recoveryFailureDetail);
+            assertFalse(prefs.contains(id + "_failure_settlement_detail"));
             assertFalse(owner.hasPendingFailureSettlement(id, dest));
             assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
             assertFalse(prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
@@ -7627,6 +7635,34 @@ public class AndroidCoreHardeningTest {
         } finally {
             owner.shutdown(false);
             stored.edit().clear().commit();
+        }
+    }
+
+    @Test
+    public void recoveredDiskFailureReportsOnceAcrossLaunches() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        var owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.prefs = context.getSharedPreferences("diskRecovery", Context.MODE_PRIVATE);
+        owner.statsUrl = "https://example.com/stats";
+        String id = "diskfail01",
+            dest = "capgo_manifest_" + id,
+            version = "2.0.0";
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+            stageTestManifest(owner, id, dest);
+            owner.recoveryFailureDetail = "insufficient_disk_space";
+            assertTrue(owner.failRecoveredManifest(id, dest, version, false, false));
+            owner.reconcileInterruptedDownloadsOnLaunch();
+            owner.reconcileInterruptedDownloadsOnLaunch();
+            assertEquals(List.of("insufficient_disk_space"), owner.pendingStatsActionsForTests());
+            assertFalse(owner.prefs.contains("capgo_recovered_disk_" + id));
+        } finally {
+            owner.shutdown(false);
+            owner.prefs.edit().clear().commit();
+            CapgoUpdater.resetStatsFlushForTests();
         }
     }
 
