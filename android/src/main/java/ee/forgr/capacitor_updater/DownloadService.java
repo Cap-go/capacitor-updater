@@ -391,6 +391,7 @@ public class DownloadService extends Worker {
     }
 
     private ManifestTransport recoveredTransport;
+    private volatile boolean workManagerRetry = false;
 
     // A recovered request must never redirect queued identifiers to a different recipient.
     // Recheck persisted overrides at send time, including changes during a long transfer.
@@ -719,7 +720,7 @@ public class DownloadService extends Worker {
         }
     }
 
-    private static final String DOWNLOAD_STOPPED_ERROR = "download_stopped";
+    static final String DOWNLOAD_STOPPED_ERROR = "download_stopped";
 
     private Response executeTrackedCall(Call call) throws IOException {
         return executeTrackedCall(call, () -> false);
@@ -867,7 +868,7 @@ public class DownloadService extends Worker {
         return "public/" + resolvedPath.substring(normalizedBasePath.length()).replace(File.separatorChar, '/');
     }
 
-    private static boolean shouldStopTransfer(final BooleanSupplier shouldStop) {
+    static boolean shouldStopTransfer(final BooleanSupplier shouldStop) {
         return Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean());
     }
 
@@ -1401,6 +1402,7 @@ public class DownloadService extends Worker {
             }
 
             if (isManifest) {
+                workManagerRetry = getRunAttemptCount() > 0;
                 String digest = getInputData().getString(DataManager.MANIFEST_DIGEST);
                 String receipt = null;
                 JSONArray manifest = DataManager.getInstance().queuedManifest(id, digest, getId(), version);
@@ -1711,6 +1713,11 @@ public class DownloadService extends Worker {
         }
     }
 
+    private static boolean isLaunchWaitingForUpdate() {
+        CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
+        return plugin != null && plugin.isLaunchWaitingForUpdate();
+    }
+
     private void handleManifestDownload(
         String id,
         String documentsDir,
@@ -1916,6 +1923,12 @@ public class DownloadService extends Worker {
                     if (dest != null && !dest.isEmpty()) unregisterManifestExecutor(dest, this);
                 }
             };
+            // A WorkManager retry already waited between runs, so only the first run waits out an outage itself.
+            final ManifestRetries retries = new ManifestRetries(
+                workManagerRetry ? ManifestRetries.QUICK_ATTEMPTS : ManifestRetries.MAX_ATTEMPTS,
+                hasError::get,
+                DownloadService::isLaunchWaitingForUpdate
+            );
             registerManifestExecutor(dest, executor);
             List<Future<?>> futures = new ArrayList<>();
             boolean interrupted = false;
@@ -1969,7 +1982,8 @@ public class DownloadService extends Worker {
                                     task.isBrotli,
                                     task.fileName,
                                     decodeSemaphore,
-                                    shouldStop
+                                    shouldStop,
+                                    retries
                                 );
                             }
 
@@ -2928,7 +2942,8 @@ public class DownloadService extends Worker {
             isBrotli,
             relativeName,
             decodeSemaphore,
-            this::isStopped
+            this::isStopped,
+            new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false)
         );
     }
 
@@ -2942,11 +2957,10 @@ public class DownloadService extends Worker {
         boolean isBrotli,
         String relativeName,
         Semaphore decodeSemaphore,
-        BooleanSupplier shouldStop
+        BooleanSupplier shouldStop,
+        ManifestRetries retries
     ) throws Exception {
         boolean allowEngine = true;
-        boolean usedCleanGetFallback = false;
-        final int maxOrdinaryAttempts = 3;
         for (int attempt = 1; ; attempt++) {
             if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
             boolean[] engineBodyFailed = new boolean[] { false };
@@ -2971,17 +2985,8 @@ public class DownloadService extends Worker {
                 if (engineBodyFailed[0]) {
                     allowEngine = false;
                 }
-                boolean isResumeRejection = isResumedManifestRejection(error);
-                boolean canRetryOrdinarily = attempt < maxOrdinaryAttempts && isRetryableManifestError(error);
-                boolean canFallbackFromEngine =
-                    engineBodyFailed[0] && attempt < maxOrdinaryAttempts && canRetryAfterEngineBodyFailure(error);
-                boolean canUseCleanGetFallback = attempt == maxOrdinaryAttempts && isResumeRejection && !usedCleanGetFallback;
-                if (!canRetryOrdinarily && !canFallbackFromEngine && !canUseCleanGetFallback) throw error;
-                if (canUseCleanGetFallback) usedCleanGetFallback = true;
-                for (int tick = 0; tick < 5 * attempt; tick++) {
-                    if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                    Thread.sleep(50);
-                }
+                boolean canRetry = isRetryableManifestError(error) || (engineBodyFailed[0] && canRetryAfterEngineBodyFailure(error));
+                if (!canRetry || !retries.await(attempt, shouldStop)) throw error;
             }
         }
     }
@@ -4483,7 +4488,8 @@ public class DownloadService extends Worker {
     }
 
     /**
-     * Atomically write a stream to a file using the 256 KiB IO buffer.
+     * Atomically write a stream starting with an 8 KiB buffer. Grow to 256 KiB after a full read
+     * brings the total written to at least 16 KiB.
      * When expectedChecksum is set, SHA-256 is hashed during the write.
      */
     static void writeFileAtomic(File targetFile, InputStream inputStream, String expectedChecksum) throws IOException {
@@ -4507,9 +4513,9 @@ public class DownloadService extends Worker {
         File tempFile = File.createTempFile("capgo-", ".tmp", targetFile.getParentFile());
 
         try {
-            // Okio's default segment is 8 KiB. Copy with 256 KiB so 8 MiB wrapper unwraps
-            // are not 1000 tiny writes.
-            byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+            // Wait for a second full read so an exact 8 KiB file stays small through EOF.
+            final int initialBufferSize = 8 * 1024;
+            byte[] buffer = new byte[initialBufferSize];
             MessageDigest digest = null;
             if (expectedChecksum != null && !expectedChecksum.isEmpty()) {
                 try {
@@ -4533,6 +4539,9 @@ public class DownloadService extends Worker {
                         digest.update(buffer, 0, n);
                     }
                     fos.write(buffer, 0, n);
+                    if (buffer.length == initialBufferSize && n == initialBufferSize && totalWritten >= 2L * initialBufferSize) {
+                        buffer = new byte[CryptoCipher.ioBufferBytes()];
+                    }
                 }
             }
             if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
