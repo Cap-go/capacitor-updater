@@ -358,6 +358,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var backgroundTaskToken: BackgroundTaskToken?
     private var currentVersionNative = CapgoSemanticVersion(major: 0, minor: 0, patch: 0)
     private var currentBuildVersion: String = "0"
+    private let bundledServerURL = BundledServerURL()
     private var autoUpdate = false
     private var autoUpdateMode = CapacitorUpdaterPlugin.autoUpdateModeOff
     private var launchStartReported = false
@@ -742,7 +743,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         // Initialize DelayUpdateUtils
         self.delayUpdateUtils = DelayUpdateUtils(currentVersionNative: currentVersionNative, logger: logger)
-        let config = (self.bridge?.viewController as? CAPBridgeViewController)?.instanceDescriptor().legacyConfig
+        let loadBridge = self.bridge
+        let controller = loadBridge?.viewController as? CAPBridgeViewController
+        let descriptor = controller?.instanceDescriptor()
+        bundledServerURL.record(bridge: loadBridge, controller: controller, descriptor: descriptor)
+        let config = descriptor?.legacyConfig
         let bundleAppId = (Bundle.main.infoDictionary?["CFBundleIdentifier"] as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let legacyConfigAppId = (config?["appId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4313,17 +4318,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     // Note: _checkCancelDelay method has been moved to DelayUpdateUtils class
 
+    private func hasServerURL() -> Bool {
+        let bridge = self.bridge
+        return bundledServerURL.isConfigured(bridge: bridge, controller: bridge?.viewController as? CAPBridgeViewController)
+    }
+
     private func _isAutoUpdateEnabled() -> Bool {
         #if CAPGO_UPDATER_PREVIEW
         if self.isPreviewSessionStateActive() {
             return false
         }
         #endif
-        let instanceDescriptor = (self.bridge?.viewController as? CAPBridgeViewController)?.instanceDescriptor()
-        if instanceDescriptor?.serverURL != nil {
+        let configured = hasServerURL()
+        if configured {
             logger.warn("AutoUpdate is automatic disabled when serverUrl is set.")
         }
-        return self.autoUpdate && self.updateUrl != "" && instanceDescriptor?.serverURL == nil
+        return self.autoUpdate && self.updateUrl != "" && !configured
     }
 
     @objc func isAutoUpdateEnabled(_ call: CAPPluginCall) {
@@ -4333,8 +4343,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func isAutoUpdateAvailable(_ call: CAPPluginCall) {
-        let instanceDescriptor = (self.bridge?.viewController as? CAPBridgeViewController)?.instanceDescriptor()
-        let isAvailable = instanceDescriptor?.serverURL == nil
+        let isAvailable = !hasServerURL()
         call.resolve([
             "available": isAvailable
         ])
@@ -7063,8 +7072,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Download already in progress, skipping duplicate download request")
             }
         } else {
-            let instanceDescriptor = (self.bridge?.viewController as? CAPBridgeViewController)?.instanceDescriptor()
-            if instanceDescriptor?.serverURL != nil {
+            if hasServerURL() {
                 self.implementation.sendStats(action: "blocked_by_server_url", versionName: current.getVersionName())
             }
             logger.info("Auto update is disabled")
