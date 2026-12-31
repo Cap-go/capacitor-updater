@@ -15,6 +15,7 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 import com.getcapacitor.CapConfig;
 import com.getcapacitor.PluginConfig;
+import com.google.common.util.concurrent.ListenableFuture;
 import java.io.*;
 import java.io.FileInputStream;
 import java.net.HttpURLConnection;
@@ -789,10 +790,13 @@ public class DownloadService extends Worker {
     private synchronized void writeProgress() {
         progressWriting = true;
         sentProgressPercent = lastProgressPercent;
-        setProgressAsync(new Data.Builder().putInt(PERCENT, sentProgressPercent).build()).addListener(
-            this::onProgressWritten,
-            Runnable::run
-        );
+        final ListenableFuture<Void> write = setProgressAsync(new Data.Builder().putInt(PERCENT, sentProgressPercent).build());
+        if (write == null) {
+            // No future to wait on (a custom or test ProgressUpdater): never block later writes or the download.
+            progressWriting = false;
+            return;
+        }
+        write.addListener(this::onProgressWritten, Runnable::run);
     }
 
     // Also runs for failed and cancelled writes, and inline for a write that is already complete.
@@ -1468,10 +1472,12 @@ public class DownloadService extends Worker {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
-                if (entry != null && (entry.size < 0 || (entry.size > 0 && in.available() == entry.size))) {
+                // An unreadable length (-1) never trusts a sized table entry: the asset is hashed instead.
+                final long length = builtinAssetSizeHint(in);
+                if (entry != null && (entry.size < 0 || (entry.size > 0 && length == entry.size))) {
                     return entry.hash.equalsIgnoreCase(expectedHash);
                 }
-                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, builtinAssetSizeHint(in)));
+                return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in, length));
             }
         } catch (IOException e) {
             return false;
@@ -1654,7 +1660,7 @@ public class DownloadService extends Worker {
                             version,
                             sessionKey,
                             receipt,
-                            () -> handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, recovered),
+                            () -> handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, recovered, true),
                             this::isStopped
                         );
                     }
@@ -1888,6 +1894,19 @@ public class DownloadService extends Worker {
         String publicKey,
         JSONArray manifest
     ) {
+        handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest, false);
+    }
+
+    private void handleManifestDownload(
+        String id,
+        String documentsDir,
+        String dest,
+        String version,
+        String sessionKey,
+        String publicKey,
+        JSONArray manifest,
+        boolean recoveredFromProcessDeath
+    ) {
         final long started = android.os.SystemClock.elapsedRealtime();
         final AtomicLong completedFiles = new AtomicLong(0);
         final AtomicLong failedFiles = new AtomicLong(0);
@@ -1942,11 +1961,14 @@ public class DownloadService extends Worker {
             if (!freshDest) {
                 cleanupOrphanedAssetTemps(destFolder);
             }
-            if (!cacheFolder.exists() && !cacheFolder.mkdirs()) {
+            final boolean freshCache = !cacheFolder.exists() && cacheFolder.mkdirs();
+            if (!freshCache && !cacheFolder.isDirectory()) {
                 throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
             }
 
-            recoverPlainTransfers(cacheFolder, getId().toString());
+            if (!freshCache && (recoveredFromProcessDeath || workManagerRetry || !freshDest)) {
+                recoverPlainTransfers(cacheFolder, getId().toString());
+            }
             final File canonicalDest = destFolder.getCanonicalFile();
             final boolean hasBuiltinFolder = builtinFolder.isDirectory();
             final File canonicalBuiltin = hasBuiltinFolder ? builtinFolder.getCanonicalFile() : null;

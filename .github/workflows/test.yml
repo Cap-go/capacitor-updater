@@ -463,6 +463,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/NetworkTransportTests
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
               -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
+              -only-testing:CapacitorUpdaterPluginTests/ZipAndManifestPreflightFastPathTests
           - shard: rest-d
             parallel_testing: '0'
             select: >-
