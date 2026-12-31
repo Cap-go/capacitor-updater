@@ -5747,6 +5747,32 @@ public class CapgoUpdater {
         return prepareResetState(BundleSwitch.RESET_BEFORE_RELOAD);
     }
 
+    /** Same as a reset, but an automatic rollback only rejects {@code failed}: another queued bundle stays queued. */
+    boolean prepareRollbackStateForTransition(final BundleInfo failed) {
+        final String queuedId = this.captureNextBundleId();
+        final String fallbackId = this.getFallbackBundle().getId();
+        if (!this.prepareResetStateForTransition()) return false;
+        if (
+            queuedId.isEmpty() || BundleInfo.ID_BUILTIN.equals(queuedId) || queuedId.equals(failed.getId()) || queuedId.equals(fallbackId)
+        ) return true;
+        deleteLock.lock();
+        try {
+            synchronized (nextBundleLock) {
+                // Never requeue the failed version, whatever its id, and let a newer next() win.
+                if (
+                    this.captureNextBundleId().isEmpty() &&
+                    this.isNextBundleEligibleLocked(queuedId) &&
+                    !this.getBundleInfo(queuedId).getVersionName().equals(failed.getVersionName())
+                ) {
+                    this.prefs.edit().putString(NEXT_VERSION, queuedId).commit();
+                }
+            }
+        } finally {
+            deleteLock.unlock();
+        }
+        return true;
+    }
+
     private boolean prepareResetState(BundleSwitch mode) {
         if (!this.setCurrentBundle(new File("public"), mode)) {
             logger.warn("Reset staging failed to persist the manifest cutoff");

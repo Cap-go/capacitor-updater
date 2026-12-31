@@ -7813,7 +7813,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final BundleInfo fallback = this.implementation.getFallbackBundle();
         final BundleInfo pending = this.implementation.getNextBundle();
         final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
-        final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
+        final BundleInfo previousBundle = this.implementation.getCurrentBundle();
+        final String previousBundleName = previousBundle.getVersionName();
+        final java.util.function.BooleanSupplier prepare = () ->
+            internal
+                ? this.implementation.prepareRollbackStateForTransition(previousBundle)
+                : this.implementation.prepareResetStateForTransition();
 
         if (Boolean.TRUE.equals(usePendingBundle)) {
             if (pending == null || pending.isErrorStatus()) {
@@ -7886,7 +7891,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final AtomicBoolean fallbackSelected = new AtomicBoolean();
                 final AtomicBoolean prepared = new AtomicBoolean();
                 final java.util.function.BooleanSupplier stage = () -> {
-                    if (!this.implementation.prepareResetStateForTransition()) return false;
+                    if (!prepare.getAsBoolean()) return false;
                     prepared.set(true);
                     // Preparation already selected builtin. A watchdog can reload it
                     // under this same stage if the fallback disappeared.
@@ -7948,7 +7953,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         final java.util.function.BooleanSupplier stageNative = () -> {
-            if (!this.implementation.prepareResetStateForTransition()) return false;
+            if (!prepare.getAsBoolean()) return false;
             logger.info("Resetting to native.");
             return true;
         };

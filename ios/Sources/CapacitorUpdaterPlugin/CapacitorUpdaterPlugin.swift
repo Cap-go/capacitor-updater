@@ -2768,6 +2768,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    /// An automatic rollback only rejects `failed`: another downloaded bundle that is queued stays queued.
+    /// A bundle with the failed version is never kept, whatever its id: a rollback must not bring that version back.
+    private func queuedBundleIdKeptOnRollback(of failed: BundleInfo, fallback: BundleInfo) -> String? {
+        guard let queued = self.implementation.getNextBundle(),
+              !queued.isBuiltin(),
+              queued.getId() != failed.getId(),
+              queued.getId() != fallback.getId(),
+              queued.getVersionName() != failed.getVersionName(),
+              self.isQueuedBundleInstallable(queued) else {
+            return nil
+        }
+        return queued.getId()
+    }
+
     private func queueBundleForNextBackgroundInstall(
         _ next: BundleInfo,
         preservingAppQueueSince expectedQueueGeneration: UInt64? = nil
@@ -3674,7 +3688,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let fallback: BundleInfo = self.implementation.getFallbackBundle()
         let pending: BundleInfo? = self.implementation.getNextBundle()
         let previousState = self.implementation.captureResetState()
-        let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+        let previousBundle = self.implementation.getCurrentBundle()
+        let previousBundleName = previousBundle.getVersionName()
+        let keptQueueId = isInternal ? self.queuedBundleIdKeptOnRollback(of: previousBundle, fallback: fallback) : nil
         var didRunBeforeReload = false
         let invokeBeforeReloadOnce = {
             guard !didRunBeforeReload else { return }
@@ -3744,6 +3760,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             // A last successful bundle below the native version floor cannot be activated: use builtin instead.
             if self.implementation.canSet(bundle: fallback) && self.fallbackMeetsVersionFloor(fallback) {
                 self.implementation.prepareResetStateForTransition()
+                if let keptQueueId {
+                    self.implementation.preserveNextBundleId(keptQueueId)
+                }
                 logger.info("Resetting to: \(fallback.toString())")
                 let previousFallbackStatus = self.implementation.getBundleInfo(id: fallback.getId()).getStatus()
                 if self.implementation.set(bundle: fallback) {
@@ -3798,7 +3817,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let candidate = self.implementation.getBundleInfo(id: nextId)
             preservedQueueId = self.isQueuedBundleInstallable(candidate) ? candidate.getId() : nil
         } else {
-            preservedQueueId = nil
+            preservedQueueId = appChangedQueueDuringFallbackReload ? nil : keptQueueId
         }
         self.implementation.prepareResetStateForTransition()
         if let preservedQueueId {
