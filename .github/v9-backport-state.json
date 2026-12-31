@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "957d7c58b9c022878045bcf57b0ddc0e2ad7b790",
-  "updatedAt": "2026-12-30T07:40:45.271Z",
+  "lastReviewedMainSha": "5ee9ac92b9016e18b83e5b1882dd3819b7e3be74",
+  "updatedAt": "2026-12-31T03:59:59.032Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -248,6 +248,14 @@
       "reason": "protected-paths-only",
       "subject": "chore(deps): update actions/checkout action to v7 (#1101)",
       "updatedAt": "2026-12-30T07:40:45.271Z"
+    },
+    "5ee9ac92b9016e18b83e5b1882dd3819b7e3be74": {
+      "status": "rejected",
+      "method": "skip",
+      "reason": "pr-closed-unmerged",
+      "prNumber": "1161",
+      "subject": "feat: add keepShakeMenu opt-in and warn when shake gestures are stripped (main) (#1116)",
+      "updatedAt": "2026-12-31T03:59:59.032Z"
     }
   }
 }
