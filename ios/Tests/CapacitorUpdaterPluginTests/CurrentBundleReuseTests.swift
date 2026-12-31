@@ -358,11 +358,11 @@ extension CurrentBundleReuseTests {
             Set(((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix("partial_") })
         }
         let before = partials()
-        // The body stops after its first chunk, so the refusal always cancels in the middle of it.
+        // The body stops after its first chunk, a full write block that reaches the disk at once, so the refusal always cancels in the middle of it.
         let refused = AtomicBool(initialValue: false)
         server.respond { _ in
             .init(
-                status: 200, body: Data(count: 2 * 1024 * 1024), chunkSize: 64 * 1024,
+                status: 200, body: Data(count: 2 * 1024 * 1024), chunkSize: CapgoUpdater.streamBlockBytes,
                 waitBeforeContinuingBody: { refused.value }, waitBeforeContinuingBodyTimeout: 10
             )
         }
