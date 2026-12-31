@@ -78,6 +78,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 import okhttp3.HttpUrl;
@@ -186,6 +187,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     static volatile boolean instanceLoaded = false;
 
     private static WeakReference<CapacitorUpdaterPlugin> loadedPlugin = new WeakReference<>(null);
+    // Last bundle whose expired check was left to a recreated activity. One hand-over per bundle bounds the wait.
+    private static final AtomicReference<String> handedOverReadyCheck = new AtomicReference<>();
 
     static void registerLoadedPlugin(CapacitorUpdaterPlugin plugin) {
         synchronized (INSTANCE_LOADED_LOCK) {
@@ -11135,6 +11138,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
             if (current.isBuiltin() || current.getStatus() == BundleStatus.SUCCESS || this.isPreviewSessionStateActive()) {
+                return;
+            }
+            final CapacitorUpdaterPlugin live = this.destroyed ? currentPlugin() : null;
+            if (live != null && live.appReadyCheck != null && !expectedBundleId.equals(handedOverReadyCheck.getAndSet(expectedBundleId))) {
+                logger.info("Activity was recreated, its own notifyAppReady check decides for bundle " + expectedBundleId);
                 return;
             }
             synchronized (this.automaticInstallLock) {
