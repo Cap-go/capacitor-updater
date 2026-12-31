@@ -51,6 +51,9 @@ assert.deepEqual(
   'Recovery must prove the original, queued and active bundle states in order',
 );
 const coldLaunch = recovery.findIndex((step) => step.runFlow?.file === '../helpers/cold-launch-app.yaml');
+const clearFaults = recovery.findIndex((step) => step.runScript?.file === 'edge-case-clear-faults.js');
+const builtin = recovery.findIndex((step) => step.runFlow?.env?.SUMMARY_PATTERN === '${BUILTIN_PATTERN}');
+assert.ok(builtin >= 0 && builtin < clearFaults && clearFaults < coldLaunch, 'Restore connectivity only after verifying the builtin state');
 const relaunch = recovery.findIndex((step) => step.launchApp?.arguments?.isE2E);
 assert.ok(coldLaunch >= 0 && relaunch > coldLaunch, 'The conditional launch must precede activation');
 assert.equal(recovery[coldLaunch].runFlow.when.true, '${EDGE_CASE_ID != "edge-kill-download"}');
