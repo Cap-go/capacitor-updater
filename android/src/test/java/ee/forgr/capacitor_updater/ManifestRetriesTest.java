@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import okhttp3.mockwebserver.Dispatcher;
@@ -172,14 +173,9 @@ public class ManifestRetriesTest {
                 "file-" + i,
                 new String(Files.readAllBytes(new File(staging, "file-" + i + ".js").toPath()), StandardCharsets.UTF_8)
             );
-            // The drop was hit: some requests failed and were tried again.
-            assertTrue("requests " + requests.get(), requests.get() > 40);
-            assertTrue(
-                DownloadService.isWorkManagerRetryableManifestError(
-                    new DownloadService.DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR)
-                )
-            );
         }
+        // The drop was hit: some requests failed and were tried again.
+        assertTrue("requests " + requests.get(), requests.get() > 40);
     }
 
     @Test
@@ -598,6 +594,50 @@ public class ManifestRetriesTest {
         held.start();
         held.join(5_000);
         assertFalse(held.isAlive());
+    }
+
+    @Test(timeout = 20_000)
+    public void fileHeldByALostOutageFailsRetryablyWithoutARequest() throws Exception {
+        serve((path) -> 200);
+        Method downloadFile = Arrays.stream(DownloadService.class.getDeclaredMethods())
+            .filter((method) -> method.getName().equals("downloadAndVerify"))
+            .filter((method) -> Arrays.asList(method.getParameterTypes()).contains(ManifestRetries.class))
+            .findFirst()
+            .get();
+        downloadFile.setAccessible(true);
+        DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
+        doReturn(context).when(worker).getApplicationContext();
+        doReturn(UUID.randomUUID()).when(worker).getId();
+        doReturn(new Data.Builder().putString(DownloadService.VERSION, "2.0.0").putString(DownloadService.ID, "id").build())
+            .when(worker)
+            .getInputData();
+        doReturn(false).when(worker).isStopped();
+        // This thread probes an outage, then a launch joins: the outage is lost while another file waits.
+        AtomicBoolean launch = new AtomicBoolean();
+        ManifestRetries retries = new ManifestRetries(true, () -> false, launch::get);
+        assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+        launch.set(true);
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread held = new Thread(() -> {
+            File target = new File(context.getFilesDir(), "held.js");
+            CryptoCipher.DecryptionSession session = new CryptoCipher.DecryptionSession("", "");
+            BooleanSupplier running = () -> false;
+            String url = server.url("/file-0.js").toString();
+            try {
+                downloadFile.invoke(worker, url, target, null, "hash", null, session, false, "held.js", null, running, retries);
+            } catch (InvocationTargetException e) {
+                thrown.set(e.getCause());
+            } catch (IllegalAccessException e) {
+                thrown.set(e);
+            }
+        });
+        held.start();
+        held.join(10_000);
+        assertEquals(0, requests.get());
+        assertTrue(String.valueOf(thrown.get()), thrown.get() instanceof DownloadService.DownloadRetryException);
+        assertEquals(ManifestRetries.NETWORK_OUTAGE_ERROR, thrown.get().getMessage());
+        // A WorkManager re-run can still pick the download up.
+        assertTrue(DownloadService.isWorkManagerRetryableManifestError(thrown.get()));
     }
 
     private interface PluginTest {
