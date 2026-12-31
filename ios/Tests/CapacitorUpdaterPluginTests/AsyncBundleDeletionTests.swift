@@ -82,7 +82,9 @@ final class AsyncBundleDeletionTests: XCTestCase {
             for _ in 0..<times { allow.signal() }
         }
 
-        deinit {}
+        deinit {
+            // SwiftLint requires a deinitializer. Tests release the gate explicitly before teardown.
+        }
     }
 
     func testDeleteReturnsImmediatelyAfterRenameWhileBackgroundUnlinks() throws {
