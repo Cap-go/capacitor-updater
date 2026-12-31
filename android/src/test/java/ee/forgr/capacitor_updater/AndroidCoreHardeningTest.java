@@ -8918,6 +8918,11 @@ public class AndroidCoreHardeningTest {
             // A cold worker may still recover before cancellation or the deferred ERROR write reaches disk.
             org.mockito.Mockito.doNothing().when(spyUpdater).sendStats("download_fail", "4.3.0");
             org.mockito.Mockito.doNothing().when(spyUpdater).sendStats("download_fail", "4.3.1");
+            // Stub once: deferred writes from one case still use the spy while the next one starts.
+            AtomicReference<CompletableFuture<BundleInfo>> nextWait = new AtomicReference<>();
+            org.mockito.Mockito.doAnswer((inv) -> nextWait.get())
+                .when(spyUpdater)
+                .newDownloadFuture();
             boolean originalPreview = spyUpdater.previewSession;
             try {
                 for (String id : List.of("raceInt004", "raceOut005", "preview006", "preview007", "finalInt08", "finalOut09")) {
@@ -8942,7 +8947,7 @@ public class AndroidCoreHardeningTest {
                             .when(() -> DownloadWorkerManager.cancelBundleDownload(any(), org.mockito.ArgumentMatchers.eq(id), any()))
                             .thenThrow(new IllegalStateException("cancellation rejected"));
                     }
-                    doReturn(wait).when(spyUpdater).newDownloadFuture();
+                    nextWait.set(wait);
                     try {
                         InvocationTargetException failure = assertThrows(InvocationTargetException.class, () ->
                             awaitManual.invoke(
