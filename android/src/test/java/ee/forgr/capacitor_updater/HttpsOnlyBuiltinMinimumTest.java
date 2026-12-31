@@ -55,6 +55,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
+import org.mockito.AdditionalAnswers;
 import org.mockito.MockedStatic;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
@@ -811,11 +812,15 @@ public class HttpsOnlyBuiltinMinimumTest {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
         assertTrue(updater.setNextBundle(retained.getId()));
-        SharedPreferences prefsSpy = spy(updater.prefs);
+        SharedPreferences realPrefs = updater.prefs;
+        SharedPreferences prefsSpy = mock(SharedPreferences.class, AdditionalAnswers.delegatesTo(realPrefs));
         SharedPreferences.Editor failingEditor = mock(SharedPreferences.Editor.class);
         when(failingEditor.remove(anyString())).thenReturn(failingEditor);
         when(failingEditor.commit()).thenReturn(false);
-        doReturn(failingEditor).doCallRealMethod().when(prefsSpy).edit();
+        doReturn(failingEditor)
+            .doAnswer((invocation) -> realPrefs.edit())
+            .when(prefsSpy)
+            .edit();
         updater.prefs = prefsSpy;
 
         CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
@@ -1299,7 +1304,8 @@ public class HttpsOnlyBuiltinMinimumTest {
         final boolean updateMemoryOnFailure,
         final int[] failedCommits
     ) throws Exception {
-        SharedPreferences prefsSpy = spy(realPrefs);
+        // Delegate instead of spy(): a spy copies the map, which goes stale while a disk write is in flight.
+        SharedPreferences prefsSpy = mock(SharedPreferences.class, AdditionalAnswers.delegatesTo(realPrefs));
         Field prefsField = CapacitorUpdaterPlugin.class.getDeclaredField("prefs");
         prefsField.setAccessible(true);
         doAnswer((invocation) -> {
