@@ -43,8 +43,8 @@ android {
     if (localPropsFile.exists()) {
         localPropsFile.withInputStream { localProps.load(it) }
     }
-    def propValue = project.findProperty('capgoUpdater.shakeMenu.include')
-        ?: localProps.getProperty('capgoUpdater.shakeMenu.include', 'true')
+    // Only the plugin's own file, written by `cap sync`, decides. An app or command-line property cannot override it.
+    def propValue = localProps.getProperty('capgoUpdater.shakeMenu.include', 'true')
     def includeShakeMenu = propValue?.toString()?.toBoolean() ?: false
     sourceSets {
         main {
