@@ -94,6 +94,7 @@ function installMockBrowser(options: {
   const pendingGoPopstates: (() => Promise<void>)[] = [];
 
   const location = {
+    origin,
     href: new URL(options.initialPath, origin).toString(),
   };
 
@@ -404,6 +405,192 @@ afterEach(() => {
 });
 
 describe('src/history.ts', () => {
+  function intactReload() {
+    const stack = ['/a', '/b?q=1#top', '/a'];
+    const env = installMockBrowser({
+      initialPath: stack[0],
+      keepFlag: true,
+      readyState: 'loading',
+      stored: { stack, index: 2 },
+    });
+    env.history.replaceState({ id: 0 }, '', stack[0]);
+    env.history.pushState({ id: 1 }, '', stack[1]);
+    env.history.pushState({ id: 2 }, '', stack[2]);
+    env.originalPushCalls.length = 0;
+    env.originalReplaceCalls.length = 0;
+    const entries = stack.map((path, index) => ({ index, sameDocument: true, url: 'https://app.local' + path }));
+    const navigation = {
+      get currentEntry() {
+        return entries[env.browserIndex];
+      },
+      entries: () => entries,
+    };
+    env.window.navigation = navigation;
+    env.window.performance = { getEntriesByType: () => [{ type: 'reload' }] };
+    env.window.__capgoKeepUrlPathAfterReload = true;
+    const listener = captureKeepUrlPathListener(env);
+    return { env, entries, navigation, listener };
+  }
+
+  it('keeps distinct router states on an intact reload and still notifies listeners once', async () => {
+    const { env } = intactReload();
+    await loadHistoryFresh();
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.originalReplaceCalls).toEqual([]);
+    expect(env.originalPushCalls).toEqual([]);
+    expect(env.popstateEvents).toHaveLength(1);
+    env.history.go(-1);
+    expect(env.history.state).toEqual({ id: 1 });
+    env.history.go(-1);
+    expect(env.history.state).toEqual({ id: 0 });
+    const saved = () => JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
+    expect(saved().index).toBe(0);
+    env.history.go(2);
+    expect(env.history.state).toEqual({ id: 2 });
+    expect(saved().index).toBe(2);
+    env.history.go(-2);
+    env.history.pushState({ id: 3 }, '', '/c');
+    expect(saved()).toEqual({ stack: ['/a', '/c'], index: 1 });
+    expect(env.browserStack).toEqual(['/a', '/c']);
+  });
+
+  it.each(['changed hash', 'missing API', 'throwing API', 'different document', 'trimmed stack'])(
+    'falls back to URL tracking when traversing duplicates with %s',
+    async (scenario) => {
+      const { env, entries, navigation } = intactReload();
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      if (scenario === 'changed hash') entries[1].url += '2';
+      if (scenario === 'missing API') delete env.window.navigation;
+      if (scenario === 'throwing API') {
+        navigation.entries = () => {
+          throw new Error('unavailable');
+        };
+      }
+      if (scenario === 'different document') entries[1].sameDocument = false;
+      if (scenario === 'trimmed stack') entries.push({ ...entries[2], index: 3 });
+      env.history.go(-2);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').index).toBe(2);
+    },
+  );
+
+  it('keeps delayed native activation on the replay path even when entries match', async () => {
+    const { env, listener } = intactReload();
+    delete env.window.__capgoKeepUrlPathAfterReload;
+    await loadHistoryFresh();
+    listener.getCallback()!({ enabled: true });
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.originalPushCalls).toEqual(['/b?q=1#top', '/a']);
+  });
+
+  it.each(['pushState', 'replaceState'] as const)(
+    'tracks a same-URL jump before an earlier router listener calls %s',
+    async (method) => {
+      const { env } = intactReload();
+      let armed = false;
+      window.addEventListener('popstate', () => {
+        if (armed) env.history[method]({ id: 3 }, '', '/c');
+      });
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      armed = true;
+      env.history.go(-2);
+      const expected = method === 'pushState' ? ['/a', '/c'] : ['/c', '/b?q=1#top', '/a'];
+      expect(env.browserStack).toEqual(expected);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+        stack: expected,
+        index: env.browserIndex,
+      });
+    },
+  );
+
+  it.each(['pushState', 'replaceState'] as const)(
+    'keeps the traversed cursor when an earlier router listener throws in %s',
+    async (method) => {
+      const { env } = intactReload();
+      let armed = false;
+      window.addEventListener('popstate', () => {
+        if (!armed) return;
+        expect(() => env.history[method](() => undefined, '', '/rejected')).toThrow('DataCloneError');
+        expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').index).toBe(0);
+      });
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      armed = true;
+      env.history.go(-2);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+        stack: ['/a', '/b?q=1#top', '/a'],
+        index: 0,
+      });
+    },
+  );
+
+  it('avoids scanning navigation entries on ordinary push and replace calls', async () => {
+    const { env, navigation } = intactReload();
+    await loadHistoryFresh();
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    env.history.go(-1);
+    let scans = 0;
+    navigation.entries = () => {
+      scans++;
+      return [];
+    };
+    env.history.replaceState(null, '', '/unique');
+    env.history.pushState(null, '', '/other');
+    expect(scans).toBe(0);
+  });
+
+  it('uses the traversed cursor for replaceState on duplicate paths', async () => {
+    const { env } = intactReload();
+    await loadHistoryFresh();
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    env.history.go(-2);
+    env.history.replaceState(null, '', '/first');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/first', '/b?q=1#top', '/a'],
+      index: 0,
+    });
+  });
+
+  it.each([
+    'navigate',
+    'foreign origin',
+    'other document',
+    'hash mismatch',
+    'extra entry',
+    'wrong index',
+    'missing entries',
+    'throwing entries',
+    'startup replace',
+    'opaque origin',
+    'invalid stored index',
+  ])('replays instead of assuming intact history for %s', async (scenario) => {
+    const { env, entries, navigation } = intactReload();
+    if (scenario === 'navigate') env.window.performance = { getEntriesByType: () => [{ type: 'navigate' }] };
+    if (scenario === 'foreign origin') entries[0].url = 'https://other.local/a';
+    if (scenario === 'other document') entries[0].sameDocument = false;
+    if (scenario === 'hash mismatch') entries[1].url = 'https://app.local/b?q=1#other';
+    if (scenario === 'extra entry') entries.push({ ...entries[2], index: 3 });
+    if (scenario === 'wrong index') env.window.navigation = { ...navigation, currentEntry: entries[0] };
+    if (scenario === 'missing entries') env.window.navigation = { currentEntry: entries[2] };
+    if (scenario === 'throwing entries')
+      navigation.entries = () => {
+        throw new Error('unavailable');
+      };
+    if (scenario === 'opaque origin') (env.window.location as { origin: string }).origin = 'null';
+    if (scenario === 'invalid stored index') {
+      env.sessionStorage.setItem(
+        '__capgo_history_stack__',
+        JSON.stringify({ stack: ['/a', '/b?q=1#top', '/a'], index: 4 }),
+      );
+    }
+    await loadHistoryFresh();
+    if (scenario === 'startup replace') env.history.replaceState({ changed: true }, '', '/a');
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.originalPushCalls).toEqual(['/b?q=1#top', '/a']);
+    expect(env.popstateEvents).toHaveLength(1);
+  });
+
   it('does not overwrite stored query/hash before restoreHistory runs on DOMContentLoaded', async () => {
     const env = installMockBrowser({
       initialPath: '/items',
