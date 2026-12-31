@@ -113,7 +113,8 @@ public class InlineSha256DeltaCacheTest {
     @Test
     public void inlineSha256MatchesExactFileHashesForParallelZipAndFlattenedRoot() throws Exception {
         final File zip = tempRoot.resolve("parallel-nested.zip").toFile();
-        final byte[] multiChunk = new byte[40_000];
+        // Larger than ParallelZip's 64 KiB minimum worker buffer so parallel hashing spans several updates.
+        final byte[] multiChunk = new byte[100_000];
         new Random(42).nextBytes(multiChunk);
 
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zip))) {
@@ -130,7 +131,7 @@ public class InlineSha256DeltaCacheTest {
         }
 
         final Map<String, String> extractedHashes = new ConcurrentHashMap<>();
-        // Small buffer forces multi-chunk streaming across both STORED and DEFLATED entries.
+        // Entries above 64 KiB force multi-chunk hashing across both STORED and DEFLATED entries.
         final File extractedDir = updater.unzip("parallel-id", zip, "tmp_parallel", 4096, () -> false, extractedHashes);
         assertEquals(37, extractedHashes.size());
 

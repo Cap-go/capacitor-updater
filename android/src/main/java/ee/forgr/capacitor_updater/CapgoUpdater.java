@@ -3052,6 +3052,12 @@ public class CapgoUpdater {
                     continue;
                 }
 
+                final String cacheName = checksum + "_" + file.getName();
+                // Check the cache first so already-cached files skip the builtin re-hash below.
+                if (existingCacheFiles.contains(cacheName)) {
+                    continue;
+                }
+
                 // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
                 // so there's no need to also duplicate a byte-identical file into the delta cache.
                 if (hasBuiltinFolder) {
@@ -3061,10 +3067,7 @@ public class CapgoUpdater {
                     }
                 }
 
-                final String cacheName = checksum + "_" + file.getName();
-                if (!existingCacheFiles.add(cacheName)) {
-                    continue;
-                }
+                existingCacheFiles.add(cacheName);
                 pendingSources.add(file);
                 pendingDests.add(new File(cacheDir, cacheName));
             }
@@ -3089,6 +3092,12 @@ public class CapgoUpdater {
                 continue;
             }
 
+            final String cacheName = checksum + "_" + file.getName();
+            // Check the cache first so already-cached files skip the builtin re-hash below.
+            if (existingCacheFiles.contains(cacheName)) {
+                continue;
+            }
+
             // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
             // so there's no need to also duplicate a byte-identical file into the delta cache.
             if (hasBuiltinFolder) {
@@ -3099,10 +3108,7 @@ public class CapgoUpdater {
                 }
             }
 
-            final String cacheName = checksum + "_" + file.getName();
-            if (!existingCacheFiles.add(cacheName)) {
-                continue;
-            }
+            existingCacheFiles.add(cacheName);
             pendingSources.add(file);
             pendingDests.add(new File(cacheDir, cacheName));
         }
@@ -10290,8 +10296,10 @@ public class CapgoUpdater {
      *     handing over to the plugin): writing this instance's queue would replace the newer file.
      */
     public void shutdown(final boolean persistStats) {
-        // Detach any LiveData.observeForever download observers and cancel unstarted finalizations.
+        // Stop accepting delta-cache population work. No awaitTermination: an in-flight population may
+        // finish after shutdown, which is benign because cache links are idempotent.
         deltaCacheExecutor.shutdown();
+        // Detach any LiveData.observeForever download observers and cancel unstarted finalizations.
         for (final Runnable teardown : new ArrayList<>(activeObserverTeardowns)) {
             try {
                 teardown.run();
