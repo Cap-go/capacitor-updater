@@ -9,6 +9,8 @@ sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
 
 rm -rf "$ANDROID_HOME/.temp"
+export ANDROID_AVD_HOME="${RUNNER_TEMP:-/tmp}/capgo-e2e-avd"
+mkdir -p "$ANDROID_AVD_HOME"
 if [[ ! -f "$ANDROID_HOME/system-images/android-30/default/x86_64/system.img" ]]; then
   (yes || true) | "$sdkmanager" --install "$image" >/dev/null
 fi
@@ -18,7 +20,7 @@ fi
 
 echo no | "$avdmanager" create avd --force -n capgo-e2e -k "$image" -d pixel_7 >/dev/null
 # A larger heap and fixed RAM keep the WebView from being killed while the runner builds.
-cat >> "$HOME/.android/avd/capgo-e2e.avd/config.ini" <<'CONFIG'
+cat >> "$ANDROID_AVD_HOME/capgo-e2e.avd/config.ini" <<'CONFIG'
 hw.ramSize=3072
 vm.heapSize=512
 disk.dataPartition.size=4G
