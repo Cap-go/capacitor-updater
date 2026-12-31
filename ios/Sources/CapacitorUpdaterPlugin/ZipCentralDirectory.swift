@@ -169,9 +169,15 @@ enum ZipCentralDirectory {
         }
 
         // Same path decoding as ZIPFoundation: UTF-8 when general purpose bit 11 is set, CP437 otherwise.
-        let nameData = data.subdata(in: (data.startIndex + nameStart)..<(data.startIndex + extraStart))
+        let nameData = data[(data.startIndex + nameStart)..<(data.startIndex + extraStart)]
         let encoding: String.Encoding = flags & (1 << 11) != 0 ? .utf8 : codePage437
-        let path = String(data: nameData, encoding: encoding) ?? ""
+        let path = nameData.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> String in
+            // Printable ASCII is identical in CP437 and UTF-8. Bound the extra scan for long legacy names.
+            if encoding == codePage437, bytes.count <= 128, bytes.allSatisfy({ (32...126).contains($0) }) {
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            return String(data: nameData, encoding: encoding) ?? ""
+        }
 
         let entry = ZipEntry(
             path: path,
