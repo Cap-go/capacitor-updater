@@ -381,7 +381,13 @@ extension AsyncBundleDeletionTests {
         lock.lock()
         let expire = expirationHandler
         lock.unlock()
-        expire?()
+        try XCTUnwrap(expire)()
+
+        // The expiration callback itself must end the assertion while the unlink is still blocked.
+        lock.lock()
+        let endsAfterExpiration = endedTaskIds
+        lock.unlock()
+        XCTAssertEqual(endsAfterExpiration, [7])
 
         gate.release()
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
@@ -460,6 +466,9 @@ extension AsyncBundleDeletionTests {
         defer { updater.shutdown() }
         let noCloudDir = updater.bundleTrashParentDirectory()
         let appRoot = noCloudDir.appendingPathComponent(CapgoUpdater.trashDirectoryName, isDirectory: true)
+        // Other tests may have left an updater-owned root here; start from a directory the updater never created.
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        try? fileManager.removeItem(at: appRoot)
         let appChild = appRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fileManager.createDirectory(at: appChild, withIntermediateDirectories: true)
         try Data("data".utf8).write(to: appChild.appendingPathComponent("user.db"))
@@ -527,19 +536,31 @@ extension AsyncBundleDeletionTests {
         _ = try createBundle(updater, id: id1, fileCount: 3)
         _ = try createBundle(updater, id: id2, fileCount: 3)
         let done = DispatchGroup()
+        let resultLock = NSLock()
+        var firstDeleted = false
+        var scratchError: Error?
         done.enter()
         DispatchQueue.global().async {
-            _ = updater.delete(id: id1)
+            let deleted = updater.delete(id: id1)
+            resultLock.lock()
+            firstDeleted = deleted
+            resultLock.unlock()
             done.leave()
         }
         XCTAssertEqual(beginEntered.wait(timeout: .now() + 5), .success)
         let trashParent = updater.bundleTrashParentDirectory()
+        let scratch = trashParent.appendingPathComponent("capgo-gate-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: scratch, withIntermediateDirectories: true)
         done.enter()
         DispatchQueue.global().async {
             // Exercises the cache/orphan entry point, which does not share the bundle-delete lock.
-            let scratch = trashParent.appendingPathComponent("capgo-gate-\(UUID().uuidString)", isDirectory: true)
-            try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-            try? updater.removeDirectoryAsync(scratch)
+            do {
+                try updater.removeDirectoryAsync(scratch)
+            } catch {
+                resultLock.lock()
+                scratchError = error
+                resultLock.unlock()
+            }
             done.leave()
         }
         // While the first assertion is still being acquired, no unlink worker may start.
@@ -547,6 +568,11 @@ extension AsyncBundleDeletionTests {
         allowBegin.signal()
         XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        resultLock.lock()
+        XCTAssertTrue(firstDeleted)
+        XCTAssertNil(scratchError)
+        resultLock.unlock()
+        XCTAssertFalse(fileManager.fileExists(atPath: scratch.path))
         lock.lock()
         XCTAssertGreaterThanOrEqual(beginCount, 1)
         lock.unlock()

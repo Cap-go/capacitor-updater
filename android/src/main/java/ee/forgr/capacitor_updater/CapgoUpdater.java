@@ -182,7 +182,15 @@ public class CapgoUpdater {
         if (isSymbolicLinkEntry(root) || !root.isDirectory()) {
             return null;
         }
-        return marker.isFile() && !isSymbolicLinkEntry(marker) ? root : null;
+        if (!marker.isFile() || isSymbolicLinkEntry(marker)) {
+            return null;
+        }
+        // Cache eviction removes the oldest files first: keep the marker newer than any trash it guards, so the
+        // marker never disappears while UUID trash folders remain (which would disable the sweep for that root).
+        if (createIfNeeded) {
+            marker.setLastModified(System.currentTimeMillis());
+        }
+        return root;
     }
 
     /** Staging name used while publishing a new trash root; it only ever holds the owner marker. */
@@ -5090,15 +5098,20 @@ public class CapgoUpdater {
                 }
             });
         } catch (Throwable submitError) {
-            inFlightTrashPaths.remove(trashKey);
-            synchronized (asyncDeleteWaitLock) {
-                pendingAsyncDeleteCount = Math.max(0, pendingAsyncDeleteCount - 1);
-                if (pendingAsyncDeleteCount == 0) {
-                    asyncDeleteWaitLock.notifyAll();
+            // Keep the tree tracked (in-flight + pending) until the synchronous fallback settles, so a concurrent
+            // startup sweep cannot race this deletion and low-space checks keep counting its blocks.
+            try {
+                if (trashDir.exists()) {
+                    deleteDirectorySynchronously(trashDir, threadToCheck);
                 }
-            }
-            if (trashDir.exists()) {
-                deleteDirectorySynchronously(trashDir, threadToCheck);
+            } finally {
+                inFlightTrashPaths.remove(trashKey);
+                synchronized (asyncDeleteWaitLock) {
+                    pendingAsyncDeleteCount = Math.max(0, pendingAsyncDeleteCount - 1);
+                    if (pendingAsyncDeleteCount == 0) {
+                        asyncDeleteWaitLock.notifyAll();
+                    }
+                }
             }
         }
     }

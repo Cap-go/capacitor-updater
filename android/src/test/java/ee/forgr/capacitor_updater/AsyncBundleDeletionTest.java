@@ -763,6 +763,19 @@ public class AsyncBundleDeletionTest {
     }
 
     @Test
+    public void trashMarkerStaysNewerThanTrashSoOldestFirstEvictionCannotOrphanIt() throws Exception {
+        final File cache = temporary.newFolder("cache-marker-age");
+        final File root = CapgoUpdater.ownedTrashRoot(cache, true);
+        assertNotNull(root);
+        final File marker = new File(root, CapgoUpdater.TRASH_OWNER_MARKER_NAME);
+        final long old = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(30);
+        assertTrue(marker.setLastModified(old));
+        // Every deletion that uses the root refreshes the marker, so it is never the oldest cache entry.
+        assertEquals(root, CapgoUpdater.ownedTrashRoot(cache, true));
+        assertTrue(marker.lastModified() > old + TimeUnit.DAYS.toMillis(29));
+    }
+
+    @Test
     public void zipSizeLimitFailureIsDetectedThroughWrappedCauses() throws Exception {
         assertTrue(CapgoUpdater.isZipSizeLimitFailure(new java.io.IOException("wrapped", new CapgoUpdater.ZipSizeLimitException(1L))));
         assertFalse(CapgoUpdater.isZipSizeLimitFailure(new java.io.IOException("other")));
