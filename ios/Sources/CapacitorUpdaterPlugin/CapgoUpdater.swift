@@ -2117,7 +2117,13 @@ import UIKit
         return (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
     }
 
-    private func extractZipEntry(_ archive: ZipArchiveReader, entry: ZipEntry, to destPath: URL, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
+    private func extractZipEntry(
+        _ archive: ZipArchiveReader,
+        entry: ZipEntry,
+        to destPath: URL,
+        bufferSize: Int = CryptoCipher.ioBufferBytes(),
+        scratch: ZipArchiveReader.ExtractionScratch? = nil
+    ) throws {
         let fileManager = FileManager.default
 
         switch entry.type {
@@ -2140,13 +2146,18 @@ import UIKit
                 try? fileHandle.close()
             }
 
-            try archive.extract(entry, bufferSize: bufferSize) { data in
+            try archive.extract(entry, bufferSize: bufferSize, scratch: scratch) { data in
                 if !data.isEmpty {
                     try fileHandle.write(contentsOf: data)
                 }
             }
         case .symlink:
-            let linkData = try archive.readSmallEntry(entry, maxBytes: Self.maxZipSymlinkTargetBytes, bufferSize: bufferSize)
+            let linkData = try archive.readSmallEntry(
+                entry,
+                maxBytes: Self.maxZipSymlinkTargetBytes,
+                bufferSize: bufferSize,
+                scratch: scratch
+            )
 
             guard let linkPath = String(data: linkData, encoding: .utf8), Self.isSafeZipSymlinkTarget(linkPath) else {
                 logger.error("Unzip failed: unsafe symlink target")
@@ -2315,7 +2326,45 @@ import UIKit
         )
     }
 
-    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
+    static let parallelZipEntryThreshold = 32
+    static let parallelZipMinEntriesForByteThreshold = 2
+    static let parallelZipByteThreshold: UInt64 = 1_048_576 // 1 MiB
+
+    static func shouldExtractZipInParallel(entries: [ZipEntry], totalUncompressedBytes: UInt64) -> Bool {
+        let totalEntries = entries.count
+        let meetsSizeOrCount = totalEntries >= parallelZipEntryThreshold
+            || (totalEntries >= parallelZipMinEntriesForByteThreshold && totalUncompressedBytes >= parallelZipByteThreshold)
+        guard meetsSizeOrCount else {
+            return false
+        }
+        return !entries.contains(where: { $0.type == .symlink })
+    }
+
+    private static func extractSingleRegularFile(
+        _ archive: ZipArchiveReader,
+        entry: ZipEntry,
+        target: URL,
+        scratch: ZipArchiveReader.ExtractionScratch
+    ) throws {
+        let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard descriptor >= 0 else {
+            throw CustomError.cannotUnzip
+        }
+        var descriptorClosed = false
+        defer {
+            if !descriptorClosed {
+                Darwin.close(descriptor)
+            }
+        }
+        try archive.extractToDescriptor(entry, fd: descriptor, scratch: scratch)
+        let closeStatus = Darwin.close(descriptor)
+        descriptorClosed = true
+        if closeStatus != 0 {
+            throw CustomError.cannotUnzip
+        }
+    }
+
+    private func prepareParallelZipEntries(_ archive: ZipArchiveReader, root: URL) throws -> [(ZipEntry, URL)]? {
         let pathRoot = PathRoot(root)
         var targets = Set<String>()
         var directories = Set<URL>()
@@ -2325,66 +2374,52 @@ import UIKit
             let parent = entry.type == .directory ? target : target.deletingLastPathComponent()
             directories.insert(parent)
             if entry.type == .file {
-                guard targets.insert(target.path.folding(options: .caseInsensitive, locale: nil)).inserted else { return false }
+                guard targets.insert(target.path.folding(options: .caseInsensitive, locale: nil)).inserted else { return nil }
                 files.append((entry, target))
             }
         }
-        if Self.hasDirectoryCollision(directories, targets: targets, root: root) { return false }
+        if Self.hasDirectoryCollision(directories, targets: targets, root: root) { return nil }
         for parent in directories {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
             try Self.assertPhysicallyInsideDirectory(parent, root: root)
         }
+        return files
+    }
+
+    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
+        guard let files = try prepareParallelZipEntries(archive, root: root) else { return false }
+        guard !files.isEmpty else { return true }
 
         let lock = NSLock()
         var failure: Error?
         var completed = archive.entries.count - files.count
-        let workers = min(4, ProcessInfo.processInfo.activeProcessorCount, files.count)
-        let batchSize = 8
-        DispatchQueue.concurrentPerform(iterations: workers) { worker in
-            let readBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-            let inflateBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-            defer {
-                readBuffer.deallocate()
-                inflateBuffer.deallocate()
-            }
+        var nextIndex = 0
+        let workers = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount), files.count)
+        let claimBatchSize = files.count < 64 ? 1 : 8
+        DispatchQueue.concurrentPerform(iterations: workers) { _ in
+            let scratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
             var localDone = 0
-            for index in stride(from: worker, to: files.count, by: workers) {
-                if lock.withLock({ failure != nil }) { return }
-                let (entry, target) = files[index]
-                let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-                guard descriptor >= 0 else {
-                    lock.withLock { if failure == nil { failure = CustomError.cannotUnzip } }
-                    return
+            while let range: Range<Int> = lock.withLock({
+                if localDone > 0 {
+                    completed += localDone
+                    progress(completed)
+                    localDone = 0
                 }
-                var descriptorClosed = false
-                do {
-                    try archive.extractToDescriptor(
-                        entry,
-                        fd: descriptor,
-                        readBuffer: readBuffer,
-                        inflateBuffer: inflateBuffer,
-                        bufferSize: bufferSize
-                    )
-                    let closeStatus = Darwin.close(descriptor)
-                    descriptorClosed = true
-                    if closeStatus != 0 {
-                        throw CustomError.cannotUnzip
+                guard failure == nil, nextIndex < files.count else { return nil }
+                let start = nextIndex
+                nextIndex = min(start + claimBatchSize, files.count)
+                return start..<nextIndex
+            }) {
+                for index in range {
+                    if claimBatchSize > 1 && lock.withLock({ failure != nil }) { return }
+                    do {
+                        let (entry, target) = files[index]
+                        try Self.extractSingleRegularFile(archive, entry: entry, target: target, scratch: scratch)
+                        localDone += 1
+                    } catch {
+                        lock.withLock { if failure == nil { failure = error } }
+                        return
                     }
-                    localDone += 1
-                    if localDone >= batchSize || index + workers >= files.count {
-                        let flushCount = localDone
-                        localDone = 0
-                        lock.withLock {
-                            completed += flushCount
-                            progress(completed)
-                        }
-                    }
-                } catch {
-                    if !descriptorClosed {
-                        Darwin.close(descriptor)
-                    }
-                    lock.withLock { if failure == nil { failure = error } }
-                    return
                 }
             }
         }
@@ -2422,7 +2457,7 @@ import UIKit
 
         do {
             var extracted = false
-            if totalEntries >= 32 && !archive.entries.contains(where: { $0.type == .symlink }) {
+            if Self.shouldExtractZipInParallel(entries: archive.entries, totalUncompressedBytes: totalUncompressedBytes) {
                 extracted = try extractRegularFiles(archive, root: destUnZip, bufferSize: bufferSize) { completed in
                     guard notify else { return }
                     let percent = self.calcTotalPercent(percent: completed * 100 / totalEntries, min: 75, max: 81)
@@ -2433,6 +2468,7 @@ import UIKit
                 }
             }
             if !extracted {
+                let serialScratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
                 for entry in archive.entries {
                     try autoreleasepool {
                         let destPath = try resolveZipEntry(path: entry.path, root: PathRoot(destUnZip))
@@ -2465,7 +2501,7 @@ import UIKit
                             try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: nil)
                         }
 
-                        try self.extractZipEntry(archive, entry: entry, to: destPath, bufferSize: bufferSize)
+                        try self.extractZipEntry(archive, entry: entry, to: destPath, bufferSize: bufferSize, scratch: serialScratch)
 
                         // Update progress
                         processedEntries += 1

@@ -5,6 +5,7 @@
  */
 
 import Foundation
+import zlib
 
 /// Parses the ZIP end of central directory (including ZIP64) and the central directory entries.
 /// Every offset and length is bounds-checked; malformed input throws `ZipError`.
@@ -177,6 +178,7 @@ enum ZipCentralDirectory {
             type: entryType(path: path, versionMadeBy: versionMadeBy, externalAttributes: externalAttributes),
             generalPurposeFlags: flags,
             compressionMethod: ZipBytes.uint16(data, offset + 10),
+            crc32: ZipBytes.uint32(data, offset + 16),
             compressedSize: sizes.compressed,
             uncompressedSize: sizes.uncompressed,
             localHeaderOffset: sizes.localHeaderOffset
@@ -312,5 +314,18 @@ enum ZipBytes {
             value |= UInt64(data[base + byteIndex]) << (8 * UInt64(byteIndex))
         }
         return value
+    }
+
+    static func updateCRC32(_ crc: UInt32, bytes: UnsafePointer<UInt8>, count: Int) -> UInt32 {
+        guard count > 0 else { return crc }
+        var running = uLong(crc)
+        var offset = 0
+        let maxChunk = Int(uInt.max)
+        while offset < count {
+            let chunk = min(count - offset, maxChunk)
+            running = zlib.crc32(running, bytes.advanced(by: offset), uInt(chunk))
+            offset += chunk
+        }
+        return UInt32(truncatingIfNeeded: running)
     }
 }
