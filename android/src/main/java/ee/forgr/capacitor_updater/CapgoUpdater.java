@@ -36,7 +36,10 @@ import java.io.FilenameFilter;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -2184,21 +2187,34 @@ public class CapgoUpdater {
         }
         assertPathInsideBundleRoot(destinationFile);
         Objects.requireNonNull(destinationFile.getParentFile()).mkdirs();
-        final String[] entries = sourceFile.list(this.filter);
-        if (entries == null || entries.length == 0) {
-            throw new IOException("Source file was not a directory or was empty: " + sourceFile.getPath());
-        }
-        if (entries.length == 1 && !"index.html".equals(entries[0])) {
-            final File child = new File(sourceFile, entries[0]);
-            if (!child.renameTo(destinationFile)) {
-                throw new IOException("Failed to move bundle contents: " + child.getPath() + " -> " + destinationFile.getPath());
-            }
-        } else {
-            if (!sourceFile.renameTo(destinationFile)) {
-                throw new IOException("Failed to move bundle contents: " + sourceFile.getPath() + " -> " + destinationFile.getPath());
-            }
+        final File root = selectBundleRoot(sourceFile);
+        if (!root.renameTo(destinationFile)) {
+            throw new IOException("Failed to move bundle contents: " + root.getPath() + " -> " + destinationFile.getPath());
         }
         sourceFile.delete();
+    }
+
+    private File selectBundleRoot(final File sourceFile) throws IOException {
+        // Only a single non-index entry can be unwrapped. Close the stream before moving it.
+        String first = null;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(sourceFile.toPath())) {
+            for (final Path entry : entries) {
+                final String name = entry.getFileName().toString();
+                if (!this.filter.accept(sourceFile, name)) {
+                    continue;
+                }
+                if (first != null || "index.html".equals(name)) {
+                    return sourceFile;
+                }
+                first = name;
+            }
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
+        }
+        if (first == null) {
+            throw new IOException("Source file was not a directory or was empty: " + sourceFile.getPath());
+        }
+        return new File(sourceFile, first);
     }
 
     private void cacheBundleFilesAsync(final String id) {
