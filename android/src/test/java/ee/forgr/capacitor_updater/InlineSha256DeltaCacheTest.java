@@ -252,7 +252,11 @@ public class InlineSha256DeltaCacheTest {
             Files.readString(preExistingCacheEntry.toPath())
         );
         assertFalse("Hidden files must be skipped", new File(downloadsDir, hiddenHash + "_.hidden").exists());
-        assertFalse("Symlinks must not be cached", new File(downloadsDir, symlinkHash + "_link.js").exists());
+        final String[] cachedNames = downloadsDir.list();
+        assertNotNull(cachedNames);
+        for (final String cachedName : cachedNames) {
+            assertFalse("Symlinks must not be cached under any name: " + cachedName, cachedName.startsWith(symlinkHash + "_"));
+        }
     }
 
     @Test

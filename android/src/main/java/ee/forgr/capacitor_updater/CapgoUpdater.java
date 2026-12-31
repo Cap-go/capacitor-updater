@@ -3038,17 +3038,19 @@ public class CapgoUpdater {
 
                 final File file;
                 try {
+                    // Check the lexical entry before canonicalizing: canonicalization follows a symlink
+                    // to its target, which would otherwise pass the regular-file check below.
+                    final File lexicalFile = resolveInsideFreshCanonicalBase(canonicalBundleDir, relativePath);
+                    final BasicFileAttributes attrs = Files.readAttributes(
+                        lexicalFile.toPath(),
+                        BasicFileAttributes.class,
+                        LinkOption.NOFOLLOW_LINKS
+                    );
+                    if (!attrs.isRegularFile()) {
+                        continue;
+                    }
                     file = resolveInsideCanonicalBase(canonicalBundleDir, relativePath);
                 } catch (IOException e) {
-                    continue;
-                }
-                final BasicFileAttributes attrs;
-                try {
-                    attrs = Files.readAttributes(file.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                } catch (IOException ignored) {
-                    continue;
-                }
-                if (!attrs.isRegularFile()) {
                     continue;
                 }
 
