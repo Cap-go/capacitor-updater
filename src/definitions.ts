@@ -388,10 +388,11 @@ declare module '@capacitor/cli' {
        * (`version` config override, else `CFBundleShortVersionString` / `versionName`). This is the on-device
        * counterpart of the Capgo channel setting "disable auto update under native" and protects against a
        * replayed old update response rolling the app back below its store version. Only the numeric
-       * `major.minor.patch` part is compared (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`), and
-       * versions that do not parse as semver skip the check. Rejections are reported as the
-       * `version_below_native` stat. Keep it off if you version web bundles independently of the native app
-       * (for example native `2.0.0` with bundle `1.4.7`).
+       * `major.minor.patch` part is compared (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`).
+       * Whitespace and `+build` metadata are ignored, and a space between two digits ends the bundle version
+       * (`1 2` is read as `1`). A version that still does not parse (iOS needs semver syntax, Android a leading
+       * digit) skips the check. Rejections are reported as the `version_below_native` stat. Keep it off if you
+       * version web bundles independently of the native app (for example native `2.0.0` with bundle `1.4.7`).
        *
        * Future-major default candidate: `true`.
        *

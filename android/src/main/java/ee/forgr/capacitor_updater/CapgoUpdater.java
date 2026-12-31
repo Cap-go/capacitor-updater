@@ -80,6 +80,11 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final Object nextBundleLock = new Object();
+    // Guarded by nextBundleLock: changes whenever the stored next bundle does, so a rollback can tell
+    // whether its queue snapshot is still its own.
+    private static long nextBundleGeneration = 0;
+    // Guarded by nextBundleLock: the last bundle queued since a preview start captured the queue.
+    private static String queuedSincePreviewCapture = null;
     private static final String PREVIEW_FALLBACK_VERSION = "previewFallbackVersion";
     private static final String PENDING_DELETE_IDS = "pendingDeleteIds";
     private static final String PENDING_DELETE_NO_CANCEL_IDS = "pendingDeleteNoCancelIds";
@@ -1350,13 +1355,74 @@ public class CapgoUpdater {
         return 0;
     }
 
+    private static boolean isFloorAsciiDigit(final char character) {
+        return character >= '0' && character <= '9';
+    }
+
+    /**
+     * Unicode White_Space scalars stripped before floor numeric-core parsing (matches iOS
+     * {@code Character.isWhitespace} on Foundation, not {@link Character#isWhitespace(int)} on the JVM). It is also
+     * the set regex {@code \s} matches on Android, where regexes are always Unicode-aware, unlike on the JVM.
+     */
+    private static boolean isFloorUnicodeWhitespace(final int codePoint) {
+        switch (codePoint) {
+            case '\t':
+            case '\n':
+            case '\u000B':
+            case '\u000C':
+            case '\r':
+            case '\u0085':
+            case '\u00A0':
+            case '\u1680':
+            case '\u2028':
+            case '\u2029':
+            case '\u202F':
+            case '\u205F':
+            case '\u3000':
+                return true;
+            default:
+                if (codePoint >= '\u2000' && codePoint <= '\u200A') {
+                    return true;
+                }
+                return Character.getType(codePoint) == Character.SPACE_SEPARATOR;
+        }
+    }
+
+    private static String stripFloorWhitespace(final String value, final boolean nativeLabel) {
+        final StringBuilder compact = new StringBuilder(value.length());
+        boolean afterDigitSpace = false;
+        for (int i = 0; i < value.length(); i++) {
+            final char c = value.charAt(i);
+            if (isFloorUnicodeWhitespace(c)) {
+                afterDigitSpace = compact.length() > 0 && Character.isDigit(compact.charAt(compact.length() - 1));
+                continue;
+            }
+            // A space between digits ends the offer prefix. Never turn "1 2" into "12".
+            if (!nativeLabel && afterDigitSpace && Character.isDigit(c)) {
+                break;
+            }
+            afterDigitSpace = false;
+            compact.append(c);
+        }
+        return compact.toString();
+    }
+
+    /**
+     * Label read for the floor: build metadata and whitespace are dropped. A hyphen does not end it, because v8 split
+     * the whole label on dots: "2.0-1.5" reads as 2.0.5.
+     */
+    static String stripFloorNumericCore(final String version) {
+        final String withoutBuild = stripBuildMetadata(version);
+        return withoutBuild == null ? null : stripFloorWhitespace(withoutBuild, false);
+    }
+
     /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
     static BigInteger[] parseCoreVersionComponents(final String version) {
-        final String core = stripBuildMetadata(version);
-        if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
+        final String core = stripFloorNumericCore(version);
+        if (core == null || core.isEmpty() || !isFloorAsciiDigit(core.charAt(0))) {
             return null;
         }
-        final String[] tokens = core.replaceAll("\\s", "").split("\\.");
+        final String[] tokens = core.split("\\.");
         final BigInteger[] components = new BigInteger[3];
         for (int i = 0; i < 3; i++) {
             if (i < tokens.length) {
@@ -1404,15 +1470,32 @@ public class CapgoUpdater {
         logger.debug("builtinMinimum skipped: cannot parse bundle version '" + version + "' or native version '" + this.versionBuild + "'");
     }
 
+    static final class VersionBelowNativeException extends IOException {
+
+        VersionBelowNativeException(final String message) {
+            super(message);
+        }
+    }
+
     /**
      * builtinMinimum gate: a bundle may never roll the app below its native version. Skipped (debug log) when
      * either version string does not parse, so unversioned bundles keep working.
      */
-    void requireVersionNotBelowBuiltin(final String version) throws IOException {
+    void requireVersionNotBelowBuiltin(final String version) throws VersionBelowNativeException {
         if (!this.builtinMinimum) {
             return;
         }
-        final int cmp = compareCoreVersionStrings(version, this.versionBuild);
+        // Match iOS by ignoring leading plus signs before stripping build metadata.
+        int start = 0;
+        while (
+            version != null && start < version.length() && (version.charAt(start) == '+' || isFloorUnicodeWhitespace(version.charAt(start)))
+        ) {
+            start++;
+        }
+        // Preserve v8's configured threshold, including components after a space between digits.
+        final String nativeVersion =
+            this.versionBuild == null ? null : stripFloorWhitespace(this.versionBuild, true).replaceFirst("^\\++", "");
+        final int cmp = compareCoreVersionStrings(version == null ? null : version.substring(start), nativeVersion);
         if (cmp == Integer.MIN_VALUE) {
             logBuiltinMinimumParseSkipped(version);
             return;
@@ -1422,7 +1505,7 @@ public class CapgoUpdater {
             final String message = "Bundle version " + version + " is below native version " + this.versionBuild + " (builtinMinimum)";
             logger.error(message);
             this.sendStats("version_below_native", version);
-            throw new IOException(message);
+            throw new VersionBelowNativeException(message);
         }
     }
 
@@ -3535,21 +3618,28 @@ public class CapgoUpdater {
 
         final String currentBundlePath;
         final String fallbackBundleId;
-        final String nextBundleId;
+        // Guarded by nextBundleLock once shared with prepareResetStateForTransition.
+        String nextBundleId;
+        long nextBundleGeneration;
 
         ResetState(final String currentBundlePath, final String fallbackBundleId, final String nextBundleId) {
             this.currentBundlePath = currentBundlePath;
             this.fallbackBundleId = fallbackBundleId;
             this.nextBundleId = nextBundleId;
+            synchronized (nextBundleLock) {
+                this.nextBundleGeneration = CapgoUpdater.nextBundleGeneration;
+            }
         }
     }
 
     ResetState captureResetState() {
-        return new ResetState(
-            this.getCurrentBundlePath(),
-            this.prefs.getString(FALLBACK_VERSION, BundleInfo.ID_BUILTIN),
-            this.prefs.getString(NEXT_VERSION, null)
-        );
+        synchronized (nextBundleLock) {
+            return new ResetState(
+                this.getCurrentBundlePath(),
+                this.prefs.getString(FALLBACK_VERSION, BundleInfo.ID_BUILTIN),
+                this.prefs.getString(NEXT_VERSION, null)
+            );
+        }
     }
 
     void restoreResetState(final ResetState state) {
@@ -3583,10 +3673,9 @@ public class CapgoUpdater {
 
         synchronized (nextBundleLock) {
             this.editor.putString(FALLBACK_VERSION, fallbackBundleId);
-            if (state.nextBundleId == null || state.nextBundleId.isEmpty()) {
-                this.editor.remove(NEXT_VERSION);
-            } else {
-                this.editor.putString(NEXT_VERSION, state.nextBundleId);
+            // A queue changed by another operation since the snapshot, even to empty, is not ours to restore.
+            if (state.nextBundleGeneration == nextBundleGeneration) {
+                this.storeNextBundleId(state.nextBundleId == null || state.nextBundleId.isEmpty() ? null : state.nextBundleId);
             }
             this.editor.commit();
         }
@@ -3597,6 +3686,21 @@ public class CapgoUpdater {
             state.fallbackBundleId == null || state.fallbackBundleId.isEmpty() ? BundleInfo.ID_BUILTIN : state.fallbackBundleId;
         this.editor.putString(FALLBACK_VERSION, fallbackBundleId);
         this.editor.commit();
+    }
+
+    /**
+     * Stages builtin and clears the queue for a transition that may roll back to {@code state}. A queue
+     * changed since the snapshot is captured again first, atomically with the clear.
+     */
+    void prepareResetStateForTransition(final ResetState state) {
+        synchronized (nextBundleLock) {
+            if (state.nextBundleGeneration != nextBundleGeneration) {
+                final BundleInfo next = this.getNextBundle();
+                state.nextBundleId = next == null ? null : next.getId();
+            }
+            this.prepareResetStateForTransition();
+            state.nextBundleGeneration = nextBundleGeneration;
+        }
     }
 
     void prepareResetStateForTransition() {
@@ -3627,6 +3731,18 @@ public class CapgoUpdater {
         return bundle != null && !bundle.isErrorStatus() && (bundle.isBuiltin() || this.bundleExists(bundle.getId()));
     }
 
+    boolean meetsBuiltinMinimum(final BundleInfo bundle) {
+        if (bundle.isBuiltin()) {
+            return true;
+        }
+        try {
+            this.requireVersionNotBelowBuiltin(bundle.getVersionName());
+            return true;
+        } catch (IOException belowMinimum) {
+            return false;
+        }
+    }
+
     public Boolean set(final BundleInfo bundle) {
         return this.set(bundle.getId());
     }
@@ -3641,6 +3757,14 @@ public class CapgoUpdater {
     }
 
     public Boolean set(final String id) {
+        try {
+            return this.setOrThrowBelowNative(id);
+        } catch (VersionBelowNativeException belowMinimum) {
+            return false;
+        }
+    }
+
+    boolean setOrThrowBelowNative(final String id) throws VersionBelowNativeException {
         synchronized (deleteLock) {
             final BundleInfo newBundle = this.getBundleInfo(id);
             if ((id != null && this.isBundleBeingDeleted(id)) || newBundle.isDeleting()) {
@@ -3650,6 +3774,7 @@ public class CapgoUpdater {
                 this.reset();
                 return true;
             }
+            this.requireVersionNotBelowBuiltin(newBundle.getVersionName());
             final File bundle;
             try {
                 bundle = this.getBundleDirectory(id);
@@ -3677,6 +3802,9 @@ public class CapgoUpdater {
     boolean stagePendingReload(final BundleInfo bundle) {
         synchronized (deleteLock) {
             if (bundle == null || bundle.isBuiltin() || !this.bundleExists(bundle.getId())) {
+                return false;
+            }
+            if (!this.meetsBuiltinMinimum(bundle)) {
                 return false;
             }
             try {
@@ -5615,6 +5743,53 @@ public class CapgoUpdater {
         return this.getBundleInfo(id);
     }
 
+    /** The queue a preview start must restore on exit; later queue writes are tracked from here. */
+    BundleInfo captureNextBundleForPreview() {
+        synchronized (nextBundleLock) {
+            queuedSincePreviewCapture = null;
+            return this.getNextBundle();
+        }
+    }
+
+    /** The queued bundle, or the last one queued since the preview capture if it was installed meanwhile. */
+    BundleInfo getNextBundleSincePreviewCapture() {
+        synchronized (nextBundleLock) {
+            final BundleInfo next = this.getNextBundle();
+            return next != null || queuedSincePreviewCapture == null ? next : this.getBundleInfo(queuedSincePreviewCapture);
+        }
+    }
+
+    /** Empties the queue on a preview exit: a start still running must not adopt what the preview queued. */
+    void clearNextBundleForPreviewExit() {
+        synchronized (nextBundleLock) {
+            this.setNextBundle(null);
+            queuedSincePreviewCapture = null;
+        }
+    }
+
+    /** Clears the queue for good: a preview exit must not restore the discarded bundle either. */
+    boolean discardNextBundleIfMatches(final String discardedBundleId) {
+        synchronized (nextBundleLock) {
+            if (!this.clearNextBundleIfMatches(discardedBundleId)) {
+                return false;
+            }
+            queuedSincePreviewCapture = null;
+            return true;
+        }
+    }
+
+    // Call with nextBundleLock held; the caller commits.
+    private void storeNextBundleId(final String id) {
+        if (!Objects.equals(id, this.prefs.getString(NEXT_VERSION, null))) {
+            nextBundleGeneration++;
+        }
+        if (id == null) {
+            this.editor.remove(NEXT_VERSION);
+        } else {
+            this.editor.putString(NEXT_VERSION, id);
+        }
+    }
+
     public boolean clearNextBundleIfCurrent() {
         return this.clearNextBundleIfMatches(this.getCurrentBundle().getId());
     }
@@ -5684,7 +5859,7 @@ public class CapgoUpdater {
                 return false;
             }
             if (next == null) {
-                this.editor.remove(NEXT_VERSION);
+                this.storeNextBundleId(null);
             } else {
                 final BundleInfo newBundle = this.getBundleInfo(next);
                 if (!newBundle.isBuiltin() && !this.bundleExists(next)) {
@@ -5694,7 +5869,8 @@ public class CapgoUpdater {
                     logger.info("Bundle " + next + " is already the current successful bundle. Skip next().");
                     return true;
                 }
-                this.editor.putString(NEXT_VERSION, next);
+                this.storeNextBundleId(next);
+                queuedSincePreviewCapture = next;
                 this.setBundleStatus(next, BundleStatus.PENDING);
                 bundleToNotify = newBundle;
             }

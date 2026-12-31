@@ -109,7 +109,7 @@ public class UpdateLifecycleTest {
         }
 
         @Override
-        public Boolean set(final String id) {
+        boolean setOrThrowBelowNative(final String id) {
             this.current = new BundleInfo(id, id, BundleStatus.PENDING, new Date(), "");
             return true;
         }
