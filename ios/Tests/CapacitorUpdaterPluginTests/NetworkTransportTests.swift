@@ -1304,6 +1304,68 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertTrue(fresh.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: false, cleanGetFallback: true))
     }
 
+    func testManifestOnlyRequestsWithoutAnAnswerAreDrops() {
+        let lost = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)
+        XCTAssertTrue(ManifestRetries.isNetworkDrop(lost))
+        XCTAssertTrue(ManifestRetries.isNetworkDrop(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)))
+        XCTAssertFalse(ManifestRetries.isNetworkDrop(NSError(domain: "StatusCodeError", code: 503)))
+        XCTAssertFalse(ManifestRetries.isNetworkDrop(NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)))
+        // A resumed request that lost its connection is wrapped as a resume failure.
+        let resumedDrop = NSError(
+            domain: CapgoUpdater.manifestResumeErrorDomain, code: 2,
+            userInfo: [NSUnderlyingErrorKey: CapgoUpdater.NetworkError.sessionTaskFailed(URLError(.networkConnectionLost))]
+        )
+        XCTAssertTrue(ManifestRetries.isNetworkDrop(resumedDrop))
+        XCTAssertFalse(ManifestRetries.isNetworkDrop(NSError(domain: CapgoUpdater.manifestResumeErrorDomain, code: 1)))
+    }
+
+    func testManifestAnswerDuringAProbeWaitEndsItAndALaterLaunchKeepsTheFilesGoing() {
+        var now: TimeInterval = 0
+        var isLaunchWaiting = false
+        var retries: ManifestRetries?
+        retries = makeRetries(now: { now }, pause: { seconds in
+            now += seconds
+            // Another file's request gets an answer 200 ms into the probe wait; then a launch joins.
+            if now >= 0.95 && now < 1 {
+                retries?.succeeded()
+                isLaunchWaiting = true
+            }
+        }, launchWaiting: { isLaunchWaiting })
+        guard let retries else { return XCTFail("no retries") }
+        for attempt in 1..<ManifestRetries.quickAttempts {
+            XCTAssertTrue(retries.wait(afterAttempt: attempt, retryable: true, networkDrop: true))
+        }
+        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+        XCTAssertLessThan(now, 1.1)
+        XCTAssertTrue(retries.beforeRequest())
+    }
+
+    func testManifestHeldFileGivesUpAfterABoundedWaitOnceTheOutageIsLost() {
+        var pauses = 0
+        let retries = makeRetries(pause: { _ in pauses += 1 })
+        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+        // The probe gets a 503: the outage is lost.
+        XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.quickAttempts + 1, retryable: true, networkDrop: false))
+        pauses = 0
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            XCTAssertFalse(retries.beforeRequest())
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(pauses, 20)
+    }
+
+    func testManifestRejectedResumeDuringAnOutageGetsOneCleanGet() {
+        var now: TimeInterval = 0
+        let retries = makeRetries(now: { now }, pause: { now += $0 })
+        let start = now
+        XCTAssertTrue(retries.wait(
+            afterAttempt: ManifestRetries.quickAttempts + 1, retryable: true, networkDrop: false, cleanGetFallback: true
+        ))
+        XCTAssertEqual(now - start, 0.75, accuracy: 0.0001)
+    }
+
     func testManifestShutdownInTheLastPauseSendsNoMoreRequests() throws {
         try withOutageUpdater(files: 1) { updater, download in
             var isShutDown = false

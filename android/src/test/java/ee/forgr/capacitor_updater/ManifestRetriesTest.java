@@ -465,6 +465,119 @@ public class ManifestRetriesTest {
         });
     }
 
+    @Test
+    public void onlyRequestsWithoutAnAnswerAreDrops() {
+        assertTrue(DownloadService.isNetworkDrop(new java.net.SocketTimeoutException("timeout")));
+        assertTrue(DownloadService.isNetworkDrop(new java.net.ConnectException("refused")));
+        assertTrue(DownloadService.isNetworkDrop(new java.net.UnknownHostException("offline")));
+        assertTrue(DownloadService.isNetworkDrop(new java.io.IOException("unexpected end of stream", new java.io.EOFException())));
+        assertTrue(DownloadService.isNetworkDrop(new java.net.ProtocolException("unexpected end of stream")));
+        assertTrue(DownloadService.isNetworkDrop(new javax.net.ssl.SSLException("abort", new java.net.SocketException("reset"))));
+        assertFalse(DownloadService.isNetworkDrop(new javax.net.ssl.SSLHandshakeException("bad certificate")));
+        assertFalse(DownloadService.isNetworkDrop(new java.net.ProtocolException("Too many follow-up requests")));
+        assertFalse(DownloadService.isNetworkDrop(new DownloadService.DownloadRetryException("Unexpected response code: 503")));
+        assertFalse(
+            DownloadService.isNetworkDrop(
+                new DownloadService.DownloadRetryException("resumed_partial_failed_verification", new java.net.SocketException())
+            )
+        );
+        assertFalse(DownloadService.isNetworkDrop(new java.io.IOException("Unexpected response code: 404")));
+    }
+
+    @Test
+    public void rejectedResumeAfterTheQuickTriesGetsOneCleanRetry() throws Exception {
+        assertTrue(DownloadService.isResumeRejection(new DownloadService.DownloadRetryException("resumed_partial_failed_verification")));
+        assertTrue(DownloadService.isResumeRejection(new DownloadService.DownloadRetryException("invalid_content_range")));
+        assertFalse(DownloadService.isResumeRejection(new DownloadService.DownloadRetryException("Unexpected response code: 503")));
+        ManifestRetries retries = new ManifestRetries(
+            true,
+            () -> false,
+            () -> {
+                throw new AssertionError("launch read outside an outage");
+            }
+        );
+        long start = now.get();
+        assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS + 1, true, false, true, () -> false));
+        assertEquals(750, now.get() - start);
+        assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS + 2, true, false, false, () -> false));
+    }
+
+    @Test
+    public void answerDuringAProbeWaitEndsItAndALaterLaunchKeepsTheFilesGoing() throws Exception {
+        AtomicBoolean launch = new AtomicBoolean();
+        ManifestRetries retries = new ManifestRetries(true, () -> false, launch::get);
+        ManifestRetries.pause = (ms) -> {
+            // Another file's request gets an answer 200 ms into the probe wait; then a launch joins.
+            if (now.addAndGet(ms) >= 950 && now.get() < 1_000) {
+                retries.succeeded();
+                launch.set(true);
+            }
+        };
+        assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+        assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+        assertTrue("waited " + now.get(), now.get() < 1_100);
+        assertTrue(retries.beforeRequest(() -> false));
+    }
+
+    @Test(timeout = 20_000)
+    public void heldFileLetsTheProbeReportItsErrorFirst() throws Exception {
+        AtomicBoolean failed = new AtomicBoolean();
+        ManifestRetries retries = new ManifestRetries(true, failed::get, () -> false);
+        assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+        AtomicInteger heldSteps = new AtomicInteger();
+        ManifestRetries.pause = (ms) -> {
+            now.addAndGet(ms);
+            if (heldSteps.incrementAndGet() == 5) failed.set(true);
+        };
+        Thread other = new Thread(() -> {
+            try {
+                assertFalse(retries.beforeRequest(() -> false));
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        });
+        // The probe gets a 503: the outage is lost, the held file waits until the download failed.
+        assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS + 1, true, false, () -> false));
+        other.start();
+        other.join(5_000);
+        assertEquals(5, heldSteps.get());
+
+        // Without a recorded failure it gives up after a bounded wait.
+        ManifestRetries lost = new ManifestRetries(true, () -> false, () -> false);
+        assertTrue(lost.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+        assertFalse(lost.await(ManifestRetries.QUICK_ATTEMPTS + 1, true, false, () -> false));
+        Thread held = new Thread(() -> {
+            try {
+                assertFalse(lost.beforeRequest(() -> false));
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        });
+        heldSteps.set(0);
+        ManifestRetries.pause = (ms) -> heldSteps.incrementAndGet();
+        held.start();
+        held.join(5_000);
+        assertEquals(20, heldSteps.get());
+    }
+
+    @Test(timeout = 20_000)
+    public void probeThatDiesReleasesTheHeldFiles() throws Exception {
+        ManifestRetries retries = new ManifestRetries(true, () -> false, () -> false);
+        assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+        retries.abandon();
+        ManifestRetries.pause = (ms) -> now.addAndGet(ms);
+        Thread held = new Thread(() -> {
+            try {
+                assertFalse(retries.beforeRequest(() -> false));
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        });
+        held.start();
+        held.join(5_000);
+        assertFalse(held.isAlive());
+    }
+
     private interface PluginTest {
         void run(CapacitorUpdaterPlugin plugin) throws Exception;
     }

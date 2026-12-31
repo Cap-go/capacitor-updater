@@ -3599,7 +3599,7 @@ import UIKit
             } catch {
                 let failure = Self.manifestFailureCause(error)
                 let isResumeRejection = failure.domain == Self.manifestResumeErrorDomain
-                let useCleanGetFallback = attempt == ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
+                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
                 if useCleanGetFallback {
                     usedCleanGetFallback = true
                     resume.data = nil

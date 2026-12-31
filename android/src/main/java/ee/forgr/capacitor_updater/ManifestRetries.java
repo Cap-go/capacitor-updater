@@ -32,6 +32,8 @@ final class ManifestRetries {
     private static final long QUICK_DELAY_MS = 250L;
     private static final long PROBE_DELAY_MS = 1_000L;
     private static final long STEP_MS = 50L;
+    // How long a held file waits for the probe to report its own error first.
+    private static final int LOST_REPORT_STEPS = 20;
 
     interface Pause {
         void sleep(long ms) throws InterruptedException;
@@ -63,19 +65,29 @@ final class ManifestRetries {
 
     /** Called before every request. Holds the file while another file probes an outage. False means give up. */
     boolean beforeRequest(BooleanSupplier shouldStop) throws IOException, InterruptedException {
+        int lostSteps = 0;
         while (true) {
             if (DownloadService.shouldStopTransfer(shouldStop)) throw new IOException(DownloadService.DOWNLOAD_STOPPED_ERROR);
             if (downloadFailed.getAsBoolean()) return false;
+            final boolean lost;
             synchronized (this) {
-                if (outageLost) return false;
-                if (probe == null || probe == Thread.currentThread()) return true;
+                lost = outageLost;
+                if (!lost && (probe == null || probe == Thread.currentThread())) return true;
             }
-            if (launchWaiting.getAsBoolean()) {
-                loseOutage();
-                return false;
+            if (lost) {
+                // Give the probe a moment to record its own error as the failure of the download.
+                if (++lostSteps > LOST_REPORT_STEPS) return false;
+            } else if (launchWaiting.getAsBoolean()) {
+                loseOutageWhileProbing();
+                continue;
             }
             pause.sleep(STEP_MS);
         }
+    }
+
+    /** The file thread is ending on an unexpected error: an outage it probes is lost, so no file waits for it. */
+    void abandon() {
+        endProbeOf(Thread.currentThread());
     }
 
     /** Called after every successful request: the server answers, so an outage is over. */
@@ -92,6 +104,17 @@ final class ManifestRetries {
     boolean await(int attempt, boolean retryable, boolean networkDrop, BooleanSupplier shouldStop)
         throws IOException, InterruptedException
     {
+        return await(attempt, retryable, networkDrop, false, shouldStop);
+    }
+
+    /**
+     * @param cleanRetry a resumed transfer was rejected after the quick tries: one more try without the partial, after
+     *     the 750 ms of a third quick wait. The server answered, so this is not an outage.
+     */
+    boolean await(int attempt, boolean retryable, boolean networkDrop, boolean cleanRetry, BooleanSupplier shouldStop)
+        throws IOException, InterruptedException
+    {
+        if (cleanRetry && retryable) return sleep(QUICK_DELAY_MS * QUICK_ATTEMPTS, shouldStop, false);
         if (attempt < QUICK_ATTEMPTS) {
             if (!retryable) {
                 endProbeOf(Thread.currentThread());
@@ -125,12 +148,20 @@ final class ManifestRetries {
     private boolean sleep(long delay, BooleanSupplier shouldStop, boolean probing) throws IOException, InterruptedException {
         // The checks also run after the last step, so no request starts once the download stopped or failed, once a
         // launch joined, or when a stalled process wakes up past the window.
+        final Thread self = Thread.currentThread();
         for (long left = delay; ; left -= STEP_MS) {
             if (DownloadService.shouldStopTransfer(shouldStop)) throw new IOException(DownloadService.DOWNLOAD_STOPPED_ERROR);
             if (downloadFailed.getAsBoolean()) return false;
-            if (probing && (launchWaiting.getAsBoolean() || !fitsWindow(Math.max(left, 0)))) {
-                loseOutage();
-                return false;
+            if (probing) {
+                synchronized (this) {
+                    if (outageLost) return false;
+                    // Another request got an answer (or another file took over): try again, held if another file probes.
+                    if (probe != self) return true;
+                }
+                if (launchWaiting.getAsBoolean() || !fitsWindow(Math.max(left, 0))) {
+                    endProbeOf(self);
+                    return false;
+                }
             }
             if (left <= 0) return true;
             pause.sleep(Math.min(left, STEP_MS));
@@ -142,8 +173,9 @@ final class ManifestRetries {
         if (probe == thread) outageLost = true;
     }
 
-    private synchronized void loseOutage() {
-        outageLost = true;
+    private synchronized void loseOutageWhileProbing() {
+        // Only an outage still in progress: once a request got an answer, files go on.
+        if (probe != null) outageLost = true;
     }
 
     private synchronized boolean fitsWindow(long left) {

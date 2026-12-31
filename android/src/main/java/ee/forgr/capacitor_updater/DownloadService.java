@@ -2762,6 +2762,7 @@ public class DownloadService extends Worker {
         ManifestRetries retries
     ) throws Exception {
         Exception lastError = null;
+        boolean usedCleanRetry = false;
         for (int attempt = 1; ; attempt++) {
             if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
             if (!retries.beforeRequest(shouldStop)) {
@@ -2784,8 +2785,13 @@ public class DownloadService extends Worker {
                 retries.succeeded();
                 return;
             } catch (Exception error) {
-                if (!retries.await(attempt, isRetryableManifestError(error), isNetworkDrop(error), shouldStop)) throw error;
+                final boolean cleanRetry = attempt >= ManifestRetries.QUICK_ATTEMPTS && !usedCleanRetry && isResumeRejection(error);
+                usedCleanRetry |= cleanRetry;
+                if (!retries.await(attempt, isRetryableManifestError(error), isNetworkDrop(error), cleanRetry, shouldStop)) throw error;
                 lastError = error;
+            } catch (Error error) {
+                retries.abandon();
+                throw error;
             }
         }
     }
@@ -2808,20 +2814,32 @@ public class DownloadService extends Worker {
         return false;
     }
 
-    /** True when a request got no answer: timeout, reset or closed connection, no route, unknown host. HTTP and TLS errors are not. */
+    /** True when a request got no answer: timeout, reset or closed connection, no route, unknown host, cut body. HTTP errors are not. */
     static boolean isNetworkDrop(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            if (cause instanceof DownloadRetryException || cause instanceof javax.net.ssl.SSLException) return false;
+            // An HTTP status or a rejected resume is an answer from the server.
+            if (cause instanceof DownloadRetryException) return false;
         }
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             if (
                 cause instanceof java.net.SocketException ||
                 cause instanceof java.net.SocketTimeoutException ||
                 cause instanceof java.net.UnknownHostException ||
-                cause instanceof java.io.EOFException
+                cause instanceof java.io.EOFException ||
+                // A body cut short by a dropped connection.
+                (cause instanceof java.net.ProtocolException &&
+                    cause.getMessage() != null &&
+                    cause.getMessage().contains("unexpected end of stream"))
             ) return true;
         }
         return false;
+    }
+
+    /** A resumed transfer the server did not continue correctly; the partial is dropped, so a clean GET may pass. */
+    static boolean isResumeRejection(Throwable error) {
+        if (!(error instanceof DownloadRetryException)) return false;
+        final String message = error.getMessage();
+        return message != null && (message.startsWith("resumed_partial_failed_") || message.equals("invalid_content_range"));
     }
 
     private void downloadAndVerifyOnce(

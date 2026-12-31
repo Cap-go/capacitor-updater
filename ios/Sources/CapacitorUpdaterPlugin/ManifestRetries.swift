@@ -12,9 +12,9 @@ import Foundation
 /// all on a network drop (timeout, lost connection, offline, host not found) is the download riding out an outage: then
 /// a single file, the probe, retries after 1, 2 and 4 s, and every other file waits for its answer instead of sending
 /// requests. The first answer from the server ends the outage and the files go on. A server that answers with an
-/// error, a launch that waits for the download, or a probe that runs out of `maxProbes` tries or of the `longWaitWindow`
-/// fails the download as before. So a dead network costs at most `maxProbes` more requests than before, and a server
-/// that answers with errors costs none.
+/// error, a launch that waits for the download, or a probe that runs out of `maxProbes` tries or of the
+/// `longWaitWindow` fails the download as before. So a dead network costs at most `maxProbes` more requests than
+/// before, and a server that answers with errors costs none.
 final class ManifestRetries {
     static let quickAttempts = 3
     static let maxAttempts = 6
@@ -24,6 +24,8 @@ final class ManifestRetries {
     private static let quickDelay: TimeInterval = 0.25
     private static let probeDelay: TimeInterval = 1
     private static let step: TimeInterval = 0.05
+    /// How long a held file waits for the probe to report its own error first.
+    private static let lostReportSteps = 20
 
     private let clock: () -> TimeInterval
     private let pause: (TimeInterval) -> Void
@@ -57,7 +59,12 @@ final class ManifestRetries {
 
     /// True when a request got no answer from the server at all. HTTP status errors are answers, not drops.
     static func isNetworkDrop(_ failure: NSError) -> Bool {
-        failure.domain == NSURLErrorDomain && [
+        // A resumed request that lost its connection is wrapped as a resume failure; its cause decides.
+        if failure.domain == CapgoUpdater.manifestResumeErrorDomain,
+           let underlying = failure.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isNetworkDrop(CapgoUpdater.manifestFailureCause(underlying))
+        }
+        return failure.domain == NSURLErrorDomain && [
             NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
             NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed
         ].contains(failure.code)
@@ -66,16 +73,21 @@ final class ManifestRetries {
     /// Called before every request. Holds the file while another file probes an outage. False means give up.
     func beforeRequest() -> Bool {
         let current = Thread.current
+        var lostSteps = 0
         while !shouldStop() {
             lock.lock()
             let lost = outageLost
             let free = probe == nil || probe === current
             lock.unlock()
-            if lost { return false }
-            if free { return true }
-            if launchWaiting() {
-                loseOutage()
-                return false
+            if lost {
+                // Give the probe a moment to record its own error as the failure of the download.
+                lostSteps += 1
+                if lostSteps > Self.lostReportSteps { return false }
+            } else if free {
+                return true
+            } else if launchWaiting() {
+                loseOutageWhileProbing()
+                continue
             }
             pause(Self.step)
         }
@@ -134,13 +146,23 @@ final class ManifestRetries {
     }
 
     private func sleep(_ delay: TimeInterval, probing: Bool) -> Bool {
+        let current = Thread.current
         var left = delay
         while !shouldStop() {
             // Checked after the last step too, so no request starts once the download stopped or failed, once a
             // launch joined, or when a stalled process wakes up past the window.
-            if probing && (launchWaiting() || !fitsWindow(left: max(left, 0))) {
-                loseOutage()
-                return false
+            if probing {
+                lock.lock()
+                let lost = outageLost
+                let stillProbe = probe === current
+                lock.unlock()
+                if lost { return false }
+                // Another request got an answer (or another file took over): try again, held if another file probes.
+                if !stillProbe { return true }
+                if launchWaiting() || !fitsWindow(left: max(left, 0)) {
+                    endProbe(of: current)
+                    return false
+                }
             }
             if left <= 1e-9 { return true }
             pause(min(left, Self.step))
@@ -156,10 +178,11 @@ final class ManifestRetries {
         if probe === thread { outageLost = true }
     }
 
-    private func loseOutage() {
+    private func loseOutageWhileProbing() {
         lock.lock()
         defer { lock.unlock() }
-        outageLost = true
+        // Only an outage still in progress: once a request got an answer, files go on.
+        if probe != nil { outageLost = true }
     }
 
     private func fitsWindow(left: TimeInterval) -> Bool {
