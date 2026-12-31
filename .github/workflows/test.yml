@@ -1,9 +1,12 @@
 name: Build source code and test it
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # One group per pull request. Any other run gets its own group: a group keeps one waiting run and cancels the
+  # one before it even without cancel-in-progress, so a push, dispatch or release run must never share one.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   # Called by bump_version.yml, github.workflow is "Bump version". A merge must not cancel the tests of the
-  # release before it: with frequent merges none would ever finish. The newest merge waits, and replaces a waiting one.
+  # release before it: with frequent merges none would ever finish. Its own group means it never waits either.
+  # Only pull requests cancel: every other run is alone in its group, so this value cancels nothing for them.
   cancel-in-progress: ${{ github.workflow != 'Bump version' }}
 
 on:
