@@ -25,7 +25,7 @@ import { readFeatureFlags, renderPackageSwift, renderPodspec } from './configure
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const IOS_SOURCES = path.join(ROOT, 'ios', 'Sources');
 
-const DEFAULT_EXCLUDED_FILES = [
+const GESTURE_ENABLED_EXCLUDED_FILES = [
   'AES.swift',
   'CapgoRawRsa.swift',
   'PreviewSession.swift',
@@ -33,7 +33,7 @@ const DEFAULT_EXCLUDED_FILES = [
   'WKWebView+CapgoObjcBridge.swift',
 ];
 
-const STRIPPED_EXCLUDED_FILES = [...DEFAULT_EXCLUDED_FILES, 'ShakeMenu.swift'].sort((a, b) => a.localeCompare(b));
+const DEFAULT_EXCLUDED_FILES = [...GESTURE_ENABLED_EXCLUDED_FILES, 'ShakeMenu.swift'].sort((a, b) => a.localeCompare(b));
 
 const FORBIDDEN_RULES = [
   { id: 'dlopen', pattern: /\bdlopen\s*\(/g },
@@ -639,10 +639,11 @@ export function verifyDefaultExclusionsContent(pkgContent, podspecContent, expec
 }
 
 function verifyDefaultExclusions(rootDir) {
-  // What `cap sync` writes for an app that enables no optional feature (v8 keeps shakeMenu unless stripShakeMenu: true).
+  // What `cap sync` writes for an app that enables no optional feature.
   const pkgSrc = fs.readFileSync(path.join(rootDir, 'Package.swift'), 'utf8');
   const podSrc = fs.readFileSync(path.join(rootDir, 'CapgoCapacitorUpdater.podspec'), 'utf8');
   const defaultFlags = readFeatureFlags('{}');
+  const gestureFlags = readFeatureFlags('{"plugins":{"CapacitorUpdater":{"keepShakeMenu":true}}}');
   const strippedFlags = readFeatureFlags('{"plugins":{"CapacitorUpdater":{"stripShakeMenu":true}}}');
   return [
     ...verifyDefaultExclusionsContent(
@@ -651,9 +652,14 @@ function verifyDefaultExclusions(rootDir) {
       DEFAULT_EXCLUDED_FILES,
     ),
     ...verifyDefaultExclusionsContent(
+      renderPackageSwift(pkgSrc, gestureFlags),
+      renderPodspec(podSrc, gestureFlags),
+      GESTURE_ENABLED_EXCLUDED_FILES,
+    ),
+    ...verifyDefaultExclusionsContent(
       renderPackageSwift(pkgSrc, strippedFlags),
       renderPodspec(podSrc, strippedFlags),
-      STRIPPED_EXCLUDED_FILES,
+      DEFAULT_EXCLUDED_FILES,
     ),
   ];
 }
@@ -791,7 +797,7 @@ function main() {
   }
 
   console.log(
-    `[appstore-2.5.2] OK: scanned ${files.length} Swift file(s) and verified ${DEFAULT_EXCLUDED_FILES.length} default (${STRIPPED_EXCLUDED_FILES.length} stripped) exclusions.`,
+    `[appstore-2.5.2] OK: scanned ${files.length} Swift file(s) and verified ${DEFAULT_EXCLUDED_FILES.length} default (${GESTURE_ENABLED_EXCLUDED_FILES.length} gesture-enabled) exclusions.`,
   );
 }
 

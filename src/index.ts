@@ -71,16 +71,25 @@ const DISABLED_IOS_REJECTIONS: Record<string, string> = Object.assign(Object.cre
   setStatsUrl: 'setStatsUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it',
   setChannelUrl: 'setChannelUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it',
   setAppId: 'setAppId called without allowModifyAppId set allowModifyAppId in your config to true to allow it',
-  setShakeMenu:
-    'Shake menu native code is excluded from this build. Set shakeMenu: true (or stripShakeMenu: false) in capacitor.config and run cap sync.',
-  setShakeChannelSelector:
-    'Shake channel selector native code is excluded from this build. Set allowShakeChannelSelector: true (or stripShakeMenu: false) in capacitor.config and run cap sync.',
 });
 
-// Turning off a gesture that is not compiled in is a no-op, as on Android.
-const SHAKE_SETTERS = new Set(['setShakeMenu', 'setShakeChannelSelector']);
+// Older stripped iOS builds omitted the setters entirely. Match the native compatibility setters.
+function handleStrippedShakeSetter(method: string, option: string, options: unknown): void {
+  const enabled = (options as { enabled?: unknown } | undefined)?.enabled;
+  if (typeof enabled !== 'boolean') {
+    throw new Error(`${method} called without enabled parameter`);
+  }
+  if (enabled) {
+    console.warn(
+      `${method}: native code is excluded from this build. Set keepShakeMenu: true, ${option}: true or stripShakeMenu: false in capacitor.config and run cap sync.`,
+    );
+  }
+}
 
-const DISABLED_IOS_FALLBACKS: Record<string, () => unknown> = Object.assign(Object.create(null), {
+const DISABLED_IOS_FALLBACKS: Record<string, (options: unknown) => unknown> = Object.assign(Object.create(null), {
+  setShakeMenu: (options: unknown) => handleStrippedShakeSetter('setShakeMenu', 'shakeMenu', options),
+  setShakeChannelSelector: (options: unknown) =>
+    handleStrippedShakeSetter('setShakeChannelSelector', 'allowShakeChannelSelector', options),
   isShakeMenuEnabled: () => ({ enabled: false, gesture: 'shake' }),
   isShakeChannelSelectorEnabled: () => ({ enabled: false }),
   resetPreview: () => undefined,
@@ -132,9 +141,6 @@ export function wrapCapacitorUpdaterPlugin(
               return await fn.apply(target, args);
             } catch (error) {
               if (isUnimplementedIosError(error)) {
-                if (SHAKE_SETTERS.has(prop) && (args[0] as { enabled?: unknown } | undefined)?.enabled === false) {
-                  return undefined;
-                }
                 const wrapped = new Error(rejectionMessage) as Error & { cause?: unknown };
                 wrapped.cause = error;
                 throw wrapped;
@@ -151,7 +157,7 @@ export function wrapCapacitorUpdaterPlugin(
               return await fn.apply(target, args);
             } catch (error) {
               if (isUnimplementedIosError(error)) {
-                return fallback();
+                return fallback(args[0]);
               }
               throw error;
             }
