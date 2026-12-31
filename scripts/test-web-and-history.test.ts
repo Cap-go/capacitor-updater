@@ -446,6 +446,34 @@ describe('src/history.ts', () => {
     expect(env.originalReplaceCalls).toEqual([]);
   });
 
+  it('records push and replace URLs without reading history.state after restoration', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    await loadHistoryFresh();
+
+    let acceptedState: unknown;
+    Object.defineProperty(env.history, 'state', {
+      get() {
+        throw new Error('URL tracking should not read history.state');
+      },
+      set(value: unknown) {
+        acceptedState = value;
+      },
+    });
+
+    env.history.pushState({ page: 1 }, '', '/items?page=1');
+    expect(acceptedState).toEqual({ page: 1 });
+    env.history.replaceState({ page: 2 }, '', '/items?page=2#top');
+    expect(acceptedState).toEqual({ page: 2 });
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/items?page=2#top'],
+      index: 2,
+    });
+  });
+
   it('does not replay restoreHistory twice on duplicate enabled events', async () => {
     const env = installMockBrowser({
       initialPath: '/b',
