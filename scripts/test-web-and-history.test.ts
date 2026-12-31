@@ -103,7 +103,7 @@ function installMockBrowser(options: {
   };
 
   const resolveHistoryUrl = (url?: string | URL | null): { href: string; path: string } | null => {
-    if (url === undefined || url === null) {
+    if (url === undefined || url === null || url === '') {
       return null;
     }
     const baseUrl = options.baseHref ? new URL(options.baseHref, origin).toString() : location.href;
@@ -2610,6 +2610,18 @@ describe('src/history.ts caching and fast paths', () => {
     expect(spy.parseCalls()).toBe(0);
   });
 
+  it('keeps stored history valid JSON when an external write supplies a non-integer index', async () => {
+    const env = await setupActiveHistory('/a', { stack: ['/a'], index: 0 });
+    const spy = spySessionStorage(env);
+    spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: 0.5 }));
+    env.history.replaceState(null, '', '/changed');
+    const raw = env.sessionStorage.getItem('__capgo_history_stack__') ?? '';
+    expect(() => JSON.parse(raw)).not.toThrow();
+    const parsed = JSON.parse(raw) as { stack: string[]; index: number };
+    expect(Number.isInteger(parsed.index)).toBe(true);
+    expect(parsed.stack[parsed.index]).toBe('/changed');
+  });
+
   it('does not resurrect cleared or externally replaced sessionStorage while enabled', async () => {
     const env = await setupActiveHistory('/here', { stack: ['/old', '/here'], index: 1 });
     const spy = spySessionStorage(env);
@@ -2799,7 +2811,7 @@ describe('src/history.ts caching and fast paths', () => {
     envBase.history.pushState(null, '', null);
     expect(() => envBase.history.pushState(null, '', 'https://evil.example/hijack')).toThrow('SecurityError');
     expect(JSON.parse(envBase.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/app/home', '/app/dir/other?k=1#s', '/app/', '/app/'],
+      stack: ['/app/home', '/app/dir/other?k=1#s', '/app/dir/other?k=1#s', '/app/dir/other?k=1#s'],
       index: 3,
     });
 

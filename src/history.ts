@@ -248,7 +248,7 @@ if (isBrowser) {
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as StoredHistory;
-          if (parsed && Array.isArray(parsed.stack) && typeof parsed.index === 'number') {
+          if (parsed && Array.isArray(parsed.stack) && Number.isInteger(parsed.index)) {
             next = parsed;
           }
         } catch {
@@ -261,7 +261,13 @@ if (isBrowser) {
     };
 
     const serializeStored = (stack: string[], index: number, replacedIndex?: number): string => {
-      if (replacedIndex !== undefined && replacedIndex === index && index >= 0 && index < stack.length) {
+      if (
+        replacedIndex !== undefined &&
+        replacedIndex === index &&
+        Number.isInteger(index) &&
+        index >= 0 &&
+        index < stack.length
+      ) {
         if (replaceJsonCache && replaceJsonCache.stack === stack && replaceJsonCache.index === index) {
           return `${replaceJsonCache.prefix}${JSON.stringify(stack[index])}${replaceJsonCache.suffix}`;
         }
