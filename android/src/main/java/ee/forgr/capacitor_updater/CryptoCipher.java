@@ -27,6 +27,14 @@ import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.spec.InvalidKeySpecException;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
@@ -42,7 +50,66 @@ public class CryptoCipher {
     private static final Object LOGGER_LOCK = new Object();
     private static final String DOWNLOAD_STOPPED_ERROR = "download_stopped";
     private static final long ASYNC_DECRYPT_THRESHOLD_BYTES = 512L * 1024L;
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
+    static final int PARALLEL_CHECKSUM_THRESHOLD = 32;
+    private static final int MAX_PARALLEL_CHECKSUM_WORKERS = 8;
     private static final ThreadLocal<MessageDigest> SHA256_CACHE = new ThreadLocal<>();
+    private static final ThreadLocal<CachedRsaCipher> RSA_CIPHER_CACHE = new ThreadLocal<>();
+    private static final ThreadLocal<CachedAesCipher> AES_CBC_CIPHER_CACHE = new ThreadLocal<>();
+    private static final Object CHECKSUM_POOL_LOCK = new Object();
+    private static volatile ThreadPoolExecutor checksumPool;
+
+    private static final class CachedRsaCipher {
+
+        final Cipher cipher;
+        PublicKey key;
+
+        CachedRsaCipher(final Cipher cipher, final PublicKey key) {
+            this.cipher = cipher;
+            this.key = key;
+        }
+    }
+
+    private static final class CachedAesCipher {
+
+        final Cipher cipher;
+        PreparedKey preparedKey;
+
+        CachedAesCipher(final Cipher cipher, final PreparedKey preparedKey) {
+            this.cipher = cipher;
+            this.preparedKey = preparedKey;
+        }
+    }
+
+    static int checksumWorkerCount(final int itemCount) {
+        if (itemCount < PARALLEL_CHECKSUM_THRESHOLD) {
+            return 1;
+        }
+        final int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
+        return Math.min(Math.min(MAX_PARALLEL_CHECKSUM_WORKERS, cpus), (itemCount + 15) / 16);
+    }
+
+    static ThreadPoolExecutor getChecksumPool() {
+        ThreadPoolExecutor pool = checksumPool;
+        if (pool != null) {
+            return pool;
+        }
+        synchronized (CHECKSUM_POOL_LOCK) {
+            pool = checksumPool;
+            if (pool == null) {
+                final int maxWorkers = Math.min(MAX_PARALLEL_CHECKSUM_WORKERS, Math.max(1, Runtime.getRuntime().availableProcessors()));
+                final AtomicInteger nextId = new AtomicInteger(1);
+                pool = new ThreadPoolExecutor(maxWorkers, maxWorkers, 5L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), (runnable) -> {
+                    final Thread t = new Thread(runnable, "capgo-rsa-checksum-" + nextId.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                });
+                pool.allowCoreThreadTimeOut(true);
+                checksumPool = pool;
+            }
+            return pool;
+        }
+    }
 
     static MessageDigest acquireSha256() throws IOException {
         MessageDigest cached = SHA256_CACHE.get();
@@ -95,10 +162,28 @@ public class CryptoCipher {
             IllegalBlockSizeException,
             BadPaddingException
     {
-        Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
-        cipher.init(Cipher.DECRYPT_MODE, publicKey);
-        byte[] decryptedBytes = cipher.doFinal(source);
-        return decryptedBytes;
+        CachedRsaCipher entry = RSA_CIPHER_CACHE.get();
+        boolean completed = false;
+        try {
+            if (entry == null) {
+                Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+                cipher.init(Cipher.DECRYPT_MODE, publicKey);
+                entry = new CachedRsaCipher(cipher, publicKey);
+                RSA_CIPHER_CACHE.set(entry);
+            } else if (entry.key != publicKey) {
+                entry.key = null;
+                entry.cipher.init(Cipher.DECRYPT_MODE, publicKey);
+                entry.key = publicKey;
+            }
+            byte[] result = entry.cipher.doFinal(source);
+            completed = true;
+            return result;
+        } finally {
+            if (!completed) {
+                // Discard cached cipher on any failure (including Error) so provider state cannot leak across calls.
+                RSA_CIPHER_CACHE.remove();
+            }
+        }
     }
 
     public static byte[] decryptAES(byte[] cipherText, SecretKey key, byte[] iv) throws GeneralSecurityException {
@@ -248,11 +333,32 @@ public class CryptoCipher {
         }
     }
 
-    static boolean isSha256Hex(final String value) {
-        return value != null && value.length() == 64 && value.matches("^[0-9a-fA-F]+$");
+    private static int hexNibble(final char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
+        return -1;
     }
 
-    // A manifest shares key setup, while each file still creates its own CBC cipher.
+    static boolean isSha256Hex(final String value) {
+        if (value == null || value.length() != 64) {
+            return false;
+        }
+        for (int i = 0; i < 64; i++) {
+            if (hexNibble(value.charAt(i)) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // A manifest shares key setup; streaming file decryption creates a fresh CBC cipher per file, while decryptBytes reuses a ThreadLocal CBC cipher.
     static final class DecryptionSession {
 
         private final String publicKey;
@@ -389,14 +495,29 @@ public class CryptoCipher {
                 throw new IOException("Empty encrypted data");
             }
             PreparedKey key = key();
-            byte[] keyBytes = key.key.getEncoded();
-            if (keyBytes == null || keyBytes.length != 16) {
-                throw new IOException("AES file decryption failed: session key must be 16 bytes");
-            }
             try {
-                Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
-                cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(key.iv));
-                byte[] plain = cipher.doFinal(cipherBytes, 0, length);
+                final byte[] plain;
+                boolean completed = false;
+                try {
+                    CachedAesCipher entry = AES_CBC_CIPHER_CACHE.get();
+                    if (entry == null) {
+                        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+                        cipher.init(Cipher.DECRYPT_MODE, key.keySpec, key.ivSpec);
+                        entry = new CachedAesCipher(cipher, key);
+                        AES_CBC_CIPHER_CACHE.set(entry);
+                    } else if (entry.preparedKey != key) {
+                        entry.preparedKey = null;
+                        entry.cipher.init(Cipher.DECRYPT_MODE, key.keySpec, key.ivSpec);
+                        entry.preparedKey = key;
+                    }
+                    plain = entry.cipher.doFinal(cipherBytes, 0, length);
+                    completed = true;
+                } finally {
+                    if (!completed) {
+                        // Discard cached cipher on any failure (including Error) so provider state cannot leak across calls.
+                        AES_CBC_CIPHER_CACHE.remove();
+                    }
+                }
                 if (!allowEmptyOutput && plain.length == 0) {
                     throw new IOException("Empty decrypted data");
                 }
@@ -414,10 +535,21 @@ public class CryptoCipher {
 
         final SecretKey key;
         final byte[] iv;
+        final SecretKeySpec keySpec;
+        final IvParameterSpec ivSpec;
 
-        PreparedKey(SecretKey key, byte[] iv) {
+        PreparedKey(SecretKey key, byte[] iv) throws IOException {
+            byte[] keyBytes = key != null ? key.getEncoded() : null;
+            if (keyBytes == null || keyBytes.length != 16) {
+                throw new IOException("AES file decryption failed: session key must be 16 bytes");
+            }
+            if (iv == null || iv.length != 16) {
+                throw new IOException("AES file decryption failed: IV must be 16 bytes");
+            }
             this.key = key;
             this.iv = iv;
+            this.keySpec = new SecretKeySpec(keyBytes, "AES");
+            this.ivSpec = new IvParameterSpec(iv);
         }
     }
 
@@ -709,11 +841,22 @@ public class CryptoCipher {
         throw new IOException("Failed to replace file: " + to.getAbsolutePath());
     }
 
-    private static byte[] hexStringToByteArray(String s) {
-        int len = s.length();
-        byte[] data = new byte[len / 2];
+    private static byte[] decodeHexOrNull(final String s) {
+        if (s == null) {
+            return null;
+        }
+        final int len = s.length();
+        if (len == 0 || (len & 1) != 0) {
+            return null;
+        }
+        final byte[] data = new byte[len >> 1];
         for (int i = 0; i < len; i += 2) {
-            data[i / 2] = (byte) ((Character.digit(s.charAt(i), 16) << 4) + Character.digit(s.charAt(i + 1), 16));
+            final int hi = hexNibble(s.charAt(i));
+            final int lo = hexNibble(s.charAt(i + 1));
+            if (hi < 0 || lo < 0) {
+                return null;
+            }
+            data[i >> 1] = (byte) ((hi << 4) | lo);
         }
         return data;
     }
@@ -729,6 +872,17 @@ public class CryptoCipher {
         BundleChecksum(final String plain, final String ciphertext) {
             this.plain = plain;
             this.ciphertext = ciphertext;
+        }
+    }
+
+    static final class BatchChecksumResult {
+
+        final BundleChecksum checksum;
+        final IOException error;
+
+        BatchChecksumResult(final BundleChecksum checksum, final IOException error) {
+            this.checksum = checksum;
+            this.error = error;
         }
     }
 
@@ -763,6 +917,137 @@ public class CryptoCipher {
         return decryptBundleChecksumInternal(checksum, null, parsedPublicKey);
     }
 
+    /**
+     * Decrypts a batch of optional checksums in parallel (inline below {@link #PARALLEL_CHECKSUM_THRESHOLD}),
+     * capturing per-entry results and errors without aborting sibling entries. Null or empty entries leave
+     * their result slot {@code null}.
+     */
+    static BatchChecksumResult[] decryptBundleChecksumsBatch(final String[] checksums, final PublicKey parsedPublicKey) {
+        if (checksums == null || checksums.length == 0) {
+            return new BatchChecksumResult[0];
+        }
+        final int count = checksums.length;
+        final BatchChecksumResult[] results = new BatchChecksumResult[count];
+        if (parsedPublicKey == null) {
+            for (int i = 0; i < count; i++) {
+                final String raw = checksums[i];
+                if (raw != null && !raw.isEmpty()) {
+                    results[i] = new BatchChecksumResult(new BundleChecksum(raw, null), null);
+                }
+            }
+            return results;
+        }
+        final int workers = checksumWorkerCount(count);
+        if (workers <= 1) {
+            for (int i = 0; i < count; i++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                final String raw = checksums[i];
+                if (raw == null || raw.isEmpty()) {
+                    continue;
+                }
+                try {
+                    results[i] = new BatchChecksumResult(decryptBundleChecksumInternal(raw, null, parsedPublicKey), null);
+                } catch (IOException e) {
+                    results[i] = new BatchChecksumResult(null, e);
+                }
+            }
+            return results;
+        }
+        final int chunkSize = (count + workers - 1) / workers;
+        final ThreadPoolExecutor pool = getChecksumPool();
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        @SuppressWarnings("unchecked")
+        final Future<BatchChecksumResult[]>[] futures = new Future[workers - 1];
+        final int[] chunkStarts = new int[workers - 1];
+        for (int w = 1; w < workers; w++) {
+            final int start = w * chunkSize;
+            final int end = Math.min(count, start + chunkSize);
+            if (start >= end) {
+                continue;
+            }
+            chunkStarts[w - 1] = start;
+            futures[w - 1] = pool.submit(() -> {
+                final BatchChecksumResult[] chunk = new BatchChecksumResult[end - start];
+                try {
+                    for (int i = start; i < end; i++) {
+                        if (cancelled.get() || Thread.interrupted()) {
+                            return null;
+                        }
+                        final String raw = checksums[i];
+                        if (raw == null || raw.isEmpty()) {
+                            continue;
+                        }
+                        try {
+                            chunk[i - start] = new BatchChecksumResult(decryptBundleChecksumInternal(raw, null, parsedPublicKey), null);
+                        } catch (IOException e) {
+                            chunk[i - start] = new BatchChecksumResult(null, e);
+                        }
+                    }
+                    return cancelled.get() || Thread.interrupted() ? null : chunk;
+                } finally {
+                    if (cancelled.get()) {
+                        Thread.interrupted();
+                    }
+                }
+            });
+        }
+        final int localEnd = Math.min(count, chunkSize);
+        boolean interrupted = false;
+        for (int i = 0; i < localEnd; i++) {
+            if (Thread.currentThread().isInterrupted()) {
+                interrupted = true;
+                break;
+            }
+            final String raw = checksums[i];
+            if (raw == null || raw.isEmpty()) {
+                continue;
+            }
+            try {
+                results[i] = new BatchChecksumResult(decryptBundleChecksumInternal(raw, null, parsedPublicKey), null);
+            } catch (IOException e) {
+                results[i] = new BatchChecksumResult(null, e);
+            }
+        }
+        if (interrupted) {
+            cancelled.set(true);
+            for (Future<BatchChecksumResult[]> f : futures) {
+                if (f != null) f.cancel(true);
+            }
+            return results;
+        }
+        for (int w = 0; w < futures.length; w++) {
+            final Future<BatchChecksumResult[]> future = futures[w];
+            if (future == null) {
+                continue;
+            }
+            try {
+                final BatchChecksumResult[] chunk = future.get();
+                if (chunk != null) {
+                    System.arraycopy(chunk, 0, results, chunkStarts[w], chunk.length);
+                }
+            } catch (InterruptedException ie) {
+                cancelled.set(true);
+                for (Future<BatchChecksumResult[]> f : futures) {
+                    if (f != null) f.cancel(true);
+                }
+                Thread.currentThread().interrupt();
+                break;
+            } catch (CancellationException ce) {
+                // Cancelled chunk leaves slots null for fail-safe fallback.
+            } catch (ExecutionException ee) {
+                // Individual entries record their own IOException; unexpected worker errors leave unfinished slots null for fail-safe fallback.
+                final Logger log = logger;
+                if (log != null) {
+                    final Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                    log.error("Unexpected checksum batch worker failure: " + cause);
+                }
+            }
+        }
+        return results;
+    }
+
     private static BundleChecksum decryptBundleChecksumInternal(
         String checksum,
         String publicKey,
@@ -772,15 +1057,15 @@ public class CryptoCipher {
         try {
             // The encrypted checksum is hex encoded. The base64 format of CLI uploads made for plugin
             // versions older than 5.30.0 / 6.30.0 / 7.30.0 is no longer accepted since 9.0.0.
-            // An odd length is rejected too: hexStringToByteArray would read past the last digit.
-            if (checksum == null || checksum.length() % 2 != 0 || !checksum.matches("^[0-9a-fA-F]+$")) {
+            // An odd length is rejected too: decodeHexOrNull requires an even number of ASCII hex digits.
+            final byte[] checksumBytes = decodeHexOrNull(checksum);
+            if (checksumBytes == null) {
                 if (log != null) {
                     log.error("Cannot decode checksum as hex. Re-upload the bundle with a current Capgo CLI.");
                 }
                 throw new IOException("Bundle checksum is not hex encoded. Re-upload the bundle with a current Capgo CLI.");
             }
-            final byte[] checksumBytes = hexStringToByteArray(checksum);
-            if (log != null) {
+            if (log != null && log.level == Logger.LogLevel.debug) {
                 log.debug("Received checksum format: hex (length: " + checksum.length() + " chars, " + checksumBytes.length + " bytes)");
             }
 
@@ -813,7 +1098,7 @@ public class CryptoCipher {
             }
             final String hex = bytesToHex(decryptedChecksum);
             final BundleChecksum result = new BundleChecksum(hex.substring(0, 64), hex.substring(64));
-            if (log != null) {
+            if (log != null && log.level == Logger.LogLevel.debug) {
                 log.debug("Decrypted checksum: SHA-256 of plaintext and ciphertext (64 bytes)");
             }
             return result;
@@ -839,13 +1124,13 @@ public class CryptoCipher {
     }
 
     private static String bytesToHex(final byte[] bytes) {
-        StringBuilder hexString = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            String hex = Integer.toHexString(0xff & b);
-            if (hex.length() == 1) hexString.append('0');
-            hexString.append(hex);
+        final char[] chars = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            final int v = bytes[i] & 0xff;
+            chars[i * 2] = HEX_CHARS[v >>> 4];
+            chars[i * 2 + 1] = HEX_CHARS[v & 0x0f];
         }
-        return hexString.toString();
+        return new String(chars);
     }
 
     /**
@@ -974,14 +1259,7 @@ public class CryptoCipher {
     }
 
     static String digestToHex(MessageDigest digest) {
-        byte[] hash = digest.digest();
-        StringBuilder hexString = new StringBuilder(hash.length * 2);
-        for (byte b : hash) {
-            String hex = Integer.toHexString(0xff & b);
-            if (hex.length() == 1) hexString.append('0');
-            hexString.append(hex);
-        }
-        return hexString.toString();
+        return bytesToHex(digest.digest());
     }
 
     static String shortPathKey(String fileName) {

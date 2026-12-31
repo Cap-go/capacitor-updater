@@ -1797,6 +1797,15 @@ public class DownloadService extends Worker {
             final AtomicBoolean busyPartial = new AtomicBoolean(false);
             final List<ManifestDownloadTask> tasks = new ArrayList<>();
             final Set<String> seenTargets = new HashSet<>();
+            CryptoCipher.BatchChecksumResult[] decryptedChecksums = null;
+            if (publicKey != null && !publicKey.isEmpty() && CryptoCipher.isValidSessionKey(sessionKey) && totalFiles > 0) {
+                final String[] rawHashes = new String[totalFiles];
+                for (int i = 0; i < totalFiles; i++) {
+                    final JSONObject entry = manifest.optJSONObject(i);
+                    rawHashes[i] = entry != null ? entry.optString("file_hash", "") : "";
+                }
+                decryptedChecksums = CryptoCipher.decryptBundleChecksumsBatch(rawHashes, parsedPublicKey);
+            }
 
             for (int i = 0; i < totalFiles; i++) {
                 JSONObject entry = manifest.getJSONObject(i);
@@ -1829,7 +1838,16 @@ public class DownloadService extends Worker {
                         continue;
                     }
                     try {
-                        final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(fileHash, parsedPublicKey);
+                        final CryptoCipher.BatchChecksumResult batchResult = decryptedChecksums != null ? decryptedChecksums[i] : null;
+                        final CryptoCipher.BundleChecksum signed;
+                        if (batchResult != null) {
+                            if (batchResult.error != null) {
+                                throw batchResult.error;
+                            }
+                            signed = batchResult.checksum;
+                        } else {
+                            signed = CryptoCipher.decryptBundleChecksum(fileHash, parsedPublicKey);
+                        }
                         fileHash = signed.plain;
                         ciphertextHash = signed.ciphertext;
                     } catch (Exception e) {

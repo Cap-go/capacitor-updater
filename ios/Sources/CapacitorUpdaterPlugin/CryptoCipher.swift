@@ -71,6 +71,13 @@ public struct CryptoCipher {
 
     /// Size of the signed checksum payload: SHA-256 of the plaintext followed by SHA-256 of the ciphertext.
     static let signedChecksumPayloadBytes = 64
+    static let parallelChecksumThreshold = 32
+    private static let maxParallelChecksumWorkers = 8
+
+    #if CAPGO_UPDATER_ENCRYPTION
+    /// Optional test-only hook invoked once per actual RSA checksum decryption.
+    internal static var onRsaChecksumDecryptForTesting: (() -> Void)?
+    #endif
 
     /// Thrown when encrypted bytes do not match the signed ciphertext checksum. Nothing was decrypted.
     enum CiphertextChecksumError: Error, LocalizedError {
@@ -119,7 +126,7 @@ public struct CryptoCipher {
                 logger?.debug("Checksum value: \(checksum)")
                 throw CustomError.cannotDecode
             }
-            logger?.debug("Received checksum format: hex (length: \(checksum.count) chars, \(checksumBytes.count) bytes)")
+            logger?.debug("Received checksum format: hex (length: \(checksum.utf8.count) chars, \(checksumBytes.count) bytes)")
 
             if checksumBytes.isEmpty {
                 logger?.error("Decoded checksum is empty")
@@ -139,6 +146,7 @@ public struct CryptoCipher {
                 throw CustomError.cannotDecode
             }
 
+            onRsaChecksumDecryptForTesting?()
             guard let decryptedChecksum = rsaPublicKey.decrypt(data: checksumBytes) else {
                 logger?.error("decryptChecksum fail")
                 throw NSError(domain: "Failed to decrypt session key data", code: 2, userInfo: nil)
@@ -165,6 +173,156 @@ public struct CryptoCipher {
     /// key is configured. See `decryptBundleChecksum(checksum:publicKey:)`.
     public static func decryptChecksum(checksum: String, publicKey: String) throws -> String {
         try decryptBundleChecksum(checksum: checksum, publicKey: publicKey).plain
+    }
+
+    private static func checksumWorkerCount(for itemCount: Int) -> Int {
+        guard itemCount >= parallelChecksumThreshold else {
+            return 1
+        }
+        let cpus = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        return min(min(maxParallelChecksumWorkers, cpus), (itemCount + 15) / 16)
+    }
+
+    /// Decrypts a batch of bundle checksums, parallelizing across bounded workers when the batch has at least
+    /// `parallelChecksumThreshold` entries and running inline for smaller manifests. Throws the first failing
+    /// index's error deterministically.
+    static func decryptBundleChecksums(checksums: [String], publicKey: String) throws -> [BundleChecksum] {
+        guard !checksums.isEmpty else {
+            return []
+        }
+        if publicKey.isEmpty {
+            logger?.info("No encryption set (public key) ignored")
+            return checksums.map { BundleChecksum(plain: $0, ciphertext: nil) }
+        }
+        #if CAPGO_UPDATER_ENCRYPTION
+        guard let rsaPublicKey = RSAPublicKey.load(rsaPublicKey: publicKey) else {
+            logger?.error("The public key is not a valid RSA Public key")
+            throw CustomError.cannotDecode
+        }
+        let count = checksums.count
+        let workers = checksumWorkerCount(for: count)
+        if workers <= 1 {
+            var results: [BundleChecksum] = []
+            results.reserveCapacity(count)
+            for checksum in checksums {
+                results.append(try decryptBundleChecksum(checksum: checksum, publicKey: publicKey, cachedKey: rsaPublicKey))
+            }
+            return results
+        }
+        var optionalResults = [BundleChecksum?](repeating: nil, count: count)
+        let errorLock = NSLock()
+        var firstErrorIndex = Int.max
+        var firstError: Error?
+        let chunkSize = (count + workers - 1) / workers
+
+        optionalResults.withUnsafeMutableBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                let start = worker * chunkSize
+                let end = min(count, start + chunkSize)
+                guard start < end else { return }
+                for index in start..<end {
+                    errorLock.lock()
+                    let stopAt = firstErrorIndex
+                    errorLock.unlock()
+                    if index >= stopAt {
+                        break
+                    }
+                    do {
+                        let signed = try decryptBundleChecksum(
+                            checksum: checksums[index],
+                            publicKey: publicKey,
+                            cachedKey: rsaPublicKey
+                        )
+                        (baseAddress + index).pointee = signed
+                    } catch {
+                        errorLock.lock()
+                        if index < firstErrorIndex {
+                            firstErrorIndex = index
+                            firstError = error
+                        }
+                        errorLock.unlock()
+                        break
+                    }
+                }
+            }
+        }
+        if let firstError {
+            throw firstError
+        }
+        return optionalResults.compactMap { $0 }
+        #else
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
+        throw CustomError.cannotDecode
+        #endif
+    }
+
+    /// Decrypts a batch of optional bundle checksums (inline below `parallelChecksumThreshold`, parallel above),
+    /// recording per-entry results without aborting sibling entries. `nil` or empty inputs leave their slot `nil`.
+    static func decryptBundleChecksumsLenient(checksums: [String?], publicKey: String) -> [Result<BundleChecksum, Error>?] {
+        guard !checksums.isEmpty else {
+            return []
+        }
+        let count = checksums.count
+        var results = [Result<BundleChecksum, Error>?](repeating: nil, count: count)
+        if publicKey.isEmpty {
+            for index in 0..<count {
+                if let raw = checksums[index], !raw.isEmpty {
+                    results[index] = .success(BundleChecksum(plain: raw, ciphertext: nil))
+                }
+            }
+            return results
+        }
+        #if CAPGO_UPDATER_ENCRYPTION
+        guard let rsaPublicKey = RSAPublicKey.load(rsaPublicKey: publicKey) else {
+            logger?.error("The public key is not a valid RSA Public key")
+            for index in 0..<count where !(checksums[index]?.isEmpty ?? true) {
+                results[index] = .failure(CustomError.cannotDecode)
+            }
+            return results
+        }
+        let workers = checksumWorkerCount(for: count)
+        if workers <= 1 {
+            for index in 0..<count {
+                guard let raw = checksums[index], !raw.isEmpty else {
+                    continue
+                }
+                do {
+                    results[index] = .success(try decryptBundleChecksum(checksum: raw, publicKey: publicKey, cachedKey: rsaPublicKey))
+                } catch {
+                    results[index] = .failure(error)
+                }
+            }
+            return results
+        }
+        let chunkSize = (count + workers - 1) / workers
+        results.withUnsafeMutableBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                let start = worker * chunkSize
+                let end = min(count, start + chunkSize)
+                guard start < end else { return }
+                for index in start..<end {
+                    guard let raw = checksums[index], !raw.isEmpty else {
+                        continue
+                    }
+                    do {
+                        let signed = try decryptBundleChecksum(checksum: raw, publicKey: publicKey, cachedKey: rsaPublicKey)
+                        (baseAddress + index).pointee = .success(signed)
+                    } catch {
+                        (baseAddress + index).pointee = .failure(error)
+                    }
+                }
+            }
+        }
+        return results
+        #else
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
+        for index in 0..<count where !(checksums[index]?.isEmpty ?? true) {
+            results[index] = .failure(CustomError.cannotDecode)
+        }
+        return results
+        #endif
     }
 
     /// Rejects `filePath` unless its SHA-256 equals the signed ciphertext checksum. Runs before decryption, so

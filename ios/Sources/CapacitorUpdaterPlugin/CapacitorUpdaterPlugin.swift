@@ -2019,13 +2019,79 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return manifestEntries
     }
 
+    private struct ValidatedDownloadDescriptor {
+        let descriptor: VersionDownloadDescriptor
+        let validatedManifest: [ManifestEntry]?
+    }
+
+    private struct ValidatedManifestStructure {
+        let resolvedTargets: [URL]
+        let rawHashes: [String]
+        let firstStructuralError: Error?
+    }
+
+    private func validateManifestEntryStructure(_ manifestEntries: [ManifestEntry]) -> ValidatedManifestStructure {
+        let syntheticRoot = URL(fileURLWithPath: "/capgo-manifest-root")
+        var seenTargets = Set<String>()
+        var resolvedTargets: [URL] = []
+        resolvedTargets.reserveCapacity(manifestEntries.count)
+        var rawHashes: [String] = []
+        rawHashes.reserveCapacity(manifestEntries.count)
+
+        for entry in manifestEntries {
+            guard let fileName = entry.file_name,
+                  let downloadUrl = entry.download_url else {
+                let error = NSError(
+                    domain: "ManifestEntryError",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Manifest entry is missing file_name or download_url"]
+                )
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            guard URL(string: downloadUrl) != nil else {
+                let error = NSError(
+                    domain: "ManifestDownloadError",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid manifest download URL for file \(fileName): \(downloadUrl)"]
+                )
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            guard let entryFileHash = entry.file_hash, !entryFileHash.isEmpty else {
+                let error = NSError(
+                    domain: "ManifestEntryError",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Manifest entry is missing file_hash for \(fileName)"]
+                )
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            // Append hash before path/duplicate checks so checksum validation preserves exact serial error order.
+            rawHashes.append(entryFileHash)
+            let targetFile: URL
+            do {
+                targetFile = try CapgoUpdater.resolveManifestTargetPath(baseDirectory: syntheticRoot, fileName: fileName)
+            } catch {
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            guard CapgoUpdater.rememberManifestTarget(&seenTargets, targetFile: targetFile) else {
+                let error = NSError(
+                    domain: "ManifestEntryError",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Duplicate manifest target path for \(fileName)"]
+                )
+                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+            }
+            resolvedTargets.append(targetFile)
+        }
+        return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: nil)
+    }
+
     private func validateAndBuildDownloadDescriptor(
         url: URL?,
         version: String,
         sessionKey: String,
         expectedZipChecksum: String,
         manifestEntries: [ManifestEntry]?
-    ) throws -> VersionDownloadDescriptor {
+    ) throws -> ValidatedDownloadDescriptor {
         try self.implementation.requireVersionNotBelowBuiltin(version)
         let normalizedSessionKey: String
         if !self.implementation.publicKey.isEmpty {
@@ -2054,66 +2120,46 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
             }
 
-            let syntheticRoot = URL(fileURLWithPath: "/capgo-manifest-root")
-            var seenTargets = Set<String>()
+            let structure = validateManifestEntryStructure(manifestEntries)
+            let publicKey = self.implementation.publicKey
+            let decryptedChecksums: [CryptoCipher.BundleChecksum]
+            if !publicKey.isEmpty {
+                // Decrypt all collected hashes (including the entry that hit a path/duplicate error) first
+                // so earlier or same-entry checksum errors take precedence over path/duplicate errors,
+                // matching serial validation order.
+                decryptedChecksums = try CryptoCipher.decryptBundleChecksums(
+                    checksums: structure.rawHashes,
+                    publicKey: publicKey
+                )
+            } else {
+                decryptedChecksums = structure.rawHashes.map { CryptoCipher.BundleChecksum(plain: $0, ciphertext: nil) }
+            }
+
+            if let firstStructuralError = structure.firstStructuralError {
+                throw firstStructuralError
+            }
+
             var entries: [ManifestFingerprintEntry] = []
             entries.reserveCapacity(manifestEntries.count)
+            var validatedManifest: [ManifestEntry] = []
+            validatedManifest.reserveCapacity(manifestEntries.count)
 
-            for entry in manifestEntries {
-                guard let fileName = entry.file_name,
-                      let downloadUrl = entry.download_url else {
-                    throw NSError(
-                        domain: "ManifestEntryError",
-                        code: 1,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "Manifest entry is missing file_name or download_url"
-                        ]
-                    )
-                }
-                guard URL(string: downloadUrl) != nil else {
-                    throw NSError(
-                        domain: "ManifestDownloadError",
-                        code: 1,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "Invalid manifest download URL for file \(fileName): \(downloadUrl)"
-                        ]
-                    )
-                }
-                guard let entryFileHash = entry.file_hash, !entryFileHash.isEmpty else {
-                    throw NSError(
-                        domain: "ManifestEntryError",
-                        code: 2,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "Manifest entry is missing file_hash for \(fileName)"
-                        ]
-                    )
-                }
-                let finalFileHash: String
-                if !self.implementation.publicKey.isEmpty {
-                    finalFileHash = try CryptoCipher.decryptChecksum(
-                        checksum: entryFileHash,
-                        publicKey: self.implementation.publicKey
-                    )
-                } else {
-                    finalFileHash = entryFileHash
-                }
-                let targetFile = try CapgoUpdater.resolveManifestTargetPath(
-                    baseDirectory: syntheticRoot,
-                    fileName: fileName
-                )
-                guard CapgoUpdater.rememberManifestTarget(&seenTargets, targetFile: targetFile) else {
-                    throw NSError(
-                        domain: "ManifestEntryError",
-                        code: 3,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "Duplicate manifest target path for \(fileName)"
-                        ]
-                    )
-                }
+            for index in 0..<manifestEntries.count {
+                let entry = manifestEntries[index]
+                let signed = decryptedChecksums[index]
                 entries.append(
                     ManifestFingerprintEntry(
-                        targetPath: targetFile.standardizedFileURL.path,
-                        fileHash: finalFileHash
+                        targetPath: structure.resolvedTargets[index].standardizedFileURL.path,
+                        fileHash: signed.plain
+                    )
+                )
+                validatedManifest.append(
+                    ManifestEntry(
+                        file_name: entry.file_name,
+                        file_hash: entry.file_hash,
+                        download_url: entry.download_url,
+                        predecryptedChecksum: signed,
+                        predecryptedForPublicKey: publicKey
                     )
                 )
             }
@@ -2124,14 +2170,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 return $0.fileHash < $1.fileHash
             }
-            return .manifest(entries: entries, sessionKey: normalizedSessionKey)
+            return ValidatedDownloadDescriptor(
+                descriptor: .manifest(entries: entries, sessionKey: normalizedSessionKey),
+                validatedManifest: validatedManifest
+            )
         }
 
         guard let zipUrl = url else {
             throw makeUpdaterError("Invalid download URL")
         }
         try self.implementation.assertAllowedScheme(zipUrl)
-        return .zip(expectedChecksum: expectedZipChecksum, sessionKey: normalizedSessionKey)
+        return ValidatedDownloadDescriptor(
+            descriptor: .zip(expectedChecksum: expectedZipChecksum, sessionKey: normalizedSessionKey),
+            validatedManifest: nil
+        )
     }
 
     /// Only matching waiters need the source after a failure. Share the leader's sorted
@@ -2462,13 +2514,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             expectedChecksum = ""
         }
 
-        let descriptor = try self.validateAndBuildDownloadDescriptor(
+        let validated = try self.validateAndBuildDownloadDescriptor(
             url: parsedUrl,
             version: version,
             sessionKey: sessionKey,
             expectedZipChecksum: expectedChecksum,
             manifestEntries: manifestEntries
         )
+        let descriptor = validated.descriptor
+        let validatedManifest = validated.validatedManifest
         let sourceIdentity = Self.downloadSourceIdentity(url: parsedUrl, manifestEntries: manifestEntries)
 
         let (next, coalesced) = try self.coalesceVersionDownload(
@@ -2476,7 +2530,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             descriptor: descriptor,
             sourceIdentity: sourceIdentity
         ) {
-            if let manifestEntries = manifestEntries {
+            if let manifestEntries = validatedManifest ?? manifestEntries {
                 return try self.implementation.downloadManifest(manifest: manifestEntries, version: version, sessionKey: sessionKey)
             }
             guard let zipUrl = parsedUrl else {
@@ -6270,17 +6324,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         return
                     }
                     var prebuiltManifestDescriptor: VersionDownloadDescriptor?
+                    var prebuiltValidatedManifest: [ManifestEntry]?
                     var requestedManifestEntries: [ManifestFingerprintEntry]?
                     if let manifest = effectiveManifest {
-                        let descriptor = try self.validateAndBuildDownloadDescriptor(
+                        let validated = try self.validateAndBuildDownloadDescriptor(
                             url: downloadUrl,
                             version: latestVersionName,
                             sessionKey: sessionKey,
                             expectedZipChecksum: "",
                             manifestEntries: manifest
                         )
-                        prebuiltManifestDescriptor = descriptor
-                        if case let .manifest(entries, _) = descriptor {
+                        prebuiltManifestDescriptor = validated.descriptor
+                        prebuiltValidatedManifest = validated.validatedManifest
+                        if case let .manifest(entries, _) = validated.descriptor {
                             requestedManifestEntries = entries
                         }
                     }
@@ -6373,9 +6429,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                        !existing.isErrorStatus(),
                        !Self.shouldRetryDownloadForExistingBundle(existing),
                        !self.shouldRetryDownloadForExistingBundle(
-                           existing,
-                           latestVersionName: latestVersionName,
-                           current: current
+                        existing,
+                        latestVersionName: latestVersionName,
+                        current: current
                        ),
                        let requestedManifestEntries {
                         let recorded = self.recordedDownloadFingerprint(bundleId: existing.getId())
@@ -6507,13 +6563,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 publicKey: self.implementation.publicKey
                             )
                         }
-                        let descriptor = try prebuiltManifestDescriptor ?? self.validateAndBuildDownloadDescriptor(
-                            url: downloadUrl,
-                            version: latestVersionName,
-                            sessionKey: sessionKey,
-                            expectedZipChecksum: expectedZipChecksum ?? "",
-                            manifestEntries: effectiveManifest
-                        )
+                        let descriptor: VersionDownloadDescriptor
+                        if let prebuiltManifestDescriptor {
+                            descriptor = prebuiltManifestDescriptor
+                        } else {
+                            let validated = try self.validateAndBuildDownloadDescriptor(
+                                url: downloadUrl,
+                                version: latestVersionName,
+                                sessionKey: sessionKey,
+                                expectedZipChecksum: expectedZipChecksum ?? "",
+                                manifestEntries: effectiveManifest
+                            )
+                            descriptor = validated.descriptor
+                            if prebuiltValidatedManifest == nil {
+                                prebuiltValidatedManifest = validated.validatedManifest
+                            }
+                        }
                         let sourceIdentity = Self.downloadSourceIdentity(url: downloadUrl, manifestEntries: effectiveManifest)
                         let (resolvedBundle, coalesced) = try self.coalesceVersionDownload(
                             version: latestVersionName,
@@ -6600,7 +6665,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     throw CapgoUpdater.IncompleteRetryRefusedError()
                                 }
                             }
-                            if let manifest = effectiveManifest {
+                            if let manifest = prebuiltValidatedManifest ?? effectiveManifest {
                                 return try self.implementation.downloadManifestWithTransferHook(
                                     manifest: manifest,
                                     version: latestVersionName,
