@@ -15,9 +15,8 @@ on:
       - 'ios/Tests/CapacitorUpdaterPluginTests/InstallPerfTests.swift'
 
 # A new push makes the benchmark of the previous commit useless. Do not let it wait for a runner.
-# Only pull requests share a group; any other run gets its own, so it is never cancelled or replaced while waiting.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
