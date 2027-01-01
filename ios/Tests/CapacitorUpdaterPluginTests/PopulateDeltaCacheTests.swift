@@ -842,12 +842,30 @@ extension PopulateDeltaCacheTests {
         var percents: [Int] = []
         implementation.notifyDownloadRaw = { _, percent, _, _ in percents.append(percent) }
 
-        let precomputed = try implementation.saveDownloadedCollectingHashes(
-            sourceZip: zipURL,
-            id: id,
-            base: baseDir,
-            notify: true
-        )
+        // Parallel workers report progress through DispatchQueue.main.async. Extract off the main
+        // thread, then drain the main queue so callbacks are recorded in order before asserting.
+        let extractDone = expectation(description: "apfs-fold extract")
+        var precomputed: [String: String]?
+        var extractError: Error?
+        DispatchQueue.global().async {
+            do {
+                precomputed = try self.implementation.saveDownloadedCollectingHashes(
+                    sourceZip: zipURL,
+                    id: id,
+                    base: baseDir,
+                    notify: true
+                )
+            } catch {
+                extractError = error
+            }
+            DispatchQueue.main.async {
+                extractDone.fulfill()
+            }
+        }
+        wait(for: [extractDone], timeout: 10)
+        if let extractError {
+            throw extractError
+        }
 
         let extractedRoot = baseDir.appendingPathComponent(id)
         let extractedNames = try FileManager.default.contentsOfDirectory(atPath: extractedRoot.path)
