@@ -3084,9 +3084,16 @@ function openBackportPr({
   if (prNumber) {
     if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead, branchName, targetBranch);
     if (expectedHeadOid) verifyPrHeadOid(prNumber, 'before');
-    const editArgs = ['edit', prNumber, '--repo', repoSlug, ...metadata];
-    if (!tryRun('gh', ['pr', ...editArgs], options).ok) {
-      runPr(editArgs, `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}`);
+    // `gh pr edit` also loads reviewer teams, which needs read:org; the backport token has only repo scope.
+    // The REST PATCH updates title and body with repo scope alone.
+    const editArgs = ['api', '-X', 'PATCH', `repos/${repoSlug}/pulls/${prNumber}`, '-f', `title=${prTitle}`, '-f', `body=${prBody}`, '--silent'];
+    if (!tryRun('gh', editArgs, options).ok) {
+      const retry = tryRun('gh', editArgs, options);
+      if (!retry.ok) {
+        throw new Error(
+          `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}: ${redactSecrets(formatCommandOutput(retry, 500), secretsToRedact)}`,
+        );
+      }
     }
     if (expectedHeadOid) verifyPrHeadOid(prNumber, 'after');
   } else {
@@ -11786,9 +11793,9 @@ function selfTest({ fast = false } = {}) {
           ', sha: ' +
           JSON.stringify(headH2) +
           ', repo: {full_name: "Cap-go/capacitor-updater"} }, labels: [] }]])); process.exit(0); }',
+        'if (args[0] === "api" && args[1] === "-X" && args[2] === "PATCH") { if (fs.existsSync(failFlag)) { console.error("mock edit outage"); process.exit(1); } process.exit(0); }',
         'if (args[0] === "api") { console.log("{}"); process.exit(0); }',
         'if (args[0] === "pr" && args[1] === "list") { console.log("501"); process.exit(0); }',
-        'if (args[0] === "pr" && args[1] === "edit") { if (fs.existsSync(failFlag)) { console.error("mock edit outage"); process.exit(1); } process.exit(0); }',
         'process.exit(2);',
       ].join('\n'),
     );
@@ -11836,8 +11843,9 @@ function selfTest({ fast = false } = {}) {
       assert.equal(retryPubK.status, 'created-pr');
       assert.equal(retryPubK.createdPrs[0].prNumber, '501');
       const ghCalls = fs.readFileSync(ghLogPath, 'utf8');
-      assert.match(ghCalls, /pr edit 501/);
-      assert.ok(!ghCalls.includes('pr create'), 'Retry after failed gh pr edit must update existing PR rather than creating another');
+      assert.match(ghCalls, /api -X PATCH repos\/Cap-go\/capacitor-updater\/pulls\/501 /);
+      assert.ok(!ghCalls.includes('pr edit'), 'PR metadata updates must not use gh pr edit, which needs read:org');
+      assert.ok(!ghCalls.includes('pr create'), 'Retry after failed PR metadata update must update existing PR rather than creating another');
     } finally {
       process.env.PATH = prevPathK;
     }
