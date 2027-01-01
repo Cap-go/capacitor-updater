@@ -6745,6 +6745,9 @@ public class CapgoUpdater {
                 Map<String, Object> failure = new HashMap<>();
                 failure.put("message", error.getMessage());
                 failure.put("error", "manifest_checksum_error");
+                if (result.containsKey("statusCode")) {
+                    failure.put("statusCode", result.get("statusCode"));
+                }
                 failure.put("kind", "failed");
                 callback.callback(failure);
                 return;

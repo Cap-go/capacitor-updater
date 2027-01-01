@@ -15125,6 +15125,34 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void getLatestPreservesStatusOnManifestChecksumFailure() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(
+                new MockResponse().setBody(
+                    "{\"version\":\"1.0.0\",\"manifest_checksum\":\"invalid\",\"manifest\":[{\"file_name\":\"a\",\"file_hash\":\"b\"}]}"
+                )
+            );
+            server.start();
+            final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+            updater.CAP_SERVER_PATH = "server-path";
+            updater.prefs = mock(SharedPreferences.class);
+            when(updater.prefs.getString(eq("server-path"), anyString())).thenReturn("public");
+            when(updater.prefs.getString(eq("pastVersion"), anyString())).thenReturn(BundleInfo.ID_BUILTIN);
+            final CountDownLatch failed = new CountDownLatch(1);
+            final AtomicReference<Map<String, Object>> failure = new AtomicReference<>();
+            updater.getLatest(server.url("/updates").toString(), null, (ret) -> {
+                failure.set(ret);
+                failed.countDown();
+            });
+            assertTrue(failed.await(5, TimeUnit.SECONDS));
+            assertEquals("manifest_checksum_error", failure.get().get("error"));
+            assertEquals(200, failure.get().get("statusCode"));
+            assertFalse(failure.get().containsKey("manifest"));
+        }
+    }
+
+    @Test
     public void getLatestCompletesAfterInterruptedResponseBodyAndCanRecover() throws Exception {
         DownloadService.setHttpsOnly(false);
         final MockWebServer server = new MockWebServer();
