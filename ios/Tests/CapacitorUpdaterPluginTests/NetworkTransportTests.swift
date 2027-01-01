@@ -1025,8 +1025,13 @@ final class NetworkTransportTests: XCTestCase {
 
     func testManifestManyFilesRideOutADrop() throws {
         try withOutageUpdater(files: 40) { updater, download in
-            updater.status = { _, now in now < 3 ? nil : 200 }
+            // Concurrent waits overlap. Adding each worker's delay would exhaust the shared deadline artificially.
+            let start = ProcessInfo.processInfo.systemUptime
+            updater.manifestRetryClock = { ProcessInfo.processInfo.systemUptime }
+            updater.manifestRetryPause = { Thread.sleep(forTimeInterval: $0) }
+            updater.status = { _, _ in ProcessInfo.processInfo.systemUptime - start < 3 ? nil : 200 }
             XCTAssertEqual(try download().getStatus(), BundleStatus.PENDING.storedValue)
+            XCTAssertGreaterThan(updater.requests, 40)
         }
     }
 

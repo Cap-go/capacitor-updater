@@ -167,7 +167,20 @@ public class ManifestRetriesTest {
 
     @Test
     public void manyFilesRideOutADrop() throws Exception {
-        serve((path) -> now.get() < 3_000 ? DROP : 200);
+        // Concurrent waits overlap. Summing 32 workers' sleeps can expire a 15 s window in milliseconds.
+        ManifestRetries.clock = realClock;
+        ManifestRetries.pause = realPause;
+        AtomicLong firstRequest = new AtomicLong(-1);
+        serve((path) -> {
+            long arrived = realClock.getAsLong();
+            firstRequest.compareAndSet(-1, arrived);
+            if (arrived - firstRequest.get() < 3_000) {
+                if (!path.endsWith("/file-0.js")) Thread.sleep(100);
+                return DROP;
+            }
+            Thread.sleep(250);
+            return 200;
+        });
         File staging = run(manifest(40), false);
         for (int i = 0; i < 40; i++) {
             assertEquals(
