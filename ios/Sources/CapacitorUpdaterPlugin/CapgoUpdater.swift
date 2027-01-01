@@ -3865,7 +3865,15 @@ import UIKit
             discovered.reserveCapacity(min(manifestCount, 4096))
             var seen = 0
 
-            while let entry = readdir(dir) {
+            while true {
+                // `readdir` returns nil for both EOF and errors. A partial scan must not become authoritative.
+                errno = 0
+                guard let entry = readdir(dir) else {
+                    if errno != 0 {
+                        return nil
+                    }
+                    break
+                }
                 let dType = Int32(entry.pointee.d_type)
                 guard dType == DT_REG || dType == DT_UNKNOWN else {
                     continue
@@ -8538,8 +8546,13 @@ import UIKit
         if (bundlePath).isEmpty {
             return BundleInfo.ID_BUILTIN
         }
-        let bundleID: String = bundlePath.components(separatedBy: "/").last ?? bundlePath
-        return bundleID
+        // Split on the last UTF-8 `/` so an id that starts with a combining mark stays one component.
+        // A trailing slash still yields the empty last component, matching `components(separatedBy:)`.
+        let utf8 = bundlePath.utf8
+        if let lastSlash = utf8.lastIndex(of: 0x2F) {
+            return String(bundlePath[utf8.index(after: lastSlash)...])
+        }
+        return bundlePath
     }
 
     public func isUsingBuiltin() -> Bool {

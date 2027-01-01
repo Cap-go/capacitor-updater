@@ -332,6 +332,21 @@ extension BundleHardeningTests {
         }
     }
 
+    func testGetCurrentBundleIdRoundTripsCombiningMarkLeadingId() throws {
+        let updater = CapgoUpdater()
+        defer { updater.shutdown() }
+        let saved = UserDefaults.standard.string(forKey: updater.CAP_SERVER_PATH)
+        defer { UserDefaults.standard.set(saved, forKey: updater.CAP_SERVER_PATH) }
+
+        let bundleId = "\u{0301}abc"
+        let bundleDir = try CapgoUpdater.resolveBundleDirectory(libraryDir: libraryDir, bundleId: bundleId)
+        UserDefaults.standard.set(bundleDir.path, forKey: updater.CAP_SERVER_PATH)
+        XCTAssertEqual(updater.getCurrentBundleId(), bundleId)
+
+        UserDefaults.standard.set(bundleDir.path + "/", forKey: updater.CAP_SERVER_PATH)
+        XCTAssertEqual(updater.getCurrentBundleId(), "")
+    }
+
     func testDeleteRejectsPathComponentInsideActiveBundle() throws {
         let updater = makeUpdater()
         defer { updater.shutdown() }
