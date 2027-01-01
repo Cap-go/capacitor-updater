@@ -206,6 +206,26 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         }
     }
 
+    func testCombiningMarkDirectoryAfterSlashExtractsOnOrderedAndParallelPaths() throws {
+        let base = root.appendingPathComponent("bundles")
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
+        for extraFiles in [0, 32] {
+            var writer = TestZipWriter()
+            writer.addFile("index.html", Data("<html></html>".utf8))
+            writer.addFile("a/\u{0301}b/f.js", Data("mark".utf8))
+            for index in 0..<extraFiles {
+                writer.addFile("assets/\(index).js", Data([UInt8(index)]))
+            }
+            let zip = root.appendingPathComponent("mark-\(extraFiles).zip")
+            try writer.write(to: zip)
+            let id = "mark-\(extraFiles)"
+            try updater.saveDownloaded(sourceZip: zip, id: id, base: base, notify: false)
+            let file = base.appendingPathComponent(id).appendingPathComponent("a").appendingPathComponent("\u{0301}b").appendingPathComponent("f.js")
+            XCTAssertEqual(try Data(contentsOf: file), Data("mark".utf8), "extraFiles=\(extraFiles)")
+        }
+    }
+
     func testDirectoryCreationNeverFollowsSymlinksOutsideTheRoot() throws {
         let sandbox = root.appendingPathComponent("sandbox")
         let outside = root.appendingPathComponent("outside")
@@ -223,6 +243,13 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "alias/made")
         XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent("inner/made").path))
         try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "inner/made")
+
+        // Combining marks after `/` still split into separate components.
+        try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "mark/\u{0301}b")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent("mark").appendingPathComponent("\u{0301}b").path))
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "mark/../\u{0301}b"))
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "escape/\u{0301}made"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("\u{0301}made").path))
 
         // A directory outside the root is never removed through a case-variant or symlinked path.
         XCTAssertThrowsError(try CapgoUpdater.removeEntryNoFollow(at: outside, root: sandbox))

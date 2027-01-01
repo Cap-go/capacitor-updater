@@ -2309,7 +2309,9 @@ import UIKit
         guard descriptor >= 0 else { throw posixError(errno) }
         defer { Darwin.close(descriptor) }
         var rootRealPath: String?
-        for component in relativePath.split(separator: "/", omittingEmptySubsequences: true) {
+        // Split on UTF-8 bytes like `normalizeLexicalRelativePath`: `/\u{0301}` is one Swift `Character`.
+        for segment in relativePath.utf8.split(separator: 0x2F) {
+            let component = Substring(segment)
             if component == "." { continue }
             if component == ".." { throw SecurePathError.pathTraversal }
             let name = String(component)
@@ -2362,7 +2364,9 @@ import UIKit
         } catch {
             logger.error("Unzip failed: cannot create directory")
             logger.debug("Entry: \(entryPath), Error: \(error)")
-            self.sendStats(action: "canonical_path_fail")
+            if error is SecurePathError {
+                self.sendStats(action: "canonical_path_fail")
+            }
             throw CustomError.cannotUnzip
         }
     }
