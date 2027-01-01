@@ -659,6 +659,53 @@ public class AsyncBundleDeletionTest {
         }
     }
 
+    @Test
+    public void serialUnzipRetryDoesNotReportProgressBackwards() throws Exception {
+        final File docs = temporary.newFolder("docs-zip-retry-serial");
+        final AtomicInteger reads = new AtomicInteger(0);
+        final File spyDocs = spy(docs);
+        doAnswer((inv) -> reads.getAndIncrement() == 0 ? DownloadService.MIN_ZIP_FREE_BYTES : DownloadService.MIN_ZIP_FREE_BYTES * 3L)
+            .when(spyDocs)
+            .getUsableSpace();
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final List<Integer> percents = Collections.synchronizedList(new java.util.ArrayList<>());
+        doAnswer((inv) -> {
+            percents.add(inv.getArgument(1));
+            return null;
+        })
+            .when(updater)
+            .notifyDownload(anyString(), anyInt());
+
+        final File zip = new File(temporary.getRoot(), "compressible-serial.zip");
+        final int entries = writeSerialCompressibleZip(zip);
+        assertTrue(zip.length() * 4L < DownloadService.MIN_ZIP_FREE_BYTES);
+
+        final File extracted = updater.unzip("u-serial-retry", zip, "capgo_unzip_serial_retry", 64 * 1024, () -> false);
+        assertEquals(entries, new File(extracted, "dist").list().length);
+        assertTrue("Free space must be re-sampled after the size-limit failure", reads.get() >= 2);
+        int previous = 0;
+        for (final int percent : percents) {
+            assertTrue("Unzip retry must not report progress backwards: " + percents, percent >= previous);
+            previous = percent;
+        }
+        assertFalse(percents.isEmpty());
+    }
+
+    /** 2 entries of zeros, slightly above MIN_ZIP_FREE_BYTES expanded, tiny compressed (serial path). */
+    private int writeSerialCompressibleZip(final File zip) throws Exception {
+        final int entries = 2;
+        final int entryBytes = (int) (DownloadService.MIN_ZIP_FREE_BYTES / entries) + 64 * 1024;
+        final byte[] zeros = new byte[entryBytes];
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new java.io.FileOutputStream(zip))) {
+            for (int i = 0; i < entries; i++) {
+                zos.putNextEntry(new java.util.zip.ZipEntry("dist/chunk_" + i + ".bin"));
+                zos.write(zeros);
+                zos.closeEntry();
+            }
+        }
+        return entries;
+    }
+
     /** 32 entries of zeros, slightly above MIN_ZIP_FREE_BYTES expanded, tiny compressed (ParallelZip path). */
     private int writeCompressibleZip(final File zip) throws Exception {
         final int entries = 32;
@@ -936,6 +983,54 @@ public class AsyncBundleDeletionTest {
 
             final DownloadService.DownloadRetryException err = assertThrows(DownloadService.DownloadRetryException.class, () ->
                 DownloadService.checkZipSpaceWithDrain(spyDocs, DownloadService.MIN_ZIP_FREE_BYTES, stopped::get)
+            );
+            assertEquals("download_stopped", err.getMessage());
+            stopper.join(5_000L);
+        } finally {
+            allowUnlink.countDown();
+        }
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+    }
+
+    @Test
+    public void manifestLowSpaceDrainThrowsDownloadStoppedWhenWorkerStops() throws Exception {
+        final File docs = temporary.newFolder("docs-manifest-stop");
+        final File spyDocs = spy(docs);
+        doReturn(DownloadService.manifestMinFreeBytes(10) / 4L)
+            .when(spyDocs)
+            .getUsableSpace();
+
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final String id = "bundleJ010";
+        populateBundle(updater, id, 10);
+
+        final CountDownLatch unlinkStarted = new CountDownLatch(1);
+        final CountDownLatch allowUnlink = new CountDownLatch(1);
+        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
+            unlinkStarted.countDown();
+            try {
+                assertTrue(allowUnlink.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+
+        try {
+            assertTrue(updater.delete(id, true, false));
+            assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
+            assertTrue(CapgoUpdater.hasPendingBundleDeletions());
+
+            final AtomicBoolean stopped = new AtomicBoolean(false);
+            final Thread stopper = new Thread(() -> {
+                try {
+                    Thread.sleep(60L);
+                } catch (InterruptedException ignored) {}
+                stopped.set(true);
+            });
+            stopper.start();
+
+            final DownloadService.DownloadRetryException err = assertThrows(DownloadService.DownloadRetryException.class, () ->
+                DownloadService.drainPendingDeletionsIfLowSpaceForManifest(spyDocs, 10, stopped::get)
             );
             assertEquals("download_stopped", err.getMessage());
             stopper.join(5_000L);

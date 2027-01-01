@@ -532,9 +532,7 @@ extension AsyncBundleDeletionTests {
         CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = { _ in unlinkStarted.signal() }
 
         let id1 = uniqueBundleId()
-        let id2 = uniqueBundleId()
         _ = try createBundle(updater, id: id1, fileCount: 3)
-        _ = try createBundle(updater, id: id2, fileCount: 3)
         let done = DispatchGroup()
         let resultLock = NSLock()
         var firstDeleted = false

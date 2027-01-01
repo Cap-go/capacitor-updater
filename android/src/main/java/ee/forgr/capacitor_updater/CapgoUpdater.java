@@ -2505,9 +2505,10 @@ public class CapgoUpdater {
             }
         }
         final boolean capFromFreeSpace = maxBytes < MAX_UNZIP_BYTES && this.documentsDir != null;
+        final java.util.concurrent.atomic.AtomicInteger progressFloor = new java.util.concurrent.atomic.AtomicInteger(75);
         try {
             // A free-space-capped size-limit failure may be retried, so it is not reported as unzip_fail yet.
-            return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES, stopped, !capFromFreeSpace);
+            return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES, stopped, !capFromFreeSpace, progressFloor);
         } catch (IOException limitError) {
             if (!capFromFreeSpace || !isZipSizeLimitFailure(limitError)) {
                 throw limitError;
@@ -2527,7 +2528,7 @@ public class CapgoUpdater {
                 this.sendStats("unzip_fail");
                 throw limitError;
             }
-            return unzip(id, zipFile, dest, bufferSize, retryMaxBytes, MAX_UNZIP_ENTRIES, stopped, true);
+            return unzip(id, zipFile, dest, bufferSize, retryMaxBytes, MAX_UNZIP_ENTRIES, stopped, true, progressFloor);
         }
     }
 
@@ -2554,7 +2555,17 @@ public class CapgoUpdater {
         final long maxUnzipBytes,
         final int maxUnzipEntries
     ) throws IOException {
-        return unzip(id, zipFile, dest, bufferSize, maxUnzipBytes, maxUnzipEntries, () -> false, true);
+        return unzip(
+            id,
+            zipFile,
+            dest,
+            bufferSize,
+            maxUnzipBytes,
+            maxUnzipEntries,
+            () -> false,
+            true,
+            new java.util.concurrent.atomic.AtomicInteger(75)
+        );
     }
 
     private File unzip(
@@ -2565,13 +2576,17 @@ public class CapgoUpdater {
         long maxUnzipBytes,
         int maxUnzipEntries,
         java.util.function.BooleanSupplier stopped,
-        boolean reportSizeLimitFailure
+        boolean reportSizeLimitFailure,
+        java.util.concurrent.atomic.AtomicInteger progressFloor
     ) throws IOException {
         final File targetDirectory = resolvePathInsideDirectory(this.documentsDir, dest);
         final boolean freshRoot = !java.nio.file.Files.exists(targetDirectory.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
         boolean succeeded = false;
         try {
-            this.notifyDownload(id, 75);
+            final int startPercent = progressFloor.get();
+            if (startPercent <= 75) {
+                this.notifyDownload(id, 75);
+            }
             if (
                 ParallelZip.extract(
                     this,
@@ -2583,13 +2598,14 @@ public class CapgoUpdater {
                     stopped,
                     new java.util.function.IntConsumer() {
                         int completed;
-                        int previous = 75;
+                        int previous = progressFloor.get();
 
                         @Override
                         public synchronized void accept(int total) {
                             int percent = calcTotalPercent((++completed * 100) / total, 75, 90);
                             if (percent > previous) {
                                 previous = percent;
+                                progressFloor.set(percent);
                                 notifyDownload(id, percent);
                             }
                         }
@@ -2609,7 +2625,7 @@ public class CapgoUpdater {
                 long lengthRead = 0;
                 long totalUncompressedBytes = 0;
                 int entryCount = 0;
-                int lastNotifiedPercent = 75;
+                int lastNotifiedPercent = progressFloor.get();
 
                 ZipEntry entry;
                 while ((entry = zis.getNextEntry()) != null) {
@@ -2652,8 +2668,9 @@ public class CapgoUpdater {
                     if (lengthTotal > 0) {
                         final int rawPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
                         final int percent = this.calcTotalPercent(rawPercent, 75, 90);
-                        if (percent != lastNotifiedPercent) {
+                        if (percent > lastNotifiedPercent) {
                             lastNotifiedPercent = percent;
+                            progressFloor.set(percent);
                             this.notifyDownload(id, percent);
                         }
                     }

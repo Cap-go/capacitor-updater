@@ -231,6 +231,9 @@ public class DownloadService extends Worker {
             return false;
         }
         CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+        if (stopped != null && stopped.getAsBoolean()) {
+            throw new DownloadRetryException(DOWNLOAD_STOPPED_ERROR);
+        }
         return true;
     }
 
@@ -1900,6 +1903,9 @@ public class DownloadService extends Worker {
             // Flush pending async bundle/cache deletions on low-storage devices before writing manifest files.
             drainPendingDeletionsIfLowSpaceForManifest(documentsRoot, manifest.length(), this::isStopped);
             drainPendingDeletionsIfLowSpaceForManifest(cacheDir, manifest.length(), this::isStopped);
+            if (this.isStopped()) {
+                throw new DownloadRetryException(DOWNLOAD_STOPPED_ERROR);
+            }
 
             File destFolder = new File(documentsDir, dest);
             File cacheFolder = new File(cacheDir, "capgo_downloads");
