@@ -2512,6 +2512,9 @@ import UIKit
         return !entries.contains(where: { $0.type == .symlink })
     }
 
+    /// Test-only override for the parallel unzip collision key, used to exercise the EEXIST serial fallback.
+    static var parallelZipTargetKeyOverride: ((String) -> String)?
+
     private struct ZipOpenFailure: Error {
         let code: Int32
     }
@@ -2563,7 +2566,8 @@ import UIKit
                 directories.insert(parentRel)
             }
             if entry.type == .file {
-                guard targets.insert(Self.fastCaseFolded(normalizedRel, knownASCII: isASCII)).inserted else { return nil }
+                let key = Self.parallelZipTargetKeyOverride?(normalizedRel) ?? Self.fastCaseFolded(normalizedRel, knownASCII: isASCII)
+                guard targets.insert(key).inserted else { return nil }
                 files.append((entry, URL(fileURLWithPath: rootPrefix + normalizedRel)))
             }
         }
@@ -2623,10 +2627,25 @@ import UIKit
             }
         }
         if let code = openErrorCode {
+            if code == EEXIST {
+                // The filesystem treats two entry names as one file even though their fold keys differ
+                // (case-folding tables vary across OS versions, e.g. `ß` vs `SS`). Discard the partial
+                // output and let the ordered serial path apply last-entry-wins semantics.
+                logger.warn("Parallel unzip hit a filesystem name collision, retrying serially")
+                try Self.removeDirectoryContents(root)
+                return false
+            }
             logger.error("Unzip failed: cannot create regular file (errno \(code))")
         }
         if let failure { throw failure }
         return true
+    }
+
+    private static func removeDirectoryContents(_ directory: URL) throws {
+        let fileManager = FileManager.default
+        for child in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: []) {
+            try fileManager.removeItem(at: child)
+        }
     }
 
     func saveDownloaded(sourceZip: URL, id: String, base: URL, notify: Bool, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
