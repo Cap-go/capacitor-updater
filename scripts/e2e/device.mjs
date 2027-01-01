@@ -209,7 +209,11 @@ export class IosDevice {
   }
 
   // A new process: its console (a pty, so Swift print is line buffered) feeds the log stream.
+  // simctl prints `<bundle id>: <pid>` once the process exists and exits when the app dies, so both
+  // launch and kill wait on that console process instead of polling the simulator.
   async launch() {
+    const started = new RegExp(`^${APP_ID.replaceAll('.', '\\.')}: \\d+`);
+    const before = this.logs.count(started);
     const child = this.logs.attach('xcrun', [
       'simctl',
       'launch',
@@ -218,22 +222,27 @@ export class IosDevice {
       this.udid,
       APP_ID,
     ]);
+    this.appConsole = child;
     await waitUntil(
       'the app process to start',
-      async () => child.exitCode === null && (await this.isRunning()),
+      async () => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error(`simctl launch exited early:\n${this.logs.lines.slice(-20).join('\n')}`);
+        }
+        return this.logs.count(started) > before;
+      },
       60_000,
-      100,
+      50,
     );
   }
 
-  async isRunning() {
-    const { stdout } = await this.simctl(['spawn', this.udid, 'launchctl', 'list'], { allowFailure: true });
-    return stdout.split('\n').some((line) => line.includes(`UIKitApplication:${APP_ID}`) && !/^-\s/.test(line));
-  }
-
   async kill() {
+    const child = this.appConsole;
     await this.simctl(['terminate', this.udid, APP_ID], { allowFailure: true });
-    await waitUntil('the app process to exit', async () => !(await this.isRunning()), 15_000, 100);
+    if (child) {
+      await waitUntil('the app process to exit', async () => child.exitCode !== null || child.signalCode !== null, 15_000, 50);
+    }
+    this.appConsole = null;
   }
 
   async background() {
