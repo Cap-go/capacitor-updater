@@ -6,6 +6,11 @@ inputs:
   java-version:
     description: Java version to install.
     default: '21'
+  cache-scope:
+    description: >-
+      Which Gradle home to restore: `plugin` (plugin build, unit tests and lint) or `example` (the example
+      app built against the packed plugin). Each scope is saved by one job on main.
+    default: example
 outputs:
   cache-key:
     description: Primary key of the Gradle dependency cache. Pass it to actions/cache/save.
@@ -25,7 +30,8 @@ runs:
     # hashes every *.gradle file in the workspace (node_modules included), so every lock or build change
     # made every job start cold. Restoring by prefix reuses the newest main entry and only fetches the delta.
     # Robolectric keeps the android-all jars it downloads at test time in ~/.m2.
-    # Only build_android saves it, on main, so pull requests no longer fill the repository cache.
+    # build_android saves the `plugin` scope and verify_packed_android the `example` scope, both only on main,
+    # so pull requests no longer fill the repository cache. The v1 prefix (one entry for both) is a warm start.
     - name: Restore Gradle dependency cache
       id: gradle_cache
       uses: actions/cache/restore@v6
@@ -36,8 +42,10 @@ runs:
           !~/.gradle/caches/modules-2/gc.properties
           ~/.gradle/wrapper/dists
           ~/.m2/repository/org/robolectric
-        key: ${{ runner.os }}-gradle-deps-v1-${{ hashFiles('android/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'example-app/android/*.gradle', 'example-app/android/app/*.gradle', 'example-app/android/gradle/wrapper/gradle-wrapper.properties', 'bun.lock', 'example-app/bun.lock') }}
+        # The plugin scope only hashes the plugin's Gradle inputs, so example app changes do not rotate it.
+        key: ${{ runner.os }}-gradle-deps-v2-${{ inputs.cache-scope }}-${{ inputs.cache-scope == 'plugin' && hashFiles('android/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'bun.lock') || hashFiles('android/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'example-app/android/*.gradle', 'example-app/android/app/*.gradle', 'example-app/android/gradle/wrapper/gradle-wrapper.properties', 'bun.lock', 'example-app/bun.lock') }}
         restore-keys: |
+          ${{ runner.os }}-gradle-deps-v2-${{ inputs.cache-scope }}-
           ${{ runner.os }}-gradle-deps-v1-
     - name: Route Maven Central through the Google mirror
       shell: bash
