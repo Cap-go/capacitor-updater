@@ -1182,31 +1182,43 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testManifestPermanentErrorOfOneFileEndsTheProbeOfAnother() throws {
+        final class FailureLogger: Logger {
+            let recorded = DispatchSemaphore(value: 0)
+
+            override func error(_ message: String) {
+                // The worker logs the failed file after publishing its failure and cancelling siblings.
+                if message.contains("file-1.js") { recorded.signal() }
+            }
+
+            deinit {
+                // No owned resources to release.
+            }
+        }
+
         try withOutageUpdater(files: 2) { updater, download in
             let started = DispatchSemaphore(value: 0)
             let probing = DispatchSemaphore(value: 0)
-            var isFirstProbePause = true
-            updater.onPause = { [weak updater] seconds in
-                guard let updater else { return }
-                // Past the two quick waits: the file probes the outage.
-                if updater.now > 1 {
-                    if isFirstProbePause {
-                        isFirstProbePause = false
-                        // On a busy machine the queue can start the second file late.
-                        XCTAssertEqual(started.wait(timeout: .now() + 10), .success)
-                        probing.signal()
-                    }
-                    Thread.sleep(forTimeInterval: seconds)
-                }
+            let logger = FailureLogger(withTag: "manifest-failure", options: Logger.Options(level: .silent))
+            updater.setLogger(logger)
+            var waitingForFailure = true
+            updater.onPause = { [weak updater] _ in
+                guard let updater, updater.now > 1, waitingForFailure else { return }
+                waitingForFailure = false
+                probing.signal()
+                XCTAssertEqual(logger.recorded.wait(timeout: .now() + 10), .success)
             }
-            updater.status = { file, _ in
-                guard file == "file-1.js" else { return nil }
-                started.signal()
-                XCTAssertEqual(probing.wait(timeout: .now() + 10), .success)
-                return 404
+            updater.status = { file, now in
+                if file == "file-1.js" {
+                    started.signal()
+                    XCTAssertEqual(probing.wait(timeout: .now() + 10), .success)
+                    return 404
+                }
+                // Admit the sibling before the first drop. A probe would block any new requests.
+                if now == 0 { XCTAssertEqual(started.wait(timeout: .now() + 10), .success) }
+                return nil
             }
             XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 404) }
-            XCTAssertLessThanOrEqual(updater.requests, 1 + ManifestRetries.quickAttempts + 1)
+            XCTAssertEqual(updater.requests, 1 + ManifestRetries.quickAttempts)
         }
     }
 
