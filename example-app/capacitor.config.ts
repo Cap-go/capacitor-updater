@@ -12,6 +12,11 @@ const appReadyTimeout =
   Number.isFinite(parsedAppReadyTimeout) && parsedAppReadyTimeout >= 1000
     ? parsedAppReadyTimeout
     : 20000;
+const parsedAutoSplashscreenTimeout = Number.parseInt(process.env.CAPGO_AUTO_SPLASHSCREEN_TIMEOUT ?? '', 10);
+const autoSplashscreenTimeout =
+  Number.isFinite(parsedAutoSplashscreenTimeout) && parsedAutoSplashscreenTimeout >= 0
+    ? parsedAutoSplashscreenTimeout
+    : undefined;
 
 function isLocalHttpUrl(value: string | undefined): boolean {
   if (!value) return false;
@@ -62,6 +67,8 @@ const config: CapacitorConfig = {
       allowModifyAppId: readBooleanEnv('CAPGO_ALLOW_MODIFY_APP_ID', true),
       allowManualBundleError: readBooleanEnv('CAPGO_ALLOW_MANUAL_BUNDLE_ERROR', true),
       allowSetDefaultChannel: readBooleanEnv('CAPGO_ALLOW_SET_DEFAULT_CHANNEL', true),
+      shakeMenu: readBooleanEnv('CAPGO_SHAKE_MENU', true),
+      allowShakeChannelSelector: readBooleanEnv('CAPGO_ALLOW_SHAKE_CHANNEL_SELECTOR', true),
       persistCustomId: readBooleanEnv('CAPGO_PERSIST_CUSTOM_ID', true),
       persistModifyUrl: readBooleanEnv('CAPGO_PERSIST_MODIFY_URL', true),
       updateUrl: process.env.CAPGO_UPDATE_URL,
@@ -69,6 +76,7 @@ const config: CapacitorConfig = {
       channelUrl: process.env.CAPGO_CHANNEL_URL,
       appReadyTimeout,
       autoSplashscreen: usesDirectUpdate,
+      autoSplashscreenTimeout,
     },
   },
 };

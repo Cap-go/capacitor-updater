@@ -231,7 +231,7 @@ install_apk() {
   local apk_path="$1"
 
   adb_cmd shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
-  adb_cmd install -r "$apk_path" >/dev/null
+  adb_cmd install -r -g "$apk_path" >/dev/null
   return $?
 }
 

@@ -45,4 +45,7 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 17 (targetSdk 37) blocks LAN hosts without this. The e2e scripts install with
+         `adb install -g` so a LAN CAPGO_MAESTRO_DEVICE_BASE_URL works; adb reverse loopback does not need it. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 </manifest>

@@ -7,9 +7,17 @@ import XCTest
 /// fixture files there directly.
 private final class TestableCapgoUpdater: CapgoUpdater {
     var builtinFolderOverride = FileManager.default.temporaryDirectory.appendingPathComponent("populate-delta-cache-builtin-\(UUID().uuidString)")
+    var bundleDirectoryOverride: URL?
 
     override func builtinFolderURL() -> URL {
         builtinFolderOverride
+    }
+
+    override func getBundleDirectory(id: String) throws -> URL {
+        if let bundleDirectoryOverride {
+            return bundleDirectoryOverride
+        }
+        return try super.getBundleDirectory(id: id)
     }
 }
 
@@ -99,7 +107,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
         // CryptoCipher's logger is shared/static with no getter to snapshot the prior
         // value, so restore a normal (non-silent) default rather than leaving other
         // test suites silenced by this one.
-        CryptoCipher.setLogger(Logger(withTag: "TestLogger"))
+        CryptoCipher.setLogger(Logger.quietForTests())
         super.tearDown()
     }
 
@@ -232,6 +240,71 @@ final class PopulateDeltaCacheTests: XCTestCase {
         implementation.populateDeltaCache(for: bundleId)
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: realCacheFile.path))
+    }
+
+    func testCachedZipSkipsBuiltinHashTable() throws {
+        let file = try write("cached \(bundleId!)", named: "cached.js", in: bundleDir)
+        let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: file), name: "cached.js")
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: file, to: cached)
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 0)
+        XCTAssertEqual(try Data(contentsOf: cached), try Data(contentsOf: file))
+    }
+
+    func testZipWithCachedIndexAndNewAssetsSkipsBuiltinTable() throws {
+        let index = try write("cached \(bundleId!)", named: "index.html", in: bundleDir)
+        try write("older", named: "index.html", in: builtinFolder)
+        let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: index), name: "index.html")
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: index, to: cached)
+
+        let fresh = try write("new \(bundleId!)", named: "app.js", in: bundleDir)
+        let hash = CryptoCipher.calcChecksum(filePath: fresh)
+        let added = expectedCacheFile(hash: hash, name: "app.js")
+        // A stale legacy entry must not make a missing builtin reusable.
+        let table = ["files": ["app.js": hash]]
+        try JSONSerialization.data(withJSONObject: table).write(to: builtinFolder.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 0)
+        XCTAssertEqual(try Data(contentsOf: added), try Data(contentsOf: fresh))
+        XCTAssertEqual(try Data(contentsOf: cached), try Data(contentsOf: index))
+    }
+
+    func testZipChecksSymlinkedBuiltinBeforeCaching() throws {
+        let file = try write("shared \(bundleId!)", named: "app.js", in: bundleDir)
+        let target = try write("shared \(bundleId!)", named: "target.js", in: builtinFolder)
+        let link = builtinFolder.appendingPathComponent("app.js")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: file), name: "app.js")
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cached.path))
+    }
+
+    func testPartiallyCachedZipStillChecksBuiltinAndCachesNewFiles() throws {
+        let hit = try write("hit \(bundleId!)", named: "hit.js", in: bundleDir)
+        let cached = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: hit), name: "hit.js")
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: hit, to: cached)
+        let shared = try write("shared \(bundleId!)", named: "shared.js", in: bundleDir)
+        try write("shared \(bundleId!)", named: "shared.js", in: builtinFolder)
+        let builtin = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: shared), name: "shared.js")
+        let fresh = try write("new \(bundleId!)", named: "new.js", in: bundleDir)
+        let added = expectedCacheFile(hash: CryptoCipher.calcChecksum(filePath: fresh), name: "new.js")
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: builtin.path))
+        XCTAssertEqual(try Data(contentsOf: added), try Data(contentsOf: fresh))
+        XCTAssertEqual(try Data(contentsOf: cached), try Data(contentsOf: hit))
     }
 
     // MARK: - populateDeltaCache: (b) skip caching builtin-origin files
@@ -415,6 +488,43 @@ extension PopulateDeltaCacheTests {
 
         XCTAssertEqual(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").count, 1)
     }
+
+    func testPopulateDeltaCacheResolvesSymlinkedBundleDirectory() throws {
+        // Simulate physical iOS /var -> /private/var symlink mismatch where a parent directory
+        // is a symlink with a different path prefix length than FileManager.enumerator's URLs.
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("symlink-delta-\(UUID().uuidString)")
+        let realParent = tempRoot.appendingPathComponent("real/nested/storage")
+        let realBundle = realParent.appendingPathComponent("bundle")
+        let shortLink = tempRoot.appendingPathComponent("s")
+        try FileManager.default.createDirectory(at: realBundle, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: shortLink, withDestinationURL: realParent)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fileURL = try write("symlinked bundle content \(bundleId!)", named: "app.js", in: realBundle.appendingPathComponent("assets"))
+        let realHash = CryptoCipher.calcChecksum(filePath: fileURL)
+        let manifestHash = "symlink-reused-\(realHash)"
+        let manifest = [
+            ManifestEntry(file_name: "assets/app.js", file_hash: manifestHash, download_url: nil)
+        ]
+        let manifestCacheFile = expectedCacheFile(hash: manifestHash, name: "app.js")
+        let realCacheFile = expectedCacheFile(hash: realHash, name: "app.js")
+
+        implementation.bundleDirectoryOverride = shortLink.appendingPathComponent("bundle")
+        defer { implementation.bundleDirectoryOverride = nil }
+        implementation.populateDeltaCache(for: bundleId, manifest: manifest, sessionKey: "")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manifestCacheFile.path), "symlinked bundle dir must match manifest hash")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: realCacheFile.path), "must not fall back to re-hashing")
+    }
+
+    func testDownloadManifestRejectsEmptyManifest() {
+        implementation.setLogger(Logger(withTag: "PopulateDeltaCacheTests", options: Logger.Options(level: .silent)))
+        XCTAssertThrowsError(try implementation.downloadManifest(manifest: [], version: "1.0.0", sessionKey: "")) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, "ManifestDownloadError")
+            XCTAssertEqual(nsError.code, 4)
+        }
+    }
 }
 
 final class IoBufferSizeTests: XCTestCase {
@@ -502,6 +612,53 @@ final class StreamDecodeTests: XCTestCase {
         XCTAssertTrue(unsafe.lastPathComponent.hasPrefix("partial_"))
         XCTAssertTrue(unsafe.standardizedFileURL.path.hasPrefix(cache.standardizedFileURL.path + "/"))
         XCTAssertFalse(unsafe.lastPathComponent.contains(".."))
+    }
+
+    func testMissingCacheMoveRetriesAfterSiblingRestoresDirectory() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let cache = root.appendingPathComponent("cache")
+        let source = root.appendingPathComponent("download")
+        let destination = cache.appendingPathComponent("partial.tmp")
+        let payload = Data("complete".utf8)
+        try payload.write(to: source)
+        var attempts = 0
+        try CapgoUpdater.moveDownload(to: destination, cacheFolder: cache) {
+            attempts += 1
+            do {
+                try manager.moveItem(at: source, to: destination)
+            } catch {
+                // A sibling repairs the missing parent before this worker handles its error.
+                try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+                throw error
+            }
+        }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+    }
+
+    func testCacheMoveRetriesOnlyMissingCachePathsAndOnlyOnce() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = root.appendingPathComponent("cache")
+        let destination = cache.appendingPathComponent("partial.tmp")
+        let cases: [(URL, CocoaError.Code, Int)] = [
+            (root.appendingPathComponent("other.tmp"), .fileNoSuchFile, 1),
+            (destination, .fileWriteNoPermission, 1),
+            (destination, .fileNoSuchFile, 2)
+        ]
+        for (path, code, expectedAttempts) in cases {
+            var attempts = 0
+            XCTAssertThrowsError(try CapgoUpdater.moveDownload(to: path, cacheFolder: cache) {
+                attempts += 1
+                throw CocoaError(code)
+            }) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, code)
+            }
+            XCTAssertEqual(attempts, expectedAttempts)
+        }
     }
 
     func testStoreDownloadedFileReplacesOn200AndAppendsOn206() throws {

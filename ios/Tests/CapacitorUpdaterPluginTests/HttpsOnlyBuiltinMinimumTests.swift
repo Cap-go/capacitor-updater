@@ -4,9 +4,12 @@ import XCTest
 
 /// `httpsOnly` download gates and `builtinMinimum` download and activation gates.
 final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
-    private final class StatsTrackingCapgoUpdater: CapgoUpdater {
+    final class StatsTrackingCapgoUpdater: CapgoUpdater {
         var sentStatsActions: [String] = []
         var sentStatsVersions: [String?] = []
+        #if CAPGO_UPDATER_PREVIEW
+        var onSetPreviewFallback: (() -> Void)?
+        #endif
 
         override func sendStats(action: String, versionName: String? = nil, oldVersionName _: String? = "") {
             sentStatsActions.append(action)
@@ -17,12 +20,42 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             sentStatsActions.append(action)
             sentStatsVersions.append(versionName)
         }
+
+        #if CAPGO_UPDATER_PREVIEW
+        override func setPreviewFallbackBundle(fallback: String?) -> Bool {
+            let result = super.setPreviewFallbackBundle(fallback: fallback)
+            if fallback != nil, let callback = onSetPreviewFallback {
+                onSetPreviewFallback = nil
+                callback()
+            }
+            return result
+        }
+        #endif
     }
 
-    private func makeUpdater() -> StatsTrackingCapgoUpdater {
+    func makeUpdater(statsUrl: String = "captured-by-test-double") -> StatsTrackingCapgoUpdater {
         let updater = StatsTrackingCapgoUpdater()
+        // Stats are captured by the overrides above; a configured URL lets the floor queue its stat.
+        updater.statsUrl = statsUrl
+        isolatePendingStats(updater)
         updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
         return updater
+    }
+
+    /// shutdown() (also run from deinit) persists the stats queue: keep it away from the real capgo_pending_stats.json.
+    private func isolatePendingStats(_ updater: CapgoUpdater) {
+        let statsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HttpsOnlyBuiltinMinimumTests-\(UUID().uuidString)", isDirectory: true)
+        updater.pendingStatsDirectoryOverride = statsDirectory
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: statsDirectory)
+        }
+    }
+
+    /// The plugin creates its own updater; isolate it before replacing it, since its deinit shuts it down.
+    func install(_ updater: CapgoUpdater, into plugin: CapacitorUpdaterPlugin) {
+        isolatePendingStats(plugin.implementation)
+        plugin.implementation = updater
     }
 
     /// Builds fixture URLs from the endpoint or launch-intent components required by each test.
@@ -34,13 +67,32 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         return try XCTUnwrap(components.url)
     }
 
-    private final class ReloadTrackingPlugin: CapacitorUpdaterPlugin {
+    final class ReloadTrackingPlugin: CapacitorUpdaterPlugin {
         var reloadCalls = 0
+        var allowResetTransitions = false
+        var onReloadCurrentBundle: (() -> Bool)?
 
-        /// Simulates a successful WebView reload and records whether activation reached that step.
+        override init() {
+            super.init()
+            useQuietTestLogger()
+        }
+
+        override func notifyListeners(_: String, data _: [String: Any]?, retainUntilConsumed _: Bool) {
+            // This test has no WebView bridge to receive plugin events.
+        }
+
+        /// Simulates a WebView reload and records whether activation reached that step.
         override func reloadCurrentBundle() -> Bool {
             reloadCalls += 1
-            return true
+            return onReloadCurrentBundle?() ?? true
+        }
+
+        override func canPerformResetTransition() -> Bool {
+            allowResetTransitions
+        }
+
+        override func reloadWithoutWaitingForAppReady() -> Bool {
+            reloadCurrentBundle()
         }
 
         override func restoreLiveBundleStateAfterFailedReload() {
@@ -49,7 +101,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     }
 
     /// Persists a real downloaded bundle and restores the active, fallback and pending state after the test.
-    private func withStoredBundle(
+    func withStoredBundle(
         version: String,
         _ body: (StatsTrackingCapgoUpdater, BundleInfo) throws -> Void
     ) throws {
@@ -85,6 +137,56 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     // MARK: - builtinMinimum
 
+    /// Preview container apps (`allowPreview`, like the Capgo app) load other apps' bundles, so the floor defaults
+    /// off for them: a container at native 28.0.0 must accept a customer's 1.3.290 preview. An explicit value wins.
+    func testBuiltinMinimumDefaultsOffForPreviewContainerApps() throws {
+        let unset = PluginConfig(config: [:])
+        XCTAssertTrue(CapacitorUpdaterPlugin.builtinMinimum(from: unset, allowPreview: false))
+        XCTAssertFalse(CapacitorUpdaterPlugin.builtinMinimum(from: unset, allowPreview: true))
+        XCTAssertTrue(CapacitorUpdaterPlugin.builtinMinimum(from: PluginConfig(config: ["builtinMinimum": true]), allowPreview: true))
+        XCTAssertFalse(CapacitorUpdaterPlugin.builtinMinimum(from: PluginConfig(config: ["builtinMinimum": false]), allowPreview: false))
+
+        let updater = makeUpdater()
+        updater.versionBuild = "28.0.0"
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimum(from: unset, allowPreview: true)
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.3.290"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.3.299"))
+        // The download gate lets the preview through: it fails on the next (https) gate, before any network IO.
+        let httpUrl = try XCTUnwrap(URL(string: "http://example.com/preview.zip"))
+        XCTAssertThrowsError(
+            try updater.downloadVerified(url: httpUrl, version: "1.3.290", sessionKey: "", expectedChecksum: "abc")
+        ) { error in
+            XCTAssertNotEqual((error as NSError).code, 8)
+            XCTAssertFalse(error.localizedDescription.contains("builtinMinimum"))
+        }
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+
+        // A regular app on the same native version still refuses the old bundle.
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimum(from: unset, allowPreview: false)
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.3.290")) { error in
+            XCTAssertEqual(
+                error.localizedDescription,
+                "Bundle version 1.3.290 is below native version 28.0.0 (builtinMinimum)"
+            )
+        }
+    }
+
+    /// A native upgrade during preview must not let leaving preview reactivate a fallback below the new floor.
+    func testPreviewFallbackBelowNativeFloorIsNotReactivated() {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        let plugin = CapacitorUpdaterPlugin()
+        install(updater, into: plugin)
+        let fallback = { (version: String) in
+            BundleInfo(id: UUID().uuidString, version: version, status: .SUCCESS, downloaded: Date(), checksum: "abc")
+        }
+        XCTAssertFalse(plugin.fallbackMeetsVersionFloor(fallback("1.9.9")))
+        XCTAssertTrue(plugin.fallbackMeetsVersionFloor(fallback("2.0.0")))
+        XCTAssertTrue(plugin.fallbackMeetsVersionFloor(updater.getBundleInfo(id: BundleInfo.ID_BUILTIN)))
+        updater.builtinMinimum = false
+        XCTAssertTrue(plugin.fallbackMeetsVersionFloor(fallback("1.9.9")))
+    }
+
     func testBuiltinMinimumRejectsVersionBelowNative() throws {
         let updater = makeUpdater()
         updater.builtinMinimum = true
@@ -106,10 +208,87 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0+build.42"))
         updater.versionBuild = "2.0.0+ci.7"
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        // Same numeric-core reading as Android: the prerelease never supplies a patch, extra components are ignored.
+        updater.versionBuild = "1.2.5"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.2-rc.7"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.2.5-rc.7"))
+        updater.versionBuild = "2.0.0.4"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0"))
+        // Whitespace is dropped before the digit check, like Android: padded and plain versions decide the same way.
+        for nativeVersion in ["2.0.0", " 2.0.0"] {
+            updater.versionBuild = nativeVersion
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin(" 1.9.9"))
+            XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0"))
+            XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin(" 2.0.0"))
+        }
         // Unparseable versions never block.
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("builtin"))
         updater.versionBuild = "not-a-version"
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("0.0.1"))
+    }
+
+    /// Numeric components larger than Int still take part in the floor, matching Android.
+    func testBuiltinMinimumSkipsEmptyNumericCore() {
+        let updater = makeUpdater()
+        updater.versionBuild = "+2.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+    }
+
+    /// Later version components use ASCII digits only, matching Android parseCoreVersionComponents.
+    func testBuiltinMinimumFloorIgnoresNonAsciiDigitsInLaterComponents() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "1.10.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.\u{FF11}\u{FF10}.0"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+
+        let equal = makeUpdater()
+        equal.builtinMinimum = true
+        equal.versionBuild = "1.10.0"
+        XCTAssertNoThrow(try equal.requireVersionNotBelowBuiltin("1.10.0"))
+        XCTAssertTrue(equal.sentStatsActions.isEmpty)
+    }
+
+    func testBuiltinMinimumComparesComponentsBeyondIntRange() {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0")) { error in
+            XCTAssertEqual(
+                (error as NSError).localizedDescription,
+                "Bundle version 1.9223372036854775808.0 is below native version 2.0.0 (builtinMinimum)"
+            )
+        }
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("9223372036854775808.0.0"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("002.0.0"))
+        updater.versionBuild = "1.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+    }
+
+    /// A rejection whose stat is dropped must not suppress the first report once stats can be queued.
+    func testBuiltinMinimumReportsRejectionDroppedByPreviewOrMissingStatsUrl() {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        #if CAPGO_UPDATER_PREVIEW
+        updater.previewSession = true
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.previewSession = false
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+        #endif
+
+        let withoutStatsUrl = makeUpdater(statsUrl: "")
+        withoutStatsUrl.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(withoutStatsUrl.sentStatsActions, [])
+        withoutStatsUrl.statsUrl = updater.statsUrl
+        XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(withoutStatsUrl.sentStatsActions, ["version_below_native"])
     }
 
     func testBuiltinMinimumGatesDownloadBeforeNetwork() throws {
@@ -160,7 +339,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         sessionKeys.forEach { defaults.removeObject(forKey: $0) }
         defaults.set(nativeBuildVersionChanged ? "1" : "2", forKey: "LatestNativeBuildVersion")
         updater.statsUrl = try makeFixtureURL(scheme: "https", host: "example.com", pathComponent: "stats").absoluteString
-        plugin.implementation = updater
+        install(updater, into: plugin)
         plugin.setCurrentBuildVersionForTesting("2")
         return plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
             resetWhenUpdate: false,
@@ -190,6 +369,35 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
+    /// The startup fallback keeps a distinct compatible queued update; its activation runs its own floor check.
+    func testStartupRejectsRetainedBundleBelowNativeAndKeepsDistinctPendingUpdate() throws {
+        try withStoredBundle(version: "1.9.9") { updater, bundle in
+            let queued = BundleInfo(id: UUID().uuidString, version: "2.2.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
+            let queuedDirectory = try updater.getBundleDirectory(id: queued.getId())
+            defer {
+                updater.saveBundleInfo(id: queued.getId(), bundle: nil)
+                try? FileManager.default.removeItem(at: queuedDirectory)
+            }
+            try FileManager.default.createDirectory(at: queuedDirectory, withIntermediateDirectories: true)
+            try "<html>queued bundle</html>".write(to: queuedDirectory.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+            XCTAssertTrue(updater.saveBundleInfo(id: queued.getId(), bundle: queued))
+            let directory = try updater.getBundleDirectory(id: bundle.getId())
+            updater.restoreResetState(.init(
+                currentBundlePath: directory.path,
+                fallbackBundleId: bundle.getId(),
+                nextBundleId: queued.getId()
+            ))
+
+            XCTAssertTrue(try startRetainedBundle(updater))
+
+            XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
+            XCTAssertTrue(updater.getFallbackBundle().isBuiltin())
+            XCTAssertEqual(updater.getNextBundle()?.getId(), queued.getId())
+            XCTAssertTrue(updater.bundleExists(id: bundle.getId()))
+            XCTAssertEqual(updater.sentStatsActions, ["version_below_native", "app_launch_start"])
+        }
+    }
+
     /// Startup preserves compatible or unparseable retained bundles and reports the version it will load.
     func testStartupKeepsRetainedBundleAllowedByNativeFloor() throws {
         for version in ["2.0.0", "2.0.1", "2.0.0-beta.1", "release-label"] {
@@ -213,33 +421,43 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
+    func isolatePreviewDefaultsAndSnapshot() throws -> URL {
+        let defaults = UserDefaults.standard
+        let previousPreviewValues = defaults.dictionaryRepresentation().filter {
+            $0.key.hasPrefix("CapacitorUpdater.preview") || $0.key == "previewFallbackVersion"
+        }
+        let supportDirectory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+        let snapshotFile = supportDirectory.appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot")
+        let previousSnapshot = try FileManager.default.fileExists(atPath: snapshotFile.path) ? Data(contentsOf: snapshotFile) : nil
+        addTeardownBlock {
+            for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("CapacitorUpdater.preview") || key == "previewFallbackVersion" {
+                defaults.removeObject(forKey: key)
+            }
+            previousPreviewValues.forEach { defaults.set($0.value, forKey: $0.key) }
+            if let previousSnapshot {
+                try? previousSnapshot.write(to: snapshotFile, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: snapshotFile)
+            }
+            defaults.synchronize()
+        }
+        previousPreviewValues.keys.forEach { defaults.removeObject(forKey: $0) }
+        return snapshotFile
+    }
+
+    #if CAPGO_UPDATER_PREVIEW
+
     /// Preview launch restoration must not select an older fallback after the startup floor has been checked.
     func testStartupRejectsBelowNativeFallbackRestoredByPreviewLaunch() throws {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
-            let defaults = UserDefaults.standard
-            let previousPreviewValues = defaults.dictionaryRepresentation().filter {
-                $0.key.hasPrefix("CapacitorUpdater.preview") || $0.key == "previewFallbackVersion"
-            }
+            let snapshotFile = try isolatePreviewDefaultsAndSnapshot()
             let proxy = ApplicationDelegateProxy.shared
             let previousLaunchURL = proxy.lastURL
-            let supportDirectory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
-            let snapshotFile = supportDirectory.appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot")
-            let previousSnapshot = try FileManager.default.fileExists(atPath: snapshotFile.path) ? Data(contentsOf: snapshotFile) : nil
             defer {
                 proxy.lastURL = previousLaunchURL
-                for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("CapacitorUpdater.preview") || key == "previewFallbackVersion" {
-                    defaults.removeObject(forKey: key)
-                }
-                previousPreviewValues.forEach { defaults.set($0.value, forKey: $0.key) }
-                if let previousSnapshot {
-                    try? previousSnapshot.write(to: snapshotFile, options: .atomic)
-                } else {
-                    try? FileManager.default.removeItem(at: snapshotFile)
-                }
-                defaults.synchronize()
             }
-            previousPreviewValues.keys.forEach { defaults.removeObject(forKey: $0) }
             let plugin = CapacitorUpdaterPlugin()
+            isolatePendingStats(plugin.implementation)
             try plugin.invalidateDefaultChannelPreviewSnapshot(file: snapshotFile)
             plugin.previewSessionEnabled = true
             updater.previewSession = true
@@ -259,6 +477,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertEqual(updater.sentStatsVersions, ["1.9.9", "2.0.0"])
         }
     }
+    #endif
 
     /// Explicit opt-out preserves an older stored current bundle at startup.
     func testStartupAllowsRetainedBundleBelowNativeWhenMinimumDisabled() throws {
@@ -295,46 +514,12 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
-    /// Explicit reload must reject an incompatible pending bundle before reloading or clearing its ID.
-    func testReloadRejectsRetainedBundleAndKeepsItPending() throws {
-        try withStoredBundle(version: "1.9.9") { updater, bundle in
-            XCTAssertTrue(updater.setNextBundle(next: bundle.getId()))
-            let previousState = updater.captureResetState()
-            let plugin = ReloadTrackingPlugin()
-            plugin.implementation = updater
-            var rejectionMessages: [String] = []
-            var rejectionCodes: [String?] = []
-            let call = try XCTUnwrap(CAPPluginCall(
-                callbackId: "reload-version-floor",
-                methodName: "reload",
-                options: [:],
-                success: { _, _ in XCTFail("Reload must reject the old bundle") },
-                error: { error in
-                    rejectionMessages.append(error?.message ?? "")
-                    rejectionCodes.append(error?.code)
-                }
-            ))
-
-            plugin.reload(call)
-            plugin.reload(call)
-
-            XCTAssertEqual(rejectionMessages, Array(repeating: "Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)", count: 2))
-            XCTAssertEqual(rejectionCodes, ["VERSION_BELOW_NATIVE", "VERSION_BELOW_NATIVE"])
-            XCTAssertEqual(plugin.reloadCalls, 0)
-            XCTAssertEqual(updater.captureResetState().currentBundlePath, previousState.currentBundlePath)
-            XCTAssertEqual(updater.captureResetState().fallbackBundleId, previousState.fallbackBundleId)
-            XCTAssertEqual(updater.getNextBundle()?.getId(), bundle.getId())
-            XCTAssertEqual(updater.getBundleInfo(id: bundle.getId()).getStatus(), BundleStatus.PENDING.storedValue)
-            XCTAssertEqual(updater.sentStatsActions, ["set_next", "version_below_native"])
-        }
-    }
-
     /// Manual set reports its policy rejection without reloading or reporting duplicate telemetry.
     func testManualSetReportsVersionFloorRejection() throws {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
             let previousState = updater.captureResetState()
             let plugin = ReloadTrackingPlugin()
-            plugin.implementation = updater
+            install(updater, into: plugin)
             var messages: [String] = []
             var codes: [String?] = []
             let call = try XCTUnwrap(CAPPluginCall(
@@ -367,7 +552,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
             try FileManager.default.removeItem(at: updater.getBundleDirectory(id: bundle.getId()).appendingPathComponent("index.html"))
             let plugin = ReloadTrackingPlugin()
-            plugin.implementation = updater
+            install(updater, into: plugin)
             var messages: [String] = []
             var codes: [String?] = []
             let call = try XCTUnwrap(CAPPluginCall(

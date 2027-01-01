@@ -5,6 +5,7 @@
  */
 
 import Foundation
+import zlib
 
 /// Parses the ZIP end of central directory (including ZIP64) and the central directory entries.
 /// Every offset and length is bounds-checked; malformed input throws `ZipError`.
@@ -34,10 +35,25 @@ enum ZipCentralDirectory {
         var end: UInt64
     }
 
-    static func readEntries(handle: FileHandle, fileSize: UInt64) throws -> [ZipEntry] {
+    static func readEntries(
+        handle: FileHandle,
+        fileSize: UInt64,
+        maxEntries: Int? = nil,
+        maxCentralDirectoryBytes: UInt64? = nil
+    ) throws -> [ZipEntry] {
         let location = try locateCentralDirectory(handle: handle, fileSize: fileSize)
         guard location.offset <= location.end, location.size <= location.end - location.offset else {
             throw ZipError.invalidCentralDirectory
+        }
+        if let maxEntries {
+            guard maxEntries >= 0, location.totalEntries <= UInt64(maxEntries) else {
+                throw ZipError.tooManyEntries(location.totalEntries)
+            }
+        }
+        if let maxCentralDirectoryBytes {
+            guard location.size <= maxCentralDirectoryBytes else {
+                throw ZipError.centralDirectoryTooLarge(location.size)
+            }
         }
         // Every central directory entry takes at least 46 bytes, which bounds the entry count.
         guard location.totalEntries <= location.size / UInt64(entryMinimumSize), location.size <= UInt64(Int.max) else {
@@ -49,6 +65,9 @@ enum ZipCentralDirectory {
         entries.reserveCapacity(Int(location.totalEntries))
         var cursor = 0
         for _ in 0..<location.totalEntries {
+            if let maxEntries, entries.count >= maxEntries {
+                throw ZipError.tooManyEntries(location.totalEntries)
+            }
             let (entry, next) = try parseEntry(data, at: cursor)
             entries.append(entry)
             cursor = next
@@ -150,15 +169,22 @@ enum ZipCentralDirectory {
         }
 
         // Same path decoding as ZIPFoundation: UTF-8 when general purpose bit 11 is set, CP437 otherwise.
-        let nameData = data.subdata(in: (data.startIndex + nameStart)..<(data.startIndex + extraStart))
+        let nameData = data[(data.startIndex + nameStart)..<(data.startIndex + extraStart)]
         let encoding: String.Encoding = flags & (1 << 11) != 0 ? .utf8 : codePage437
-        let path = String(data: nameData, encoding: encoding) ?? ""
+        let path = nameData.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> String in
+            // Printable ASCII is identical in CP437 and UTF-8. Bound the extra scan for long legacy names.
+            if encoding == codePage437, bytes.count <= 128, bytes.allSatisfy({ (32...126).contains($0) }) {
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            return String(data: nameData, encoding: encoding) ?? ""
+        }
 
         let entry = ZipEntry(
             path: path,
             type: entryType(path: path, versionMadeBy: versionMadeBy, externalAttributes: externalAttributes),
             generalPurposeFlags: flags,
             compressionMethod: ZipBytes.uint16(data, offset + 10),
+            crc32: ZipBytes.uint32(data, offset + 16),
             compressedSize: sizes.compressed,
             uncompressedSize: sizes.uncompressed,
             localHeaderOffset: sizes.localHeaderOffset
@@ -240,16 +266,34 @@ enum ZipCentralDirectory {
 
 /// Little-endian readers and bounded file reads for ZIP structures.
 enum ZipBytes {
-    static func readChunk(handle: FileHandle, fileSize: UInt64, at offset: UInt64, count: Int) throws -> Data {
+    // Extraction workers share a descriptor, never a seek position.
+    static func readExactly(
+        handle: FileHandle, into buffer: UnsafeMutableRawPointer, at offset: UInt64,
+        count: Int, eofError: ZipError = .unreadableArchive
+    ) throws {
+        var done = 0
+        while done < count {
+            let read = Darwin.pread(handle.fileDescriptor, buffer.advanced(by: done), count - done, off_t(offset) + off_t(done))
+            if read < 0 && errno == EINTR { continue }
+            if read == 0 { throw eofError }
+            guard read > 0 else { throw ZipError.unreadableArchive }
+            done += read
+        }
+    }
+
+    static func readChunk(
+        handle: FileHandle, fileSize: UInt64, at offset: UInt64,
+        count: Int, eofError: ZipError = .unreadableArchive
+    ) throws -> Data {
         guard count >= 0, UInt64(count) <= fileSize, offset <= fileSize - UInt64(count) else {
             throw ZipError.invalidCentralDirectory
         }
         if count == 0 {
             return Data()
         }
-        try handle.seek(toOffset: offset)
-        guard let data = try handle.read(upToCount: count), data.count == count else {
-            throw ZipError.unreadableArchive
+        var data = Data(count: count)
+        try data.withUnsafeMutableBytes { bytes in
+            try readExactly(handle: handle, into: bytes.baseAddress!, at: offset, count: count, eofError: eofError)
         }
         return data
     }
@@ -276,5 +320,18 @@ enum ZipBytes {
             value |= UInt64(data[base + byteIndex]) << (8 * UInt64(byteIndex))
         }
         return value
+    }
+
+    static func updateCRC32(_ crc: UInt32, bytes: UnsafePointer<UInt8>, count: Int) -> UInt32 {
+        guard count > 0 else { return crc }
+        var running = uLong(crc)
+        var offset = 0
+        let maxChunk = Int(uInt.max)
+        while offset < count {
+            let chunk = min(count - offset, maxChunk)
+            running = zlib.crc32(running, bytes.advanced(by: offset), uInt(chunk))
+            offset += chunk
+        }
+        return UInt32(truncatingIfNeeded: running)
     }
 }

@@ -97,4 +97,44 @@ public class VersionTest {
         assertTrue(new Version(" 1 . 2 ").isEqual("1.2"));
         assertEquals(1234567890123456789L, new Version("12345678901234567890").getMajor());
     }
+
+    @Test
+    public void embeddedAsciiAndUnicodeWhitespaceDoesNotJoinDigits() {
+        String[] majorCases = { "1 2.0.0", "1\t2.0.0", "1\u20032.0.0", "1\u00A02.0.0", "1\u202F2.0.0", "1\u30002.0.0" };
+        for (String input : majorCases) {
+            Version v = new Version(input);
+            assertEquals(input, 1L, v.getMajor());
+            assertEquals(input, 0L, v.getMinor());
+            assertEquals(input, 0L, v.getPatch());
+            assertTrue(input, v.isEqual("1.0.0"));
+            assertTrue(input, v.isLowerThan("2.0.0"));
+        }
+
+        String[] minorCases = { "1.2 3.4", "1.2\u20033.4", "1.2\u00A03.4" };
+        for (String input : minorCases) {
+            Version v = new Version(input);
+            assertEquals(input, Arrays.asList(1L, 2L), v.getSubversionNumbers());
+            assertTrue(input, v.isEqual("1.2.0"));
+        }
+
+        // Mixed ASCII and Unicode decimal digits across whitespace must not join into 12.
+        Version mixed = new Version("1\u2003\uFF12.0.0");
+        assertEquals(1L, mixed.getMajor());
+        assertTrue(mixed.isEqual("1.0.0"));
+    }
+
+    @Test
+    public void leadingTrailingAndEmptyUnicodeWhitespace() {
+        String[] sameAs123 = { " 1.2.3 ", "\t1.2.3\n", "\u00A01.2.3\u2003" };
+        for (String input : sameAs123) {
+            assertTrue(input, new Version(input).isEqual("1.2.3"));
+        }
+        assertTrue(new Version("\u202F2.0.0\u3000").isEqual("2.0.0"));
+
+        for (String empty : new String[] { "   ", "\u2003\u00A0" }) {
+            Version v = new Version(empty);
+            assertEquals(empty, Collections.emptyList(), v.getSubversionNumbers());
+            assertTrue(empty, v.isEqual("0"));
+        }
+    }
 }

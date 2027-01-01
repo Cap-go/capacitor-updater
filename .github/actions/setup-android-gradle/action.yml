@@ -1,0 +1,46 @@
+name: Setup Android Gradle
+description: >-
+  Install Java 21, restore the shared Gradle dependency cache, and route Maven Central through a
+  mirror for CI builds only. The shipped plugin Gradle files are not changed.
+inputs:
+  java-version:
+    description: Java version to install.
+    default: '21'
+outputs:
+  cache-key:
+    description: Primary key of the Gradle dependency cache. Pass it to actions/cache/save.
+    value: ${{ steps.gradle_cache.outputs.cache-primary-key }}
+  cache-hit:
+    description: "'true' when the primary key matched exactly."
+    value: ${{ steps.gradle_cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Setup java
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'zulu'
+        java-version: ${{ inputs.java-version }}
+    # One shared cache for every Android job. setup-java `cache: gradle` only matches its exact key, which
+    # hashes every *.gradle file in the workspace (node_modules included), so every lock or build change
+    # made every job start cold. Restoring by prefix reuses the newest main entry and only fetches the delta.
+    # Robolectric keeps the android-all jars it downloads at test time in ~/.m2.
+    # Only build_android saves it, on main, so pull requests no longer fill the repository cache.
+    - name: Restore Gradle dependency cache
+      id: gradle_cache
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.gradle/caches/modules-2
+          !~/.gradle/caches/modules-2/*.lock
+          !~/.gradle/caches/modules-2/gc.properties
+          ~/.gradle/wrapper/dists
+          ~/.m2/repository/org/robolectric
+        key: ${{ runner.os }}-gradle-deps-v1-${{ hashFiles('android/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'example-app/android/*.gradle', 'example-app/android/app/*.gradle', 'example-app/android/gradle/wrapper/gradle-wrapper.properties', 'bun.lock', 'example-app/bun.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-gradle-deps-v1-
+    - name: Route Maven Central through the Google mirror
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.gradle/init.d"
+        cp "$GITHUB_ACTION_PATH/maven-central-mirror.init.gradle" "$HOME/.gradle/init.d/capgo-maven-central-mirror.gradle"

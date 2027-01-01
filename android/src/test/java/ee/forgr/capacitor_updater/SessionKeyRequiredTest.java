@@ -118,6 +118,16 @@ public class SessionKeyRequiredTest {
             }
             return null;
         }
+
+        @Override
+        public boolean canSet(final BundleInfo bundle) {
+            return bundle != null && bundle.isDownloaded();
+        }
+
+        @Override
+        boolean isBundleOnDisk(final String id) {
+            return "pending-id".equals(id);
+        }
     }
 
     private static final class ImmediateThreadCapacitorUpdaterPlugin extends CapacitorUpdaterPlugin {
@@ -213,6 +223,10 @@ public class SessionKeyRequiredTest {
         assertFalse(CryptoCipher.isValidSessionKey("abc:"));
         assertFalse(CryptoCipher.isValidSessionKey(":xyz"));
         assertFalse(CryptoCipher.isValidSessionKey("invalid-format"));
+        assertFalse(CryptoCipher.isValidSessionKey("abc:def:"));
+        assertFalse(CryptoCipher.isValidSessionKey("abc::def"));
+        assertTrue(CryptoCipher.isValidSessionKey(" : "));
+        assertTrue(CryptoCipher.isValidSessionKey("iv:\u0301"));
         assertTrue(CryptoCipher.isValidSessionKey("abc:def"));
     }
 

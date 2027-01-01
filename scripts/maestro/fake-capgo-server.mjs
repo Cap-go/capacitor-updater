@@ -79,6 +79,9 @@ function createScenarioDebugState() {
     lastChannelRequest: null,
     lastStatsRequest: null,
     lastUpdateRequest: null,
+    lastReadyVersion: null,
+    readyLaunchMs: 0,
+    latestLaunchMs: 0,
     requestCounts: {
       channel: 0,
       manifestFile: 0,
@@ -86,6 +89,13 @@ function createScenarioDebugState() {
       update: 0,
     },
     manifestFiles: [],
+    // Update responses that offered a release; the iOS startup flow retries only while every offer is
+    // matched by an update check that the device itself reports as unanswered (below).
+    releaseOffers: 0,
+    // update_check_error stats whose error says the device got no response (timeout_error, response_error).
+    // The server builds and counts an offer before the device reads it; on slow CI runners the device can
+    // still time out on that request, and then it never saw the release.
+    unansweredUpdateChecks: 0,
     statsActionCounts: {},
     statsActions: [],
     updateFaults: 0,
@@ -175,7 +185,40 @@ async function readJsonPayload(request) {
   }
 }
 
+// Every HTTP request gets an arrival number before its body is read. A reset or release-offer clear records the
+// latest arrival, and an update request counts an offer only if it arrived after that, so a request from an
+// earlier attempt that finishes late (or whose body arrives late) cannot count in the current attempt.
+let requestArrivalCounter = 0;
+const requestArrivals = new WeakMap();
+const releaseOfferClearedAt = new Map();
+const releaseOfferClearedAtMs = new Map();
+// Errors the plugins report on update_check_error when no response reached them.
+const unansweredUpdateCheckErrors = new Set(['timeout_error', 'response_error']);
+const maxReleaseOfferSettleMs = 30000;
+
+function startReleaseOfferGeneration(scenarioId) {
+  releaseOfferClearedAt.set(scenarioId, requestArrivalCounter);
+  releaseOfferClearedAtMs.set(scenarioId, Date.now());
+}
+
+/** A device-reported unanswered check counts only if the device recorded it after the last clear. */
+function isUnansweredUpdateCheckSinceClear(event, scenarioId) {
+  const timestamp = Number(event?.timestamp);
+  return (
+    event?.action === 'update_check_error' &&
+    unansweredUpdateCheckErrors.has(event.metadata?.error) &&
+    Number.isFinite(timestamp) &&
+    timestamp >= (releaseOfferClearedAtMs.get(scenarioId) ?? 0)
+  );
+}
+
+function arrivedAfterReleaseOfferClear(request, scenarioId) {
+  const arrival = requestArrivals.get(request) ?? requestArrivalCounter + 1;
+  return arrival > (releaseOfferClearedAt.get(scenarioId) ?? 0);
+}
+
 function resetScenarioDebugState(scenarioId) {
+  startReleaseOfferGeneration(scenarioId);
   scenarioDebugState.set(scenarioId, createScenarioDebugState());
 }
 
@@ -242,6 +285,17 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
       if (event?.action) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
+        if (action === 'app_launch_ready' && event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version) {
+          const launchMs = Number(event.metadata?.launch_started_at);
+          if (Number.isSafeInteger(launchMs) && launchMs > debugState.readyLaunchMs) {
+            debugState.lastReadyVersion = event.version_name;
+            debugState.readyLaunchMs = launchMs;
+          }
+        }
+        if (action === 'app_launch_start' || action === 'app_launch_ready') {
+          const started = Number(event.metadata?.launch_started_at);
+          if (Number.isSafeInteger(started)) debugState.latestLaunchMs = Math.max(debugState.latestLaunchMs, started);
+        }
         debugState.statsActions.push(action);
       }
     }
@@ -330,16 +384,65 @@ function handleControlFault(requestUrl) {
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
-function handleControlState(requestUrl) {
+// Starts a fresh retry window for the iOS startup guard without resetting the scenario or its faults.
+function handleControlClearReleaseOffers(requestUrl) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
     return scenario;
   }
 
+  startReleaseOfferGeneration(scenario.id);
+  const debugState = scenarioDebugState.get(scenario.id);
+  if (debugState) {
+    debugState.releaseOffers = 0;
+    debugState.unansweredUpdateChecks = 0;
+  }
+  return jsonResponse(getScenarioStatePayload(scenario));
+}
+
+async function handleControlState(requestUrl) {
+  const scenario = getScenarioFromRequest(requestUrl);
+
+  if (scenario instanceof Response) {
+    return scenario;
+  }
+
+  // Let a cold launch reach the updater before XCTest queries the new process.
+  const after = requestUrl.searchParams.get('afterLaunchMs');
+  if (after !== null) {
+    const deadline = Date.now() + 7000;
+    while ((scenarioDebugState.get(scenario.id)?.latestLaunchMs ?? 0) <= Number(after) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
+  // settleReleaseOffersMs waits (bounded) until the device has reported every counted offer as unanswered,
+  // because its update_check_error stats can arrive after the screen already shows the failed check.
+  const settleMs = Math.min(Math.max(Number(requestUrl.searchParams.get('settleReleaseOffersMs')) || 0, 0), maxReleaseOfferSettleMs);
+  const settleDeadline = Date.now() + settleMs;
+  const pendingOffers = () => {
+    const state = scenarioDebugState.get(scenario.id);
+    return state ? state.releaseOffers - state.unansweredUpdateChecks : 0;
+  };
+  while (pendingOffers() > 0 && Date.now() < settleDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
   const debugState = scenarioDebugState.get(scenario.id) ?? createScenarioDebugState();
 
+  if (requestUrl.searchParams.get('waitForAppliedBundle') === '1') {
+    const version = getActiveReleaseForScenario(scenario).version;
+    const readyAfterMs = Number(requestUrl.searchParams.get('readyAfterMs'));
+    const deadline = Math.min(Date.now() + 5000, Number(requestUrl.searchParams.get('deadlineMs') ?? Infinity));
+    while (Date.now() < deadline) {
+      if (debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
+    }
+  }
+
   return jsonResponse({
+    serverTimeMs: Date.now(),
     ...getScenarioStatePayload(scenario),
     debug: debugState,
   });
@@ -431,6 +534,15 @@ async function handleUpdate(request, scenarioId) {
   }
 
   console.log(`[fake-capgo] scenario=${scenario.id} current=${currentVersion} active=${activeRelease.version}`);
+  const countReleaseOffer = (response) => {
+    const debugState = scenarioDebugState.get(scenario.id);
+    if (debugState && arrivedAfterReleaseOfferClear(request, scenario.id)) {
+      debugState.releaseOffers += 1;
+    } else if (debugState) {
+      console.log(`[fake-capgo] scenario=${scenario.id} ignoring a release offer from a request before the last clear`);
+    }
+    return response;
+  };
 
   if (scenario.delivery === 'manifest') {
     const manifestEntries = await loadManifestEntries(activeRelease.version);
@@ -445,11 +557,13 @@ async function handleUpdate(request, scenarioId) {
       );
     }
 
-    return jsonResponse({
-      manifest: manifestEntries,
-      url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
-      version: activeRelease.version,
-    });
+    return countReleaseOffer(
+      jsonResponse({
+        manifest: manifestEntries,
+        url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+        version: activeRelease.version,
+      }),
+    );
   }
 
   const zipPath = getBundleZipPath(activeRelease.version);
@@ -475,11 +589,13 @@ async function handleUpdate(request, scenarioId) {
     );
   }
 
-  return jsonResponse({
-    checksum,
-    url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
-    version: activeRelease.version,
-  });
+  return countReleaseOffer(
+    jsonResponse({
+      checksum,
+      url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+      version: activeRelease.version,
+    }),
+  );
 }
 
 // Marks a response that must die midway. Bun.serve cannot guarantee that (some versions drop
@@ -761,6 +877,10 @@ async function handleStats(request, requestUrl) {
         status_code: event.metadata?.status_code,
       };
       console.log(`[fake-capgo] scenario=${scenario.id} update_check_error=${JSON.stringify(details)}`);
+      const debugState = scenarioDebugState.get(scenario.id);
+      if (debugState && isUnansweredUpdateCheckSinceClear(event, scenario.id)) {
+        debugState.unansweredUpdateChecks += 1;
+      }
     }
   }
   rememberRequest(scenario.id, 'stats', requestUrl, payload);
@@ -874,6 +994,10 @@ async function handleExactRoute(request, requestUrl, method, pathname) {
       logRequest(requestUrl, method);
       return handleControlFault(requestUrl);
     },
+    'POST /api/control/clear-release-offers': async () => {
+      logRequest(requestUrl, method);
+      return handleControlClearReleaseOffers(requestUrl);
+    },
     'GET /api/control/state': async () => {
       logRequest(requestUrl, method);
       return handleControlState(requestUrl);
@@ -964,6 +1088,21 @@ function trackConnection(req) {
 
 const server = http.createServer(async (req, res) => {
   const connection = trackConnection(req);
+  requestArrivalCounter += 1;
+  const arrival = requestArrivalCounter;
+  if (req.method === 'POST' && req.url?.startsWith('/api/updates/')) {
+    // Logged before the body is read: tests wait for it to order a request before a control call.
+    // Keep only URL-safe characters so a request cannot forge log lines.
+    const safeUrl = req.url.replace(/[^\w/?=&.-]/g, '_');
+    console.log(`[fake-capgo] update request arrived #${arrival} ${safeUrl}`);
+    // Timing evidence for slow update checks: when the response left this server, relative to arrival.
+    const arrivedAt = Date.now();
+    res.on('finish', () => {
+      console.log(
+        `[fake-capgo] update response #${arrival} sent at ${new Date().toISOString()} after ${Date.now() - arrivedAt} ms`,
+      );
+    });
+  }
 
   try {
     const chunks = [];
@@ -982,6 +1121,7 @@ const server = http.createServer(async (req, res) => {
       headers: toRequestHeaders(req.headers),
       body: hasBody ? Buffer.concat(chunks) : undefined,
     });
+    requestArrivals.set(request, arrival);
     const response = await handleRequest(request);
 
     if (response instanceof InterruptedResponse) {

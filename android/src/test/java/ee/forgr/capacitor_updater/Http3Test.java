@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -52,7 +53,10 @@ import org.robolectric.annotation.Config;
 public class Http3Test {
 
     private static final String FILE_URL = "https://cdn.example.com/1.0.0/files/main.js";
-    private static final String HOST = "cdn.example.com";
+    // Warmth is tracked per connection (scheme, host, effective port).
+    private static final String HOST = "https://cdn.example.com:443";
+    private static final String EDGE = "https://edge.example.net:443";
+    private static final String API = "https://api.example.com:443";
 
     /** Records what reached the engine path instead of opening a real HttpEngine. */
     static final class FakeTransport implements Http3.Transport {
@@ -203,9 +207,7 @@ public class Http3Test {
         FakeTransport fake = initWith(34, 0);
         List<Request> requests = List.of(
             // Untagged GET: update check / channel list style calls.
-            new Request.Builder()
-                .url("https://api.capgo.app/channel_self")
-                .build(),
+            new Request.Builder().url("https://api.capgo.app/channel_self").build(),
             // Tagged but with a body.
             Http3.markDownload(
                 new Request.Builder().url(FILE_URL).post(RequestBody.create("{}", MediaType.get("application/json")))
@@ -232,6 +234,30 @@ public class Http3Test {
     }
 
     @Test
+    public void recoveredPolicyCanBuildEngineWithoutChangingZipOptOut() throws Exception {
+        Http3.restoreSavedOption(false);
+        assertFalse(Http3.isEnabled());
+        var config = mock(com.getcapacitor.PluginConfig.class);
+        when(config.getBoolean("http3", true)).thenReturn(true);
+        var service = worker(
+            new androidx.work.Data.Builder()
+                .putBoolean(DownloadService.IS_MANIFEST, true)
+                .putString(DownloadService.ID, "http3retry")
+                .build()
+        );
+        var policy = DownloadService.class.getDeclaredField("recoveredTransport");
+        policy.setAccessible(true);
+        policy.set(service, new DownloadService.ManifestTransport(androidx.work.Data.EMPTY, config));
+        var transport = new FakeTransport();
+        try (var engine = org.mockito.Mockito.mockStatic(HttpEngineTransport.class)) {
+            engine.when(() -> HttpEngineTransport.create(any(), any())).thenReturn(transport);
+            service.doWork();
+            assertSame(transport, Http3.transport());
+        }
+        assertFalse(Http3.isEnabled());
+    }
+
+    @Test
     public void disabledAtInitDoesNotBuildTheEngine() {
         Http3.setEnabled(false);
         AtomicInteger factoryCalls = new AtomicInteger();
@@ -241,6 +267,39 @@ public class Http3Test {
         });
         assertEquals(0, factoryCalls.get());
         assertNull(Http3.transport());
+    }
+
+    @Test
+    public void aZipRetryAfterAnEngineBodyFailureStaysOnOkHttp() throws Exception {
+        initWith(34, 0);
+        HttpUrl zip = HttpUrl.get("https://cdn.example.com/bundle.zip");
+        assertTrue(Http3.shouldUseEngine(DownloadService.zipRequest(zip, 42, true)));
+        Request fallback = DownloadService.zipRequest(zip, 42, false);
+        assertFalse("the resumed Range request skips the engine", Http3.shouldUseEngine(fallback));
+        assertEquals("bytes=42-", fallback.header("Range"));
+        assertFalse("no process-wide cooldown is needed for this", Http3.isSuspended(System.nanoTime()));
+
+        // The progress file keeps the version on its first line and the fallback on the next one.
+        java.io.File info = java.io.File.createTempFile("update_", ".dat");
+        try {
+            DownloadService.markZipOkHttpFallback(info, "1.2.3");
+            try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(info))) {
+                assertEquals("1.2.3", reader.readLine());
+                assertEquals(DownloadService.ZIP_OKHTTP_FALLBACK, reader.readLine());
+            }
+        } finally {
+            assertTrue(info.delete());
+        }
+    }
+
+    @Test
+    public void onlyEngineResponsesAreMarkedAsServedByTheEngine() {
+        Request plain = new Request.Builder().url(FILE_URL).build();
+        Response okhttp = new Response.Builder().request(plain).protocol(Protocol.HTTP_2).code(200).message("OK").build();
+        assertFalse(Http3.servedByEngine(okhttp));
+        assertFalse(Http3.servedByEngine(null));
+        Request engine = plain.newBuilder().tag(Http3.ServedByEngine.class, Http3.ServedByEngine.TAG).build();
+        assertTrue(Http3.servedByEngine(okhttp.newBuilder().request(engine).build()));
     }
 
     @Test
@@ -647,7 +706,7 @@ public class Http3Test {
         FakeClock clock = new FakeClock();
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
         // The engine was just busy on another host, then a download to a new CDN host waits on its handshake.
-        liveness.mark("api.example.com");
+        liveness.mark(API);
         HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
         UrlRequest request = mock(UrlRequest.class);
         call.start(request);
@@ -678,6 +737,219 @@ public class Http3Test {
         } catch (SocketTimeoutException expected) {
             assertFalse("the redirect target is still setting up its connection", expected instanceof Http3.EngineStalledException);
         }
+    }
+
+    @Test
+    public void redirectToAnotherPortOfAWarmHostDisarmsTheHeaderStall() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        liveness.mark(HOST);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest request = mock(UrlRequest.class);
+        call.start(request);
+        // Same host, new port: the engine has never connected there, so its handshake gets the normal header budget.
+        call.onRedirectReceived(request, info(), "https://cdn.example.com:8443/1.0.0/files/main.js");
+        verify(request).followRedirect();
+        try {
+            call.awaitResponse(500);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertFalse("a new port is a new connection, not an engine stall", expected instanceof Http3.EngineStalledException);
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
+    }
+
+    @Test
+    public void redirectToAHostThatWentQuietBeforeTheRedirectKeepsTheNormalTimeout() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        UrlRequest request = mock(UrlRequest.class);
+        long waitStart = clock.elapsedMs();
+        AtomicBoolean markedTarget = new AtomicBoolean();
+        AtomicBoolean redirected = new AtomicBoolean();
+        // Another request reaches the target early in this wait; the redirect to it only comes 900 ms later.
+        clock.onWait = () -> {
+            long elapsed = clock.elapsedMs() - waitStart;
+            if (elapsed >= 100 && markedTarget.compareAndSet(false, true)) {
+                liveness.mark(EDGE);
+            }
+            if (elapsed >= 1000 && redirected.compareAndSet(false, true)) {
+                call.onRedirectReceived(request, info(), "https://edge.example.net/1.0.0/files/main.js");
+            }
+        };
+        call.start(request);
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertTrue("the redirect happened during the wait", redirected.get());
+            assertFalse(
+                "a target quiet for longer than the stall window before the redirect is cold",
+                expected instanceof Http3.EngineStalledException
+            );
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
+    }
+
+    @Test
+    public void coldRedirectTargetThatAnswersOnceDuringItsWaitKeepsTheNormalTimeout() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        UrlRequest request = mock(UrlRequest.class);
+        long waitStart = clock.elapsedMs();
+        AtomicBoolean redirected = new AtomicBoolean();
+        AtomicBoolean markedTarget = new AtomicBoolean();
+        // The target was never reached before the redirect; one callback for it arrives after the hop starts, then
+        // everything goes quiet for longer than the stall window.
+        clock.onWait = () -> {
+            long elapsed = clock.elapsedMs() - waitStart;
+            if (elapsed >= 100 && redirected.compareAndSet(false, true)) {
+                call.onRedirectReceived(request, info(), "https://edge.example.net/1.0.0/files/main.js");
+            }
+            if (elapsed >= 200 && markedTarget.compareAndSet(false, true)) {
+                liveness.mark(EDGE);
+            }
+        };
+        call.start(request);
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertTrue("the target was marked after its hop started", markedTarget.get());
+            assertFalse("a cold hop stays cold for its whole wait", expected instanceof Http3.EngineStalledException);
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
+    }
+
+    @Test
+    public void coldRedirectBeforeTheWaitStaysColdWhenTheTargetAnswersBeforeTheWait() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        UrlRequest request = mock(UrlRequest.class);
+        call.start(request);
+        // The redirect reaches a target never seen before; another request reaches it 50 ms later, and the header
+        // wait only starts 100 ms after the redirect.
+        clock.advance(100);
+        call.onRedirectReceived(request, info(), "https://edge.example.net/1.0.0/files/main.js");
+        clock.advance(50);
+        liveness.mark(EDGE);
+        clock.advance(50);
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertFalse("the redirect-time verdict stays cold", expected instanceof Http3.EngineStalledException);
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
+    }
+
+    @Test
+    public void warmFirstHopStaysWarmWhenAnotherRequestOnTheHostAnswersAsTheWaitStarts() throws Exception {
+        FakeClock fake = new FakeClock();
+        AtomicReference<Runnable> onNextNanoTime = new AtomicReference<>();
+        // Runs a hook right after reading the time that becomes the wait start, like a racing callback thread.
+        HttpEngineTransport.Clock clock = new HttpEngineTransport.Clock() {
+            @Override
+            public long nanoTime() {
+                long now = fake.nanoTime();
+                Runnable hook = onNextNanoTime.getAndSet(null);
+                if (hook != null) {
+                    hook.run();
+                }
+                return now;
+            }
+
+            @Override
+            public Object poll(BlockingQueue<Object> events, long timeoutMs) {
+                return fake.poll(events, timeoutMs);
+            }
+        };
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        // The host answered 100 ms before this wait: the first hop is warm.
+        liveness.mark(HOST);
+        fake.advance(100);
+        AtomicReference<Thread> racerRef = new AtomicReference<>();
+        AtomicBoolean heldMonitor = new AtomicBoolean();
+        AtomicBoolean racerBlocked = new AtomicBoolean();
+        AtomicBoolean published = new AtomicBoolean();
+        AtomicBoolean publishedBeforeFirstStallPoll = new AtomicBoolean();
+        AtomicBoolean barrierPassed = new AtomicBoolean();
+        // Barrier between releasing the initial monitor and the first stall poll: the cancel check runs there, outside
+        // the monitor. Let the racer publish first, so a verdict deferred to that poll would see its mark and go cold.
+        okhttp3.Call gate = mock(okhttp3.Call.class);
+        when(gate.isCanceled()).thenAnswer((invocation) -> {
+            if (barrierPassed.compareAndSet(false, true)) {
+                Thread racer = racerRef.get();
+                if (racer != null) {
+                    racer.join(5000);
+                }
+                publishedBeforeFirstStallPoll.set(published.get());
+            }
+            return false;
+        });
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, gate, liveness, 500);
+        HttpEngineTransport.EngineCall other = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        call.start(mock(UrlRequest.class));
+        UrlRequest otherRequest = mock(UrlRequest.class);
+        UrlResponseInfo otherInfo = info();
+        onNextNanoTime.set(() -> {
+            // The wait start is read while next() holds the liveness monitor.
+            heldMonitor.set(Thread.holdsLock(liveness));
+            // Another request on the same host publishes 1 ms after the wait start was read.
+            Thread racer = new Thread(() -> {
+                fake.advance(1);
+                other.onResponseStarted(otherRequest, otherInfo);
+                published.set(true);
+            });
+            racerRef.set(racer);
+            racer.start();
+            // Wait until the racer is parked on the monitor, so its callback is ordered after the wait start.
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (racer.getState() != Thread.State.BLOCKED && racer.isAlive() && System.nanoTime() - until < 0) {
+                Thread.onSpinWait();
+            }
+            racerBlocked.set(racer.getState() == Thread.State.BLOCKED);
+        });
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertTrue("the warm verdict uses activity from before the wait", expected instanceof Http3.EngineStalledException);
+        }
+        assertTrue("the wait start is read under the liveness monitor", heldMonitor.get());
+        assertTrue("the racing callback waited for the monitor", racerBlocked.get());
+        assertTrue("the racing callback published before the first stall poll", publishedBeforeFirstStallPoll.get());
+        Thread racer = racerRef.get();
+        racer.join(5000);
+        assertFalse(racer.isAlive());
+        assertTrue("the racing callback published once the monitor was released", published.get());
+    }
+
+    @Test
+    public void coldFirstHopThatAnswersOnceDuringItsWaitKeepsTheNormalTimeout() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        UrlRequest request = mock(UrlRequest.class);
+        long waitStart = clock.elapsedMs();
+        AtomicBoolean marked = new AtomicBoolean();
+        clock.onWait = () -> {
+            if (clock.elapsedMs() - waitStart >= 100 && marked.compareAndSet(false, true)) {
+                liveness.mark(HOST);
+            }
+        };
+        call.start(request);
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertTrue(marked.get());
+            assertFalse("activity after the wait began does not make the first hop warm", expected instanceof Http3.EngineStalledException);
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
     }
 
     @Test
@@ -739,6 +1011,24 @@ public class Http3Test {
     }
 
     @Test
+    public void aDelayedBodyTimeoutNeverShortensALaterStallCooldown() {
+        long cooldown = TimeUnit.MILLISECONDS.toNanos(Http3.STALL_COOLDOWN_MS);
+        long bodyTimeoutSample = 1_000_000_000L;
+        long stallAt = bodyTimeoutSample + TimeUnit.SECONDS.toNanos(5);
+        // The confirmed stall writes first; the body timeout sampled its clock earlier but writes afterwards.
+        Http3.suspendAfterStall(stallAt);
+        Http3.suspendAfterBodyTimeout(bodyTimeoutSample);
+        long afterEarlierDeadline = bodyTimeoutSample + cooldown + 1;
+        assertTrue("new downloads keep the later cooldown", Http3.isSuspended(afterEarlierDeadline));
+        assertTrue(Http3.isStallConfirmed(afterEarlierDeadline));
+        assertFalse(Http3.isSuspended(stallAt + cooldown));
+        // A later body timeout still extends the reroute window without confirming a stall.
+        Http3.suspendAfterBodyTimeout(stallAt + cooldown);
+        assertTrue(Http3.isSuspended(stallAt + cooldown + 1));
+        assertFalse(Http3.isStallConfirmed(stallAt + cooldown + 1));
+    }
+
+    @Test
     public void bodyReadsOnlyTripOnceAStallIsConfirmed() throws Exception {
         FakeClock clock = new FakeClock();
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
@@ -761,8 +1051,26 @@ public class Http3Test {
         // The read timeout moves the caller's retry to OkHttp instead of the same engine.
         assertTrue("a body read timeout skips the engine for the cooldown", Http3.isSuspended(clock.nanoTime()));
         assertFalse(Http3.shouldUseEngine(Http3.markDownload(new Request.Builder().url(FILE_URL)).build()));
+        assertFalse("one slow body is not a confirmed engine stall", Http3.isStallConfirmed(clock.nanoTime()));
 
-        // While suspended, a body on a silent engine trips the stall window instead of the full read timeout.
+        // Another body already on the engine keeps its full read timeout after that ordinary timeout.
+        HttpEngineTransport.EngineCall other = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest otherRequest = mock(UrlRequest.class);
+        other.start(otherRequest);
+        other.onResponseStarted(otherRequest, info);
+        other.awaitResponse(1000);
+        long otherStart = clock.elapsedMs();
+        try (InputStream body = other.bodyStream(400)) {
+            body.read();
+            fail("expected the read timeout");
+        } catch (SocketTimeoutException expected) {
+            assertFalse("no early stall without a confirmed one", expected instanceof Http3.EngineStalledException);
+            assertTrue(clock.elapsedMs() - otherStart >= 400);
+        }
+
+        // After a confirmed stall, a body on a silent engine trips the stall window instead of the full read timeout.
+        Http3.suspendAfterStall(clock.nanoTime());
+        assertTrue(Http3.isStallConfirmed(clock.nanoTime()));
         HttpEngineTransport.EngineCall stuck = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
         UrlRequest stuckRequest = mock(UrlRequest.class);
         stuck.start(stuckRequest);
@@ -791,6 +1099,7 @@ public class Http3Test {
         assertEquals(1, engineCalls.get());
         assertEquals(1, okHttp.get());
         assertTrue(Http3.isSuspended(System.nanoTime()));
+        assertTrue("an engine stall is confirmed", Http3.isStallConfirmed(System.nanoTime()));
 
         Response second = intercept(download(FILE_URL), okHttp);
         assertEquals("cooldown skips the engine", 1, engineCalls.get());
@@ -798,6 +1107,36 @@ public class Http3Test {
         assertEquals(Protocol.HTTP_2, second.protocol());
         long later = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Http3.STALL_COOLDOWN_MS + 1);
         assertFalse("the engine is used again after the cooldown", Http3.isSuspended(later));
+    }
+
+    @Test
+    public void headerTimeoutOnAColdHostRetriesOnOkHttpWithoutSuspendingTheEngine() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        liveness.mark(API);
+        HttpEngineTransport.EngineCall cold = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        cold.start(mock(UrlRequest.class));
+        try {
+            cold.awaitResponse(500);
+            fail("expected a header timeout");
+        } catch (Http3.EngineHeaderTimeoutException expected) {
+            assertTrue(clock.elapsedMs() >= 500);
+        }
+
+        AtomicInteger engineCalls = new AtomicInteger();
+        Http3.init(context, null, 34, 0, (ctx, logger) -> (request, connectTimeoutMs, readTimeoutMs, call) -> {
+            engineCalls.incrementAndGet();
+            throw HttpEngineTransport.networkError(android.net.http.NetworkException.ERROR_CONNECTION_TIMED_OUT, "no headers", null);
+        });
+        AtomicInteger okHttp = new AtomicInteger();
+        Response first = intercept(download(FILE_URL), okHttp);
+        assertEquals(Protocol.HTTP_2, first.protocol());
+        assertEquals(1, engineCalls.get());
+        assertEquals(1, okHttp.get());
+        assertFalse("a cold host timeout must not turn HTTP/3 off for every download", Http3.isSuspended(System.nanoTime()));
+
+        intercept(download(FILE_URL), okHttp);
+        assertEquals("the next download still tries the engine", 2, engineCalls.get());
     }
 
     @Test
@@ -817,5 +1156,151 @@ public class Http3Test {
         assertEquals("a 900 s responseTimeout must not wait 900 s per chunk", 600_000, HttpEngineTransport.bodyReadTimeoutMs(900_000));
         assertEquals(600_000, HttpEngineTransport.bodyReadTimeoutMs(Integer.MAX_VALUE));
         assertEquals("0 keeps meaning no timeout, like OkHttp", 0, HttpEngineTransport.bodyReadTimeoutMs(0));
+    }
+
+    @Test
+    public void bodyStreamPoolsAndReusesDirectReadBufferWithoutDoubleReturn() throws Exception {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+        AtomicReference<ByteBuffer> firstBuffer = new AtomicReference<>();
+        AtomicReference<ByteBuffer> secondBuffer = new AtomicReference<>();
+
+        for (int run = 0; run < 2; run++) {
+            AtomicReference<ByteBuffer> capture = run == 0 ? firstBuffer : secondBuffer;
+            HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null);
+            UrlRequest request = mock(UrlRequest.class);
+            UrlResponseInfo info = info();
+            AtomicInteger reads = new AtomicInteger();
+            doAnswer((invocation) -> {
+                ByteBuffer buf = invocation.getArgument(0);
+                capture.compareAndSet(null, buf);
+                if (reads.getAndIncrement() == 0) {
+                    buf.put("ok".getBytes(StandardCharsets.UTF_8));
+                    call.onReadCompleted(request, info, buf);
+                } else {
+                    call.onSucceeded(request, info);
+                }
+                return null;
+            })
+                .when(request)
+                .read(any(ByteBuffer.class));
+
+            call.start(request);
+            call.onResponseStarted(request, info);
+            call.awaitResponse(1000);
+            InputStream body = call.bodyStream(1000);
+            assertEquals("ok", new String(body.readAllBytes(), StandardCharsets.UTF_8));
+            assertEquals("reading again after EOF still returns -1", -1, body.read());
+            assertEquals("buffer returned to pool at EOF", 1, HttpEngineTransport.readBufferPoolSizeForTest());
+            body.close();
+            body.close();
+            assertEquals("closing repeatedly must never double-return the buffer", 1, HttpEngineTransport.readBufferPoolSizeForTest());
+        }
+
+        assertNotNull(firstBuffer.get());
+        assertTrue(firstBuffer.get().isDirect());
+        assertSame("second stream must reuse the pooled DirectByteBuffer", firstBuffer.get(), secondBuffer.get());
+    }
+
+    @Test
+    public void readBufferPoolEnforcesCapacityCapAndRejectsInvalidBuffers() {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+        List<ByteBuffer> acquired = new ArrayList<>();
+        for (int i = 0; i < HttpEngineTransport.READ_BUFFER_POOL_MAX + 6; i++) {
+            acquired.add(HttpEngineTransport.acquireReadBuffer());
+        }
+        assertEquals(0, HttpEngineTransport.readBufferPoolSizeForTest());
+        for (ByteBuffer buf : acquired) {
+            HttpEngineTransport.releaseReadBuffer(buf);
+        }
+        assertEquals(HttpEngineTransport.READ_BUFFER_POOL_MAX, HttpEngineTransport.readBufferPoolSizeForTest());
+
+        HttpEngineTransport.clearReadBufferPoolForTest();
+        HttpEngineTransport.releaseReadBuffer(null);
+        HttpEngineTransport.releaseReadBuffer(ByteBuffer.allocate(32 * 1024));
+        HttpEngineTransport.releaseReadBuffer(ByteBuffer.allocateDirect(1024));
+        assertEquals(0, HttpEngineTransport.readBufferPoolSizeForTest());
+    }
+
+    @Test
+    public void closingStreamWhileReadIsInFlightDoesNotReturnBufferToPool() throws Exception {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest request = mock(UrlRequest.class);
+        UrlResponseInfo info = info();
+        AtomicReference<ByteBuffer> inFlightBuf = new AtomicReference<>();
+        // Simulate HttpEngine holding onto the buffer without invoking any callback before timeout/close.
+        doAnswer((invocation) -> {
+            inFlightBuf.set(invocation.getArgument(0));
+            return null;
+        })
+            .when(request)
+            .read(any(ByteBuffer.class));
+
+        call.start(request);
+        call.onResponseStarted(request, info);
+        call.awaitResponse(1000);
+        try (InputStream body = call.bodyStream(200)) {
+            body.read();
+            fail("expected read timeout while callback is still in flight");
+        } catch (SocketTimeoutException expected) {
+            // Expected timeout while UrlRequest.read(buffer) is still in flight.
+        }
+        assertNotNull(inFlightBuf.get());
+        assertEquals(
+            "buffer still owned by an in-flight UrlRequest.read() must not be pooled",
+            0,
+            HttpEngineTransport.readBufferPoolSizeForTest()
+        );
+        verify(request).cancel();
+    }
+
+    @Test
+    public void readAfterNextThrowsNeverReturnsStalePooledBytes() throws Exception {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+
+        // Prime the pool with a DirectByteBuffer containing bytes from an earlier response.
+        ByteBuffer primed = HttpEngineTransport.acquireReadBuffer();
+        primed.put("STALE_OTHER_RESPONSE".getBytes(StandardCharsets.UTF_8));
+        HttpEngineTransport.releaseReadBuffer(primed);
+        assertEquals(1, HttpEngineTransport.readBufferPoolSizeForTest());
+
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        Http3.suspendAfterStall(clock.nanoTime());
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest request = mock(UrlRequest.class);
+        UrlResponseInfo info = info();
+        AtomicReference<ByteBuffer> seenBuffer = new AtomicReference<>();
+        doAnswer((invocation) -> {
+            seenBuffer.set(invocation.getArgument(0));
+            return null;
+        })
+            .when(request)
+            .read(any(ByteBuffer.class));
+
+        call.start(request);
+        call.onResponseStarted(request, info);
+        call.awaitResponse(1000);
+        try (InputStream body = call.bodyStream(10_000)) {
+            try {
+                body.read();
+                fail("expected stall exception from next()");
+            } catch (Http3.EngineStalledException expected) {
+                // Expected stall while read is in flight.
+            }
+            assertSame("stream acquired the primed pooled buffer", primed, seenBuffer.get());
+            assertEquals("no readable bytes after next() throws", 0, body.available());
+            assertEquals("in-flight buffer was detached, not pooled", 0, HttpEngineTransport.readBufferPoolSizeForTest());
+            byte[] probe = new byte[32];
+            try {
+                int n = body.read(probe, 0, probe.length);
+                fail("subsequent read must fail instead of returning " + n + " stale bytes");
+            } catch (Http3.EngineStalledException expected) {
+                // Subsequent read replays the terminal error instead of returning stale bytes.
+            }
+        }
+        assertEquals(0, HttpEngineTransport.readBufferPoolSizeForTest());
     }
 }

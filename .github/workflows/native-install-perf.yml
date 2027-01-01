@@ -1,0 +1,81 @@
+name: Native install benchmarks
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/perf/**'
+      - 'android/src/androidTest/java/ee/forgr/capacitor_updater/StoredZipTest.java'
+      - 'android/src/main/java/ee/forgr/capacitor_updater/ParallelZip.java'
+      - 'android/src/main/java/ee/forgr/capacitor_updater/CapgoUpdater.java'
+      - 'android/src/main/java/ee/forgr/capacitor_updater/DownloadService.java'
+      - 'ios/Sources/CapacitorUpdaterPlugin/CapgoUpdater.swift'
+      - 'ios/Sources/CapacitorUpdaterPlugin/ZipArchiveReader*.swift'
+      - 'ios/Sources/CapacitorUpdaterPlugin/ZipCentralDirectory.swift'
+      - '.github/workflows/native-install-perf.yml'
+      - 'ios/Tests/CapacitorUpdaterPluginTests/InstallPerfTests.swift'
+
+# A new push makes the benchmark of the previous commit useless. Do not let it wait for a runner.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The event base can lag the actual merge. Its first parent is in the depth-two checkout.
+  BASE_SHA: ${{ github.sha }}^1
+  HEAD_SHA: ${{ github.sha }}
+
+jobs:
+  # Android-only changes must not wait for one of the few macOS runners.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ios: ${{ steps.ios.outputs.ios }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: ios
+        run: |
+          set -euo pipefail
+          ios=$(git diff --name-only --no-renames -z HEAD^1 HEAD | bash scripts/ci/needs-ios.sh)
+          echo "ios=$ios" | tee -a "$GITHUB_OUTPUT"
+
+  ios:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: bash scripts/perf/ios.sh
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-bun
+      - uses: ./.github/actions/setup-android-gradle
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          profile: pixel_7
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -no-metrics
+          script: bash scripts/perf/android.sh
