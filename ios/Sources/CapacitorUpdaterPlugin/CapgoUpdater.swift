@@ -2365,7 +2365,8 @@ import UIKit
         guard descriptor >= 0 else { throw posixError(errno) }
         defer { Darwin.close(descriptor) }
         var rootRealPath: String?
-        var resolved = root
+        // Directory URL so relative symlink targets resolve against it, not its parent.
+        var resolved = URL(fileURLWithPath: root.path, isDirectory: true)
         // Split on UTF-8 bytes like `normalizeLexicalRelativePath`: `/\u{0301}` is one Swift `Character`.
         for segment in relativePath.utf8.split(separator: 0x2F) {
             let component = Substring(segment)
