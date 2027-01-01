@@ -179,23 +179,37 @@ final class CliCryptoFixtureTests: XCTestCase {
             }
         }
     }
-    /// Encrypted bytes that miss the signed digest surface the same checksum error as a plaintext mismatch.
-    func testDownloadVerifiedMapsCiphertextMismatchToChecksumError() throws {
+
+    private func makeUpdater(publicKey: String, payload: Data) -> FixtureDownloadCapgoUpdater {
+        let updater = FixtureDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "cli-fixture-tests", options: Logger.Options(level: .silent)))
+        // Payloads are served from file:// URLs.
+        updater.httpsOnly = false
+        updater.setPublicKey(publicKey)
+        updater.payload = payload
+        return updater
+    }
+
+    /// Bundle records live in the shared UserDefaults, so tests drop the ones of their version.
+    private func forgetRecords(of version: String, in updater: CapgoUpdater) {
+        for record in updater.list(raw: true) where record.getVersionName() == version {
+            _ = updater.saveBundleInfo(id: record.getId(), bundle: nil)
+        }
+    }
+
+    /// Tampered bytes surface the same checksum error whether the signature covers the encrypted bytes (V4) or only
+    /// the decrypted zip (V3).
+    func testDownloadVerifiedMapsTamperedBundleToChecksumError() throws {
         for fixture in try loadFixtures() {
             let bundle = try XCTUnwrap(fixture.bundles.first)
-            let updater = FixtureDownloadCapgoUpdater()
-            updater.setLogger(Logger(withTag: "cli-fixture-tests", options: Logger.Options(level: .silent)))
-            updater.httpsOnly = false
-            updater.setPublicKey(fixture.publicKey)
+            let signed = try CryptoCipher.decryptBundleChecksum(checksum: bundle.checksum, publicKey: fixture.publicKey)
             var tampered = bundle.encrypted
-            tampered[tampered.count - 17] ^= 1
-            updater.payload = tampered
+            // The V4 digest catches even a change that only breaks the padding. V3 needs bytes that still decrypt.
+            tampered[signed.ciphertext == nil ? 0 : tampered.count - 17] ^= 1
+            let updater = makeUpdater(publicKey: fixture.publicKey, payload: tampered)
             defer { updater.shutdown() }
             let tamperedVersion = "9.9.9-cli-tampered-\(bundle.id)"
-            // Bundle records live in the shared UserDefaults, so drop any left by earlier runs first.
-            for stale in updater.list(raw: true) where stale.getVersionName() == tamperedVersion {
-                _ = updater.saveBundleInfo(id: stale.getId(), bundle: nil)
-            }
+            forgetRecords(of: tamperedVersion, in: updater)
 
             XCTAssertThrowsError(
                 try updater.downloadVerified(
@@ -214,28 +228,50 @@ final class CliCryptoFixtureTests: XCTestCase {
         }
     }
 
-    /// The unchecked entry point cannot decrypt, so it rejects an encrypted download before any network I/O.
-    func testUncheckedDownloadRejectsEncryptedBundleBeforeNetwork() throws {
+    /// Whatever the checksum format, a bundle whose padding was tampered with is never installed.
+    func testDownloadVerifiedNeverInstallsABundleWithTamperedPadding() throws {
         for fixture in try loadFixtures() {
             let bundle = try XCTUnwrap(fixture.bundles.first)
-            let updater = FixtureDownloadCapgoUpdater()
-            updater.setLogger(Logger(withTag: "cli-fixture-tests", options: Logger.Options(level: .silent)))
-            updater.httpsOnly = false
-            updater.setPublicKey(fixture.publicKey)
-            updater.payload = bundle.encrypted
+            var tampered = bundle.encrypted
+            tampered[tampered.count - 17] ^= 1
+            let updater = makeUpdater(publicKey: fixture.publicKey, payload: tampered)
             defer { updater.shutdown() }
+            let tamperedVersion = "9.9.9-cli-padding-\(bundle.id)"
+            forgetRecords(of: tamperedVersion, in: updater)
+            defer { forgetRecords(of: tamperedVersion, in: updater) }
 
             XCTAssertThrowsError(
-                try updater.download(
-                    url: root.appendingPathComponent("\(bundle.id).zip"),
-                    version: "9.9.9-cli-unchecked-\(bundle.id)",
-                    sessionKey: bundle.ivSessionKey
-                )
-            ) { error in
-                XCTAssertEqual((error as NSError).domain, "ChecksumError", fixture.label)
-                XCTAssertEqual((error as NSError).code, 2, fixture.label)
+                try updater.downloadVerified(
+                    url: root.appendingPathComponent("\(bundle.id)-padding.zip"),
+                    version: tamperedVersion,
+                    sessionKey: bundle.ivSessionKey,
+                    expectedChecksum: bundle.checksum
+                ),
+                fixture.label
+            )
+            for record in updater.list(raw: true) where record.getVersionName() == tamperedVersion {
+                XCTAssertTrue(record.isErrorStatus(), "\(fixture.label): \(record)")
+                XCTAssertFalse(updater.isBundleOnDisk(id: record.getId()), fixture.label)
             }
-            XCTAssertEqual(updater.downloadRequests, 0, fixture.label)
+        }
+    }
+
+    /// The unchecked entry point keeps installing encrypted bundles on the LTS lines. It returns the checksum of the
+    /// decrypted zip, which the caller must verify.
+    func testUncheckedDownloadReturnsTheChecksumOfAnEncryptedBundle() throws {
+        for fixture in try loadFixtures() {
+            let bundle = try XCTUnwrap(fixture.bundles.first)
+            let updater = makeUpdater(publicKey: fixture.publicKey, payload: bundle.encrypted)
+            defer { updater.shutdown() }
+
+            let installed = try updater.download(
+                url: root.appendingPathComponent("\(bundle.id).zip"),
+                version: "9.9.9-cli-unchecked-\(bundle.id)",
+                sessionKey: bundle.ivSessionKey
+            )
+            defer { _ = updater.delete(id: installed.getId()) }
+            XCTAssertEqual(installed.getChecksum(), bundle.sha256, fixture.label)
+            XCTAssertEqual(updater.downloadRequests, 1, fixture.label)
         }
     }
 
