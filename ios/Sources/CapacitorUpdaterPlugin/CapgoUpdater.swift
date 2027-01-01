@@ -8337,7 +8337,8 @@ import UIKit
                 // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
                 // remove the files. Retry on every launch until they are gone.
                 self.deleteLock.lock()
-                if self.getBundleInfo(id: id).isErrorStatus(),
+                if id != self.getCurrentBundleId(),
+                   self.getBundleInfo(id: id).isErrorStatus(),
                    self.removeCappedInterruptedBundleFilesLocked(id: id, version: version, deferManifestPartialSweep: true) {
                     cappedManifestPartialOwners.insert(CryptoCipher.shortPathKey(id))
                 }
@@ -8368,7 +8369,8 @@ import UIKit
                         try? FileManager.default.removeItem(at: renamedZip)
                     }
                 }
-                if self.removeCappedInterruptedBundleFilesLocked(id: id, version: version, deferManifestPartialSweep: true) {
+                if id != self.getCurrentBundleId(),
+                   self.removeCappedInterruptedBundleFilesLocked(id: id, version: version, deferManifestPartialSweep: true) {
                     cappedManifestPartialOwners.insert(CryptoCipher.shortPathKey(id))
                 }
                 if !UserDefaults.standard.bool(forKey: reportedKey) {
@@ -8407,7 +8409,8 @@ import UIKit
         version: String,
         deferManifestPartialSweep: Bool = false
     ) -> Bool {
-        guard self.isInterruptedDownloadBundle(bundleId: id),
+        guard id != self.getCurrentBundleId(),
+              self.isInterruptedDownloadBundle(bundleId: id),
               self.incompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries,
               let partialDir = try? self.getBundleDirectory(id: id) else {
             return false

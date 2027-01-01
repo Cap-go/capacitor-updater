@@ -1776,7 +1776,10 @@ public class CapgoUpdater {
         try {
             final BundleInfo currentInfo = this.getBundleInfo(id);
             if (
-                this.hasPendingDownloadFinalizationForBundleId(id) || currentInfo == null || currentInfo.getStatus() != BundleStatus.ERROR
+                id.equals(this.getCurrentBundleId()) ||
+                this.hasPendingDownloadFinalizationForBundleId(id) ||
+                currentInfo == null ||
+                currentInfo.getStatus() != BundleStatus.ERROR
             ) {
                 return;
             }
@@ -1791,7 +1794,11 @@ public class CapgoUpdater {
      * abandoned files (sandboxed bundle dir). The row and marker stay for retry accounting. Caller holds deleteLock.
      */
     private void removeCappedInterruptedBundleFilesLocked(final String id, final String version) {
-        if (!this.isInterruptedDownloadBundle(id) || this.incompleteDownloadRetryCount(version) < MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+        if (
+            id.equals(this.getCurrentBundleId()) ||
+            !this.isInterruptedDownloadBundle(id) ||
+            this.incompleteDownloadRetryCount(version) < MAX_INCOMPLETE_DOWNLOAD_RETRIES
+        ) {
             return;
         }
         try {

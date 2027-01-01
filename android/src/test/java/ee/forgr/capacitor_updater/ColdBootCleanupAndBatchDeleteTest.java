@@ -216,6 +216,22 @@ public class ColdBootCleanupAndBatchDeleteTest {
     }
 
     @Test
+    public void reconcileKeepsCurrentCappedInterruptedErrorDirectory() throws Exception {
+        final File root = temporary.newFolder();
+        final TrackingPrefsHarness h = new TrackingPrefsHarness(root);
+        final File currentDir = h.createBundle("cur0000001", "2.1.0", BundleStatus.ERROR);
+        h.store.put("server-path", currentDir.getAbsolutePath());
+        h.updater.markInterruptedDownloadBundle("cur0000001");
+        for (int i = 0; i < CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES; i++) {
+            h.updater.incrementIncompleteDownloadRetryCount("2.1.0");
+        }
+
+        h.updater.reconcileInterruptedDownloadsOnLaunch();
+
+        assertTrue("Current capped interrupted ERROR bundle directory must be kept", currentDir.exists());
+    }
+
+    @Test
     public void deleteObsoleteBundlesUsesTwoCommitsAndProtectsCurrentNextAndBuiltin() throws Exception {
         final File root = temporary.newFolder();
         final TrackingPrefsHarness h = new TrackingPrefsHarness(root);

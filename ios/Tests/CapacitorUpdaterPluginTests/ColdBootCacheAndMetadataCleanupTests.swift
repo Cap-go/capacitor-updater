@@ -221,6 +221,38 @@ final class ColdBootCacheAndMetadataCleanupTests: XCTestCase {
         XCTAssertTrue(fileManager.fileExists(atPath: keepOwnerPartial.path))
     }
 
+    func testReconcileKeepsCurrentCappedInterruptedErrorDirectory() throws {
+        let fileManager = FileManager.default
+        let updater = makeUpdater()
+        let currentId = randomBundleId()
+        let version = "5.1.0-\(currentId)"
+        let currentDir = try updater.getBundleDirectory(id: currentId)
+        try fileManager.createDirectory(at: currentDir, withIntermediateDirectories: true)
+        try Data("<html>ok</html>".utf8).write(to: currentDir.appendingPathComponent("index.html"))
+        _ = updater.saveBundleInfo(id: currentId, bundle: BundleInfo(id: currentId, version: version, status: .ERROR, checksum: ""))
+        updater.markInterruptedDownloadBundle(bundleId: currentId)
+        for _ in 0..<CapgoUpdater.maxIncompleteDownloadRetries {
+            updater.incrementIncompleteDownloadRetryCount(version: version)
+        }
+        let previousPath = UserDefaults.standard.string(forKey: updater.CAP_SERVER_PATH)
+        UserDefaults.standard.set(currentDir.path, forKey: updater.CAP_SERVER_PATH)
+        defer {
+            if let previousPath {
+                UserDefaults.standard.set(previousPath, forKey: updater.CAP_SERVER_PATH)
+            } else {
+                UserDefaults.standard.removeObject(forKey: updater.CAP_SERVER_PATH)
+            }
+            _ = updater.delete(id: currentId)
+            updater.clearInterruptedDownloadBundle(bundleId: currentId)
+            updater.resetIncompleteDownloadRetryCount(version: version)
+            updater.shutdown()
+        }
+
+        updater.reconcileInterruptedDownloadsOnLaunch(rawBundles: updater.list(raw: true))
+
+        XCTAssertTrue(fileManager.fileExists(atPath: currentDir.path))
+    }
+
     func testSharedSnapshotDrainsPendingDeletesAndExcludesFromAllowedIds() throws {
         let fileManager = FileManager.default
         let updater = makeUpdater()
