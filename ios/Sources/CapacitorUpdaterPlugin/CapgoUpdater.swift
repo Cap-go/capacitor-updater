@@ -2742,6 +2742,10 @@ import UIKit
                     archive, entry: entry, target: target, scratch: scratch, computeSha256: computeSha256
                 )
             } catch let openFailure as ZipOpenFailure {
+                if openFailure.code == EEXIST {
+                    // The caller removes the colliding entry and retries once.
+                    throw openFailure
+                }
                 logger.error("Unzip failed: cannot create regular file (errno \(openFailure.code))")
                 throw CustomError.cannotUnzip
             }
