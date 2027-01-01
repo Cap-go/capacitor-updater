@@ -242,6 +242,11 @@ import UIKit
         }
     }
 
+    /// Path prefixes must be compared as UTF-8 bytes: a `/` plus a combining mark is one Swift `Character`.
+    static func pathHasUTF8Prefix(_ path: String, prefix: String) -> Bool {
+        path.utf8.starts(with: prefix.utf8)
+    }
+
     private struct PathRoot {
         let canonicalBase: URL
         let normalizedBasePath: String
@@ -430,7 +435,8 @@ import UIKit
         let canonicalTargetPath = canonicalTarget.path
 
         // Require a strict child of the base. Equality would accept "." and wipe/write the root.
-        if !canonicalTargetPath.hasPrefix(root.normalizedBasePath) {
+        // Compare UTF-8 bytes so a root-level name that starts with a combining mark still matches.
+        if !Self.pathHasUTF8Prefix(canonicalTargetPath, prefix: root.normalizedBasePath) {
             throw SecurePathError.pathTraversal
         }
 
@@ -2343,7 +2349,7 @@ import UIKit
         var candidate = url.standardizedFileURL.path
         while true {
             if let resolved = realPath(candidate) {
-                if resolved != rootPath && !resolved.hasPrefix(normalizedRoot) {
+                if resolved != rootPath && !Self.pathHasUTF8Prefix(resolved, prefix: normalizedRoot) {
                     throw SecurePathError.pathTraversal
                 }
                 return
@@ -2369,7 +2375,7 @@ import UIKit
 
     private static func isPhysicallyInside(_ path: String, rootRealPath: String) -> Bool {
         let prefix = rootRealPath.hasSuffix("/") ? rootRealPath : "\(rootRealPath)/"
-        return path == rootRealPath || path.hasPrefix(prefix)
+        return path == rootRealPath || pathHasUTF8Prefix(path, prefix: prefix)
     }
 
     /// Last path component, split on UTF-8 `/` so a combining mark after the slash stays in the name.
@@ -2512,7 +2518,7 @@ import UIKit
         let linkURL = URL(fileURLWithPath: linkPath, relativeTo: isAbsolutePath ? nil : base)
         let canonicalPath = linkURL.standardizedFileURL.path
         let normalizedDir = canonicalDir.hasSuffix("/") ? canonicalDir : "\(canonicalDir)/"
-        return canonicalPath == canonicalDir || canonicalPath.hasPrefix(normalizedDir)
+        return canonicalPath == canonicalDir || pathHasUTF8Prefix(canonicalPath, prefix: normalizedDir)
     }
 
     private static func parentRelativePath(_ relativePath: String) -> String {
@@ -3100,10 +3106,10 @@ import UIKit
                 }
 
                 let resolvedFilePath = fileURL.resolvingSymlinksInPath().path
-                guard resolvedFilePath.hasPrefix(normalizedBundleDirPrefix) else {
+                guard Self.pathHasUTF8Prefix(resolvedFilePath, prefix: normalizedBundleDirPrefix) else {
                     return
                 }
-                let relativePath = String(resolvedFilePath.dropFirst(normalizedBundleDirPrefix.count))
+                let relativePath = String(decoding: resolvedFilePath.utf8.dropFirst(normalizedBundleDirPrefix.utf8.count), as: UTF8.self)
                 let knownEntry = knownEntries[relativePath]
 
                 let checksum = knownEntry?.hash ?? CryptoCipher.calcChecksum(filePath: fileURL)
@@ -3708,7 +3714,7 @@ import UIKit
             }
             defer { free(realParentPtr) }
             let realParentPath = String(cString: realParentPtr)
-            guard realParentPath == realRootPath || realParentPath.hasPrefix(realRootPrefix) else {
+            guard realParentPath == realRootPath || CapgoUpdater.pathHasUTF8Prefix(realParentPath, prefix: realRootPrefix) else {
                 return nil
             }
             return realParentPath
@@ -3737,7 +3743,7 @@ import UIKit
             if let realParentPtr = Darwin.realpath(parentPath, nil) {
                 defer { free(realParentPtr) }
                 let realParentPath = String(cString: realParentPtr)
-                if (realParentPath == realRootPath || realParentPath.hasPrefix(realRootPrefix)),
+                if (realParentPath == realRootPath || CapgoUpdater.pathHasUTF8Prefix(realParentPath, prefix: realRootPrefix)),
                    fstatat(AT_FDCWD, realParentPath, &realParentInfo, 0) == 0 {
                     verifiedRealParent = realParentPath
                 }

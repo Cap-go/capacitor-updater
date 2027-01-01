@@ -492,6 +492,23 @@ extension ManifestLookupFastPathTests {
         XCTAssertThrowsError(try CapgoUpdater.normalizeRelativePathInsideDirectory("a/\u{0301}/../b.js"))
     }
 
+    func testResolveManifestTargetPathAcceptsRootNameStartingWithCombiningMark() throws {
+        let bundle = tempRoot.appendingPathComponent("combining-root-bundle")
+        try fileManager.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let fileName = "\u{0301}x.js"
+        try Data("mark".utf8).write(to: bundle.appendingPathComponent(fileName))
+
+        // Lookup already accepts this name; download must resolve the same path.
+        XCTAssertEqual(try CapgoUpdater.normalizeManifestRelativePath(fileName), fileName)
+        let resolved = try CapgoUpdater.resolveManifestTargetPath(baseDirectory: bundle, fileName: fileName)
+        XCTAssertTrue(CapgoUpdater.pathHasUTF8Prefix(resolved.path, prefix: CapgoUpdater.standardizedBasePath(bundle)))
+        XCTAssertEqual(try Data(contentsOf: resolved), Data("mark".utf8))
+
+        let resolver = try XCTUnwrap(CapgoUpdater.CurrentBundleFileResolver(bundleRoot: bundle))
+        XCTAssertNotNil(resolver.resolve(fileName: fileName))
+        XCTAssertThrowsError(try CapgoUpdater.resolveManifestTargetPath(baseDirectory: bundle, fileName: "../\u{0301}x.js"))
+    }
+
     func testCacheSnapshotMissesBecomeLiveAfterCacheDirectoryChanges() throws {
         let isolatedCache = tempRoot.appendingPathComponent("snapshot-live-cache")
         try fileManager.createDirectory(at: isolatedCache, withIntermediateDirectories: true)
