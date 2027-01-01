@@ -829,6 +829,10 @@ extension PopulateDeltaCacheTests {
         var writer = TestZipWriter()
         writer.addFile("index.html", Data("<html>apfs-fold</html>".utf8), method: .deflate)
         writer.addFile(firstName, firstPayload, method: .deflate)
+        // Enough extra files to take the parallel path, then collide at the end so ordered replay runs.
+        for idx in 0..<32 {
+            writer.addFile("assets/extra-\(idx).js", Data("extra-\(idx)-\(bundleId!)".utf8), method: .deflate)
+        }
         writer.addFile(secondName, secondPayload, method: .deflate)
         let zipURL = workDir.appendingPathComponent("apfs-fold.zip")
         try writer.build().write(to: zipURL)
@@ -846,29 +850,35 @@ extension PopulateDeltaCacheTests {
         )
 
         let extractedRoot = baseDir.appendingPathComponent(id)
-        let firstURL = extractedRoot.appendingPathComponent(firstName)
-        let secondURL = extractedRoot.appendingPathComponent(secondName)
-        let firstExists = FileManager.default.fileExists(atPath: firstURL.path)
-        let secondExists = FileManager.default.fileExists(atPath: secondURL.path)
-        if firstExists && secondExists {
+        let extractedNames = try FileManager.default.contentsOfDirectory(atPath: extractedRoot.path)
+        let survivingNames = extractedNames.filter { $0 == firstName || $0 == secondName }
+        XCTAssertFalse(survivingNames.isEmpty)
+
+        if survivingNames.count == 2 {
             // Case-sensitive volume: both names survive, so inline hashes may be kept.
-            XCTAssertEqual(try Data(contentsOf: firstURL), firstPayload)
-            XCTAssertEqual(try Data(contentsOf: secondURL), secondPayload)
+            XCTAssertEqual(try Data(contentsOf: extractedRoot.appendingPathComponent(firstName)), firstPayload)
+            XCTAssertEqual(try Data(contentsOf: extractedRoot.appendingPathComponent(secondName)), secondPayload)
         } else {
             XCTAssertNil(precomputed, "APFS fold collision missed by Swift must discard inline hashes")
             implementation.bundleDirectoryOverride = extractedRoot
             defer { implementation.bundleDirectoryOverride = nil }
-            implementation.populateDeltaCache(for: id, precomputedHashes: precomputed)
+
+            let survivingName = survivingNames[0]
+            let survivingURL = extractedRoot.appendingPathComponent(survivingName)
             let staleFirst = expectedCacheFile(hash: firstHash, name: firstName)
             let staleSecond = expectedCacheFile(hash: firstHash, name: secondName)
+            let expectedFinal = expectedCacheFile(hash: secondHash, name: survivingName)
+            let indexHash = CryptoCipher.calcChecksum(filePath: extractedRoot.appendingPathComponent("index.html"))
+            _ = expectedCacheFile(hash: indexHash, name: "index.html")
+
+            implementation.populateDeltaCache(for: id, precomputedHashes: precomputed)
             XCTAssertFalse(FileManager.default.fileExists(atPath: staleFirst.path), "Must not cache overwritten digest")
             XCTAssertFalse(FileManager.default.fileExists(atPath: staleSecond.path), "Must not cache overwritten digest")
-            let surviving = firstExists ? firstURL : secondURL
-            let diskHash = CryptoCipher.calcChecksum(filePath: surviving)
-            XCTAssertEqual(diskHash, secondHash)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: expectedCacheFile(hash: diskHash, name: surviving.lastPathComponent).path))
+            XCTAssertEqual(CryptoCipher.calcChecksum(filePath: survivingURL), secondHash)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: expectedFinal.path))
         }
 
+        XCTAssertTrue(percents.contains(where: { $0 > 75 }), "Parallel extraction must report intermediate progress")
         XCTAssertEqual(percents, percents.sorted(), "Download progress must not go backwards")
     }
 }
