@@ -3201,7 +3201,15 @@ import UIKit
             return latest
         }
 
+        let isHTTPError = !(200..<300).contains(latest.statusCode)
         guard let responseValue = try? JSONDecoder().decode(AppVersionDec.self, from: data) else {
+            // An error body can include update fields of the wrong type. Keep successful responses strict.
+            if isHTTPError, let failure = try? JSONDecoder().decode(UpdateErrorResponse.self, from: data) {
+                latest.message = failure.message ?? "Server error: \(latest.statusCode)"
+                latest.error = failure.error ?? "response_error"
+                latest.kind = failure.kind ?? "failed"
+                return latest
+            }
             self.logger.error("Error decoding latest version")
             latest.message = "Error getting Latest"
             latest.error = "decode_error"
@@ -3209,7 +3217,7 @@ import UIKit
             return latest
         }
 
-        if latest.statusCode < 200 || latest.statusCode >= 300 {
+        if isHTTPError {
             applyLatestResponse(responseValue)
             if latest.message == nil || latest.message?.isEmpty == true {
                 latest.message = responseValue.message ?? "Server error: \(latest.statusCode)"

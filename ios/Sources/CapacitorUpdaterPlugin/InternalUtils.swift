@@ -267,6 +267,12 @@ extension ManifestEntry {
     }
 }
 
+struct UpdateErrorResponse: Decodable {
+    let message: String?
+    let error: String?
+    let kind: String?
+}
+
 struct AppVersionDec: Decodable {
     let manifestChecksum: String?
     let version: String?

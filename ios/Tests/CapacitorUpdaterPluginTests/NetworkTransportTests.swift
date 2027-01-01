@@ -1744,6 +1744,22 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(latest.kind, "failed")
     }
 
+    func testGetLatestWrongChecksumTypePreservesOnlyHTTPFailures() {
+        for status in [503, 200] {
+            server.respond { _ in
+                let body = #"{"error":"unavailable","message":"Try later","manifest_checksum":false}"#
+                return .init(status: status, body: Data(body.utf8))
+            }
+            let updater = makeUpdater()
+            defer { releaseUpdater(updater) }
+            let latest = updater.getLatest(url: server.baseURL.appendingPathComponent("latest"), channel: nil)
+            XCTAssertEqual(latest.statusCode, status)
+            XCTAssertEqual(latest.error, status == 503 ? "unavailable" : "decode_error")
+            XCTAssertEqual(latest.message, status == 503 ? "Try later" : "Error getting Latest")
+            XCTAssertEqual(latest.kind, "failed")
+        }
+    }
+
     func testGetLatestHandles429RateLimitWithEmptyBody() {
         defer { CapgoUpdater.resetRateLimitStateForTesting() }
         CapgoUpdater.resetRateLimitStateForTesting()
