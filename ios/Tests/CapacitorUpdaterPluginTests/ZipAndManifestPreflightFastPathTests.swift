@@ -125,6 +125,7 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("evil").path))
     }
 
+    #if DEBUG
     func testParallelExtractFallsBackToOrderedWhenFilesystemNamesCollideDespiteDistinctKeys() throws {
         // Simulate collision keys that disagree with the filesystem, so the parallel create hits EEXIST.
         let probe = root.appendingPathComponent("case-probe")
@@ -155,6 +156,7 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         let topLevel = try FileManager.default.contentsOfDirectory(atPath: bundle.path).filter { $0.lowercased() == "app.js" }
         XCTAssertEqual(topLevel.count, 1)
     }
+    #endif
 
     func testBuiltinFileMatchesFastPathParityAndPrefixCacheInvalidation() throws {
         let builtinA = root.appendingPathComponent("publicA")
