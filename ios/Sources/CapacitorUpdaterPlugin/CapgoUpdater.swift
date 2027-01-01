@@ -3185,7 +3185,7 @@ import UIKit
                         min: 75,
                         max: 81
                     )
-                    if newPercent != unzipPercent {
+                    if newPercent > unzipPercent {
                         unzipPercent = newPercent
                         self.notifyDownload(id: id, percent: newPercent)
                     }
