@@ -881,13 +881,18 @@ extension PopulateDeltaCacheTests {
             implementation.bundleDirectoryOverride = extractedRoot
             defer { implementation.bundleDirectoryOverride = nil }
 
-            let survivingName = survivingNames[0]
+            let survivingName = try XCTUnwrap(survivingNames.first)
             let survivingURL = extractedRoot.appendingPathComponent(survivingName)
             let staleFirst = expectedCacheFile(hash: firstHash, name: firstName)
             let staleSecond = expectedCacheFile(hash: firstHash, name: secondName)
             let expectedFinal = expectedCacheFile(hash: secondHash, name: survivingName)
             let indexHash = CryptoCipher.calcChecksum(filePath: extractedRoot.appendingPathComponent("index.html"))
             _ = expectedCacheFile(hash: indexHash, name: "index.html")
+            for idx in 0..<32 {
+                let extraName = "extra-\(idx).js"
+                let extraHash = CryptoCipher.calcChecksum(filePath: extractedRoot.appendingPathComponent("assets/\(extraName)"))
+                _ = expectedCacheFile(hash: extraHash, name: extraName)
+            }
 
             implementation.populateDeltaCache(for: id, precomputedHashes: precomputed)
             XCTAssertFalse(FileManager.default.fileExists(atPath: staleFirst.path), "Must not cache overwritten digest")
