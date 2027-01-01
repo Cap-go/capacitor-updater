@@ -124,7 +124,8 @@ export class AndroidDevice {
     );
     await waitUntil(
       'the package manager to answer',
-      async () => (await this.adb(['shell', 'pm', 'path', 'android'], { allowFailure: true })).stdout.includes('package:'),
+      async () =>
+        (await this.adb(['shell', 'pm', 'path', 'android'], { allowFailure: true })).stdout.includes('package:'),
       60_000,
     );
     for (const setting of ['window_animation_scale', 'transition_animation_scale', 'animator_duration_scale']) {
@@ -161,9 +162,10 @@ export class AndroidDevice {
     await this.shell('input keyevent KEYCODE_HOME');
     await waitUntil(
       'the app to leave the foreground',
-      async () => !(await this.shell('dumpsys activity activities', { allowFailure: true }))
-        .split('\n')
-        .some((line) => /mResumedActivity|topResumedActivity/.test(line) && line.includes(APP_ID)),
+      async () =>
+        !(await this.shell('dumpsys activity activities', { allowFailure: true }))
+          .split('\n')
+          .some((line) => /mResumedActivity|topResumedActivity/.test(line) && line.includes(APP_ID)),
       15_000,
       100,
     );
@@ -196,9 +198,9 @@ export class IosDevice {
   async prepare() {
     await this.simctl(['bootstatus', this.udid, '-b'], { timeoutMs: 240_000 });
     // bootstatus returns before SpringBoard takes app requests, and the first simctl app call can
-    // then block. Launching a system app only returns once SpringBoard can launch apps.
+    // then block. Launching a system app only returns once SpringBoard can launch apps. It stays
+    // open: simctl terminate can hang on a freshly booted simulator, and the test app launches over it.
     await this.simctl(['launch', this.udid, 'com.apple.Preferences'], { timeoutMs: 120_000 });
-    await this.simctl(['terminate', this.udid, 'com.apple.Preferences'], { timeoutMs: 60_000 });
     this.logs = new LogStream();
   }
 
@@ -212,7 +214,7 @@ export class IosDevice {
   // simctl prints `<bundle id>: <pid>` once the process exists and exits when the app dies, so both
   // launch and kill wait on that console process instead of polling the simulator.
   async launch() {
-    const started = new RegExp(`^${APP_ID.replaceAll('.', '\\.')}: \\d+`);
+    const started = new RegExp(`^${APP_ID.replaceAll('.', '\\.')}: (\\d+)`);
     const before = this.logs.count(started);
     const child = this.logs.attach('xcrun', [
       'simctl',
@@ -234,13 +236,29 @@ export class IosDevice {
       60_000,
       50,
     );
+    const pidLine = this.logs.lines.findLast((line) => started.test(line));
+    this.appPid = Number(started.exec(pidLine)[1]);
   }
 
   async kill() {
     const child = this.appConsole;
-    await this.simctl(['terminate', this.udid, APP_ID], { allowFailure: true });
+    // Simulator apps are host processes: SIGKILL ends the app at once, like a user force quit,
+    // without simctl terminate, which can block while SpringBoard is busy.
+    if (this.appPid) {
+      try {
+        process.kill(this.appPid, 'SIGKILL');
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+      }
+    }
+    this.appPid = null;
     if (child) {
-      await waitUntil('the app process to exit', async () => child.exitCode !== null || child.signalCode !== null, 15_000, 50);
+      await waitUntil(
+        'the app process to exit',
+        async () => child.exitCode !== null || child.signalCode !== null,
+        15_000,
+        50,
+      );
     }
     this.appConsole = null;
   }
