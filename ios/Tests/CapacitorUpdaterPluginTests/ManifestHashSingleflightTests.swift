@@ -172,7 +172,7 @@ final class ManifestHashSingleflightTests: XCTestCase {
         let recordedPercents = percents
         progressLock.unlock()
         XCTAssertTrue(recordedPercents.contains(100))
-        XCTAssertGreaterThanOrEqual(recordedPercents.count, 3)
+        XCTAssertTrue(recordedPercents.contains(70), "Expected all 20 files to count toward progress, got \(recordedPercents)")
     }
 
     func testDistinctHashesStillDownloadIndependentlyInParallel() throws {
