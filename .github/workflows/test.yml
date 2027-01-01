@@ -718,8 +718,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # The first simctl call starts CoreSimulator (up to a minute on a cold runner): run it in the
+      # background, with the boot, while the job sets up and builds.
       - name: Start booting a simulator
-        run: echo "CAPGO_E2E_IOS_UDID=$(bash scripts/e2e/ios-boot-simulator.sh)" >> "$GITHUB_ENV"
+        run: nohup bash scripts/e2e/ios-boot-simulator.sh > "$RUNNER_TEMP/simulator-udid" 2> "$RUNNER_TEMP/simulator-boot.log" &
       - name: Download plugin dist and OTA bundles
         uses: actions/download-artifact@v8
         with:
@@ -749,6 +751,14 @@ jobs:
         with:
           path: .e2e-ios-derived/CompilationCache.noindex
           key: ${{ runner.os }}-e2e-ios-cas-v1-${{ hashFiles('ios/Sources/**', 'Package.swift', 'example-app/bun.lock', 'example-app/ios/App/App.xcodeproj/project.pbxproj') }}
+      - name: Read the simulator id
+        run: |
+          udid="$(cat "$RUNNER_TEMP/simulator-udid")"
+          if [[ -z "$udid" ]]; then
+            cat "$RUNNER_TEMP/simulator-boot.log"
+            exit 1
+          fi
+          echo "CAPGO_E2E_IOS_UDID=$udid" >> "$GITHUB_ENV"
       - name: Run E2E scenarios
         run: node scripts/e2e/run.mjs --platform ios --apps "$RUNNER_TEMP/e2e-apps" ${{ matrix.scenarios }}
       - name: Upload results
