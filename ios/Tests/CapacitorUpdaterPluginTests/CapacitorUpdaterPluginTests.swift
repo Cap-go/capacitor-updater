@@ -3700,6 +3700,13 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testLaunchThatJoinsAManualManifestDownloadKeepsQuickRetries() throws {
+        // A persisted activation failure for 2.0.0 would skip the launch download entirely.
+        let defaults = UserDefaults.standard
+        let key = CapgoUpdater.failedActivationKey
+        let previousFailure = defaults.object(forKey: key)
+        defer { defaults.set(previousFailure, forKey: key) }
+        defaults.removeObject(forKey: key)
+
         let manifest = [
             ManifestEntry(file_name: "index.html", file_hash: "hash", download_url: "https://example.com/index.html")
         ]
@@ -3707,17 +3714,20 @@ class CapacitorUpdaterTests: XCTestCase {
         latest.version = "2.0.0"
         latest.url = "https://example.com/m"
         latest.manifest = manifest
-        let downloadEntered = OnceSignal()
-        let waiterJoined = OnceSignal()
-        let allowFinish = OnceSignal()
+        let downloadEntered = expectation(description: "manual manifest download started")
+        let waiterJoined = expectation(description: "launch joined the manual download")
+        // Keep the manual download in flight through the join and retry assertions.
+        // Only the test driver owns the deadlines, so the worker cannot time out first.
+        let allowFinish = DispatchGroup()
+        allowFinish.enter()
         let updater = CoalescingDownloadCapgoUpdater()
         updater.setLogger(Logger.quietForTests())
         updater.currentBundleValue = makeOnlyDownloadBundle(id: "current-id", version: "1.0.0", status: .SUCCESS)
         updater.latestResponse = latest
         // No bundle value: the download fails, so the launch ends without a reload.
         updater.onManifestDownloadStart = {
-            downloadEntered.signal()
-            _ = allowFinish.wait(timeout: .now() + 5.0)
+            downloadEntered.fulfill()
+            allowFinish.wait()
         }
         let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
@@ -3725,7 +3735,7 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.configureDirectUpdateModeForTesting("always")
         testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 0)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
-        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
+        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.fulfill() }
         let manualDone = expectation(description: "manual download finished")
         let launchDone = expectation(description: "launch finished")
         launchDone.assertForOverFulfill = false
@@ -3737,15 +3747,15 @@ class CapacitorUpdaterTests: XCTestCase {
                 urlString: "https://example.com/m", version: "2.0.0", sessionKey: "", checksum: "", manifestEntries: manifest
             )
         }
-        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+        wait(for: [downloadEntered], timeout: 5.0)
         XCTAssertTrue(ridesOutManifestOutage(testPlugin, seconds: 5), "a manual download alone gets the longer waits")
 
         testPlugin.backgroundDownload()
-        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+        wait(for: [waiterJoined], timeout: 5.0)
         XCTAssertFalse(ridesOutManifestOutage(testPlugin, seconds: 1))
         XCTAssertFalse(ridesOutManifestOutage(testPlugin, seconds: 5))
 
-        allowFinish.signal()
+        allowFinish.leave()
         wait(for: [manualDone, launchDone], timeout: 5.0)
     }
 
