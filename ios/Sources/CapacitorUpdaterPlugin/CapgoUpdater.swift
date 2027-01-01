@@ -329,11 +329,12 @@ import UIKit
         return (normalized, scan.isASCII)
     }
 
-    private static func asciiLowercasedIfAllASCII(_ value: String, assumeASCII: Bool) -> String? {
+    private static func asciiLowercasedIfAllASCII(_ value: String) -> String? {
         let utf8 = value.utf8
         var hasUpper = false
         for byte in utf8 {
-            if !assumeASCII && byte >= 0x80 {
+            // Always reject non-ASCII so a wrong knownASCII hint cannot skip ICU folding.
+            if byte >= 0x80 {
                 return nil
             }
             if byte >= 0x41 && byte <= 0x5A {
@@ -354,16 +355,16 @@ import UIKit
     }
 
     /// ASCII fast-path equivalent of `String.lowercased()`, falling back to ICU for non-ASCII.
-    static func fastLowercased(_ value: String, knownASCII: Bool = false) -> String {
-        if let ascii = asciiLowercasedIfAllASCII(value, assumeASCII: knownASCII) {
+    static func fastLowercased(_ value: String, knownASCII _: Bool = false) -> String {
+        if let ascii = asciiLowercasedIfAllASCII(value) {
             return ascii
         }
         return value.lowercased()
     }
 
     /// ASCII fast-path equivalent of `folding(options: .caseInsensitive, locale: nil)`, falling back to ICU for non-ASCII.
-    static func fastCaseFolded(_ value: String, knownASCII: Bool = false) -> String {
-        if let ascii = asciiLowercasedIfAllASCII(value, assumeASCII: knownASCII) {
+    static func fastCaseFolded(_ value: String, knownASCII _: Bool = false) -> String {
+        if let ascii = asciiLowercasedIfAllASCII(value) {
             return ascii
         }
         return value.folding(options: .caseInsensitive, locale: nil)
@@ -2550,7 +2551,7 @@ import UIKit
         var files: [(ZipEntry, URL)] = []
         files.reserveCapacity(archive.entries.count)
         for entry in archive.entries {
-            let (normalizedRel, isASCII) = try resolveZipEntryNormalized(path: entry.path)
+            let (normalizedRel, _) = try resolveZipEntryNormalized(path: entry.path)
             let parentRel: String
             if entry.type == .directory {
                 parentRel = normalizedRel
@@ -2563,7 +2564,7 @@ import UIKit
                 directories.insert(parentRel)
             }
             if entry.type == .file {
-                guard targets.insert(Self.fastCaseFolded(normalizedRel, knownASCII: isASCII)).inserted else { return nil }
+                guard targets.insert(Self.fastCaseFolded(normalizedRel)).inserted else { return nil }
                 files.append((entry, URL(fileURLWithPath: rootPrefix + normalizedRel)))
             }
         }
@@ -2623,6 +2624,13 @@ import UIKit
             }
         }
         if let code = openErrorCode {
+            // Case-folded names can still collide on APFS (`Straße.js` / `STRASSE.js`).
+            // Fall back to ordered extraction so the last entry wins.
+            if code == EEXIST {
+                try? FileManager.default.removeItem(at: root)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: nil)
+                return false
+            }
             logger.error("Unzip failed: cannot create regular file (errno \(code))")
         }
         if let failure { throw failure }

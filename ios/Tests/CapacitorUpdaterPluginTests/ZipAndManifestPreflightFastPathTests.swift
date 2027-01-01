@@ -92,6 +92,10 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
             )
         }
         XCTAssertEqual(CapgoUpdater.fastCaseFolded("Stra\u{df}e.js"), CapgoUpdater.fastCaseFolded("STRASSE.js"))
+        XCTAssertEqual(
+            CapgoUpdater.fastCaseFolded("Stra\u{df}e.js", knownASCII: true),
+            CapgoUpdater.fastCaseFolded("STRASSE.js", knownASCII: true)
+        )
         XCTAssertEqual(CapgoUpdater.fastLowercased("CAF\u{c9}.js"), CapgoUpdater.fastLowercased("caf\u{e9}.js"))
     }
 
