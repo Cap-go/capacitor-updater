@@ -15133,6 +15133,7 @@ public class CapacitorUpdaterUnitTest {
                     "{\"version\":\"1.0.0\",\"manifest_checksum\":\"invalid\",\"manifest\":[{\"file_name\":\"a\",\"file_hash\":\"b\"}]}"
                 )
             );
+            server.enqueue(new MockResponse().setBody("{\"version\":\"1.0.1\",\"manifest_checksum\":null}"));
             server.start();
             final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
             updater.CAP_SERVER_PATH = "server-path";
@@ -15149,6 +15150,16 @@ public class CapacitorUpdaterUnitTest {
             assertEquals("manifest_checksum_error", failure.get().get("error"));
             assertEquals(200, failure.get().get("statusCode"));
             assertFalse(failure.get().containsKey("manifest"));
+
+            final CountDownLatch done = new CountDownLatch(1);
+            final AtomicReference<Map<String, Object>> success = new AtomicReference<>();
+            updater.getLatest(server.url("/updates").toString(), null, (ret) -> {
+                success.set(ret);
+                done.countDown();
+            });
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals("1.0.1", success.get().get("version"));
+            assertFalse(success.get().containsKey("manifestChecksum"));
         }
     }
 

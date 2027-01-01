@@ -1730,6 +1730,20 @@ final class NetworkTransportTests: XCTestCase {
         )
     }
 
+    func testGetLatestPreservesHTTPErrorBeforeManifestVerification() {
+        server.respond { _ in
+            let body = #"{"error":"unavailable","message":"Try later","kind":"failed","manifest_checksum":"invalid","manifest":[{}]}"#
+            return .init(status: 503, body: Data(body.utf8))
+        }
+        let updater = makeUpdater()
+        defer { releaseUpdater(updater) }
+        let latest = updater.getLatest(url: server.baseURL.appendingPathComponent("latest"), channel: nil)
+        XCTAssertEqual(latest.statusCode, 503)
+        XCTAssertEqual(latest.error, "unavailable")
+        XCTAssertEqual(latest.message, "Try later")
+        XCTAssertEqual(latest.kind, "failed")
+    }
+
     func testGetLatestHandles429RateLimitWithEmptyBody() {
         defer { CapgoUpdater.resetRateLimitStateForTesting() }
         CapgoUpdater.resetRateLimitStateForTesting()

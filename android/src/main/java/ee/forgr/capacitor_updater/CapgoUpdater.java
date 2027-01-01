@@ -6664,7 +6664,9 @@ public class CapgoUpdater {
                             String key = keys.next();
                             if (jsonResponse.has(key)) {
                                 if ("manifest_checksum".equals(key)) {
-                                    ret.put("manifestChecksum", jsonResponse.get(key));
+                                    if (!jsonResponse.isNull(key)) {
+                                        ret.put("manifestChecksum", jsonResponse.get(key));
+                                    }
                                 } else if ("session_key".equals(key)) {
                                     ret.put("sessionKey", jsonResponse.get(key));
                                 } else {

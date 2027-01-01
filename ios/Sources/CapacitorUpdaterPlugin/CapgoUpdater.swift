@@ -3209,18 +3209,8 @@ import UIKit
             return latest
         }
 
-        do {
-            try verifyManifest(responseValue.manifest, version: responseValue.version, checksum: responseValue.manifestChecksum)
-        } catch {
-            latest.message = "Manifest checksum verification failed"
-            latest.error = "manifest_checksum_error"
-            latest.kind = "failed"
-            return latest
-        }
-        latest.manifestChecksum = responseValue.manifestChecksum
-        applyLatestResponse(responseValue)
-
         if latest.statusCode < 200 || latest.statusCode >= 300 {
+            applyLatestResponse(responseValue)
             if latest.message == nil || latest.message?.isEmpty == true {
                 latest.message = responseValue.message ?? "Server error: \(latest.statusCode)"
             }
@@ -3232,6 +3222,17 @@ import UIKit
             }
             return latest
         }
+
+        do {
+            try verifyManifest(responseValue.manifest, version: responseValue.version, checksum: responseValue.manifestChecksum)
+        } catch {
+            latest.message = "Manifest checksum verification failed"
+            latest.error = "manifest_checksum_error"
+            latest.kind = "failed"
+            return latest
+        }
+        latest.manifestChecksum = responseValue.manifestChecksum
+        applyLatestResponse(responseValue)
 
         return latest
     }
