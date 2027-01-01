@@ -285,6 +285,7 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     var rawDataTaskResponseData: Data?
     var simulateChannelCommit = false
     var onChannelBeforeCommit: ((String) -> Void)?
+    var onChannelApply: (() -> Void)?
 
     override func startRawDataTask(_ request: URLRequest, completion: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
         let task = URLSession(configuration: .ephemeral).dataTask(with: request) { _, _, _ in
@@ -321,6 +322,7 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         let response = SetChannel()
         response.status = "ok"
         let applyLocalChange = {
+            self.onChannelApply?()
             self.defaultChannel = channel
             UserDefaults.standard.set(channel, forKey: defaultChannelKey)
             UserDefaults.standard.set(true, forKey: defaultChannelFromSetChannelKey)
@@ -2141,10 +2143,18 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.simulateChannelCommit = true
         plugin.defaultChannelStateFileOverrideForTesting = stateFile
 
+        // Runs inside each update: the one before it must already be saved, or two updates overlapped.
+        updater.onChannelApply = { [updater, plugin] in
+            XCTAssertEqual(plugin.defaultChannelStateWithoutLock(file: stateFile).channel ?? "", updater.defaultChannel)
+        }
+
         let allDone = expectation(description: "all concurrent JS and shake-menu channel updates finish")
-        allDone.expectedFulfillmentCount = 40
+        // Every update rewrites the state file under one lock, so the total time is the number of updates
+        // times one write. Hosted runners can need 0.5s per write: keep the count low enough to fit the wait.
+        let updatePairs = 5
+        allDone.expectedFulfillmentCount = updatePairs * 2
         let queue = DispatchQueue.global(qos: .userInitiated)
-        for index in 0..<20 {
+        for index in 0..<updatePairs {
             let jsChannel = "gamma-\(index)"
             let jsCall = try XCTUnwrap(CAPPluginCall(
                 callbackId: "js-channel-\(index)",
@@ -2168,6 +2178,10 @@ final class UpdateLifecycleTests: XCTestCase {
             }
         }
         wait(for: [allDone], timeout: 10.0)
+        // Under the lock: after a timed out wait, updates can still be running.
+        plugin.defaultChannelStateLock.lock()
+        updater.onChannelApply = nil
+        plugin.defaultChannelStateLock.unlock()
 
         let finalMemory = updater.defaultChannel
         let finalDefaults = UserDefaults.standard.string(forKey: defaultChannelKey)
