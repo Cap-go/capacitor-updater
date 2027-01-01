@@ -5143,7 +5143,7 @@ import UIKit
                     self.refundIncompleteDownloadRetry(version: chargedVersion)
                     self.reserveIncompleteDownloadRetry(version: chargedVersion)
                 }
-                self.removeManifestPartials(ownedBy: id)
+                Self.removeManifestPartials(in: cacheFolder, ownedByKeys: [CryptoCipher.shortPathKey(id)])
                 self.removeDeferredDownloadingRecord(id: id)
                 throw CustomError.insufficientDiskSpace
             }
