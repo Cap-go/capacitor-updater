@@ -770,14 +770,18 @@ jobs:
           name: e2e-ios-apps
       - name: Extract apps
         run: tar -xf e2e-ios-apps.tar
+      # The background script writes the id once CoreSimulator answers; wait for that, not a fixed time.
       - name: Read the simulator id
         run: |
-          udid="$(cat "$RUNNER_TEMP/simulator-udid")"
-          if [[ -z "$udid" ]]; then
-            cat "$RUNNER_TEMP/simulator-boot.log"
-            exit 1
-          fi
-          echo "CAPGO_E2E_IOS_UDID=$udid" >> "$GITHUB_ENV"
+          deadline=$((SECONDS + 120))
+          until [[ -s "$RUNNER_TEMP/simulator-udid" ]]; do
+            if (( SECONDS >= deadline )); then
+              cat "$RUNNER_TEMP/simulator-boot.log"
+              exit 1
+            fi
+            sleep 0.2
+          done
+          echo "CAPGO_E2E_IOS_UDID=$(cat "$RUNNER_TEMP/simulator-udid")" >> "$GITHUB_ENV"
       - name: Run E2E scenarios
         run: node scripts/e2e/run.mjs --platform ios --apps .e2e-ios-apps ${{ matrix.scenarios }}
       - name: Upload results

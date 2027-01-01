@@ -195,11 +195,15 @@ export class IosDevice {
 
   async prepare() {
     await this.simctl(['bootstatus', this.udid, '-b'], { timeoutMs: 240_000 });
+    // bootstatus returns before SpringBoard takes app requests, and the first simctl app call can
+    // then block. Launching a system app only returns once SpringBoard can launch apps.
+    await this.simctl(['launch', this.udid, 'com.apple.Preferences'], { timeoutMs: 120_000 });
+    await this.simctl(['terminate', this.udid, 'com.apple.Preferences'], { timeoutMs: 60_000 });
     this.logs = new LogStream();
   }
 
   async install(appPath) {
-    await this.simctl(['terminate', this.udid, APP_ID], { allowFailure: true });
+    // uninstall terminates a running copy first.
     await this.simctl(['uninstall', this.udid, APP_ID], { allowFailure: true, timeoutMs: 60_000 });
     await this.simctl(['install', this.udid, appPath], { timeoutMs: 120_000 });
   }
