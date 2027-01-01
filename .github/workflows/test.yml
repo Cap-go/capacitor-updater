@@ -700,8 +700,39 @@ jobs:
             .maestro-artifacts
             .e2e-ios-stage
 
-  e2e_ios:
+  # Compiles every iOS E2E app once, on a runner with no simulator competing for its CPU, so each
+  # test job below only boots a simulator and runs scenarios.
+  e2e_ios_build:
     needs: [changes, e2e_web]
+    if: needs.changes.outputs.ios != 'false'
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    runs-on: macos-latest
+    name: e2e ios build
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download staged iOS apps
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-web
+      # Node ships with the runner image; no Bun and no dependency install on macOS.
+      - name: Build apps
+        run: node scripts/e2e/ios-stage.mjs build always on-launch manual-zip edge-deferred edge-direct
+      - name: Archive apps
+        run: tar -cf e2e-ios-apps.tar .e2e-ios-apps
+      - name: Upload apps
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-ios-apps
+          retention-days: 1
+          compression-level: 1
+          path: e2e-ios-apps.tar
+
+  e2e_ios:
+    needs: [changes, e2e_ios_build]
     if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
@@ -713,41 +744,29 @@ jobs:
       matrix:
         include:
           - shard: live
-            apps: always on-launch manual-zip
-            scenarios: always on-launch smoke-manual-zip manual-zip
+            scenarios: always on-launch
+          - shard: manual
+            scenarios: smoke-manual-zip manual-zip
           - shard: edge
-            apps: edge-deferred edge-direct
             scenarios: edge-network-drop edge-kill-download edge-corrupt-bundle edge-offline-check edge-direct-network-drop
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # The first simctl call starts CoreSimulator (up to a minute on a cold runner): run it in the
-      # background, with the boot, while the job sets up and builds.
+      # background, with the boot, while the job downloads the apps.
       - name: Start booting a simulator
         run: nohup bash scripts/e2e/ios-boot-simulator.sh > "$RUNNER_TEMP/simulator-udid" 2> "$RUNNER_TEMP/simulator-boot.log" &
-      - name: Download OTA bundles and staged iOS apps
+      - name: Download OTA bundles
         uses: actions/download-artifact@v8
         with:
           name: e2e-web
-      # Xcode compilation caching is content addressed, so it survives a fresh checkout on a new runner,
-      # unlike incremental DerivedData. Only the cache store is kept.
-      - name: Restore Xcode compilation cache
-        uses: actions/cache/restore@v6
+      - name: Download apps
+        uses: actions/download-artifact@v8
         with:
-          path: .e2e-ios-derived/CompilationCache.noindex
-          key: ${{ runner.os }}-e2e-ios-cas-v1-${{ hashFiles('ios/Sources/**', 'Package.swift', 'example-app/bun.lock', 'example-app/ios/App/App.xcodeproj/project.pbxproj') }}
-          restore-keys: |
-            ${{ runner.os }}-e2e-ios-cas-v1-
-      # Node ships with the runner image; no Bun and no dependency install on macOS.
-      - name: Build apps (${{ matrix.apps }})
-        run: node scripts/e2e/ios-stage.mjs build ${{ matrix.apps }}
-      - name: Save Xcode compilation cache
-        if: always() && matrix.shard == 'live'
-        uses: actions/cache/save@v6
-        with:
-          path: .e2e-ios-derived/CompilationCache.noindex
-          key: ${{ runner.os }}-e2e-ios-cas-v1-${{ hashFiles('ios/Sources/**', 'Package.swift', 'example-app/bun.lock', 'example-app/ios/App/App.xcodeproj/project.pbxproj') }}
+          name: e2e-ios-apps
+      - name: Extract apps
+        run: tar -xf e2e-ios-apps.tar
       - name: Read the simulator id
         run: |
           udid="$(cat "$RUNNER_TEMP/simulator-udid")"
