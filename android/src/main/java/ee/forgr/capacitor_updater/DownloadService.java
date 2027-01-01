@@ -79,6 +79,8 @@ public class DownloadService extends Worker {
     static class DownloadRetryException extends RuntimeException {
 
         final boolean resumeRejected;
+        /** The body stopped before the advertised length: the connection dropped, not a server answer. */
+        final boolean bodyCut;
 
         DownloadRetryException(String message) {
             this(message, null, false);
@@ -89,8 +91,17 @@ public class DownloadService extends Worker {
         }
 
         DownloadRetryException(String message, Throwable cause, boolean resumeRejected) {
+            this(message, cause, resumeRejected, false);
+        }
+
+        private DownloadRetryException(String message, Throwable cause, boolean resumeRejected, boolean bodyCut) {
             super(message, cause);
             this.resumeRejected = resumeRejected;
+            this.bodyCut = bodyCut;
+        }
+
+        static DownloadRetryException incompleteBody(boolean bodyCut) {
+            return new DownloadRetryException("incomplete_download", null, false, bodyCut);
         }
     }
 
@@ -2026,7 +2037,7 @@ public class DownloadService extends Worker {
             };
             // A WorkManager retry already waited between runs, so only the first run waits out an outage itself.
             final ManifestRetries retries = new ManifestRetries(
-                workManagerRetry ? ManifestRetries.QUICK_ATTEMPTS : ManifestRetries.MAX_ATTEMPTS,
+                !workManagerRetry,
                 hasError::get,
                 DownloadService::isLaunchWaitingForUpdate
             );
@@ -3051,7 +3062,7 @@ public class DownloadService extends Worker {
             relativeName,
             decodeSemaphore,
             this::isStopped,
-            new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false)
+            new ManifestRetries(true, () -> false, () -> false)
         );
     }
 
@@ -3068,9 +3079,15 @@ public class DownloadService extends Worker {
         BooleanSupplier shouldStop,
         ManifestRetries retries
     ) throws Exception {
+        Exception lastError = null;
+        boolean usedCleanRetry = false;
         boolean allowEngine = true;
         for (int attempt = 1; ; attempt++) {
             if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            if (!retries.beforeRequest(shouldStop)) {
+                // Retryable, so a WorkManager re-run can still pick the download up.
+                throw lastError != null ? lastError : new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR);
+            }
             boolean[] engineBodyFailed = new boolean[] { false };
             try {
                 downloadAndVerifyOnce(
@@ -3086,15 +3103,22 @@ public class DownloadService extends Worker {
                     MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
                     shouldStop,
                     allowEngine,
-                    engineBodyFailed
+                    engineBodyFailed,
+                    retries
                 );
                 return;
             } catch (Exception error) {
                 if (engineBodyFailed[0]) {
                     allowEngine = false;
                 }
-                boolean canRetry = isRetryableManifestError(error) || (engineBodyFailed[0] && canRetryAfterEngineBodyFailure(error));
-                if (!canRetry || !retries.await(attempt, shouldStop)) throw error;
+                boolean retryable = isRetryableManifestError(error) || (engineBodyFailed[0] && canRetryAfterEngineBodyFailure(error));
+                boolean cleanRetry = attempt >= ManifestRetries.QUICK_ATTEMPTS && !usedCleanRetry && isResumedManifestRejection(error);
+                usedCleanRetry |= cleanRetry;
+                if (!retries.await(attempt, retryable, isNetworkDrop(error), cleanRetry, shouldStop)) throw error;
+                lastError = error;
+            } catch (Error error) {
+                retries.abandon();
+                throw error;
             }
         }
     }
@@ -3168,6 +3192,63 @@ public class DownloadService extends Worker {
             ) return true;
         }
         return false;
+    }
+
+    /** A TLS read or write that failed because the connection dropped underneath it. */
+    private static boolean isTlsConnectionDrop(String message) {
+        if (message == null) return false;
+        final String lower = message.toLowerCase(java.util.Locale.US);
+        return lower.contains("connection reset") || lower.contains("connection abort") || lower.contains("broken pipe");
+    }
+
+    /** True when a request got no answer: timeout, reset or closed connection, no route, unknown host, cut body. HTTP errors are not. */
+    static boolean isNetworkDrop(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            // An HTTP status or a rejected resume is an answer from the server; a cut body is not.
+            if (cause instanceof DownloadRetryException) return ((DownloadRetryException) cause).bodyCut;
+        }
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (
+                cause instanceof java.net.SocketException ||
+                cause instanceof java.net.SocketTimeoutException ||
+                cause instanceof java.net.UnknownHostException ||
+                cause instanceof java.io.EOFException ||
+                cause instanceof okhttp3.internal.http2.ConnectionShutdownException ||
+                (cause instanceof java.io.InterruptedIOException &&
+                    cause.getMessage() != null &&
+                    cause.getMessage().toLowerCase(java.util.Locale.US).contains("timeout")) ||
+                // Conscrypt reports a connection reset during TLS reads as a bare SSLException.
+                (cause instanceof javax.net.ssl.SSLException &&
+                    !(cause instanceof javax.net.ssl.SSLHandshakeException) &&
+                    isTlsConnectionDrop(cause.getMessage())) ||
+                // A body cut short by a dropped connection.
+                (cause instanceof java.net.ProtocolException &&
+                    cause.getMessage() != null &&
+                    cause.getMessage().contains("unexpected end of stream"))
+            ) return true;
+        }
+        return false;
+    }
+
+    /**
+     * True when a short transfer stopped before the length the server advertised for this response.
+     * A 206 that carries its whole advertised range but less than the full file is a server answer.
+     */
+    static boolean isManifestBodyCut(
+        long actualTotalBytes,
+        int responseCode,
+        String contentRangeHeader,
+        long writeOffset,
+        long responseBodyLength
+    ) {
+        if (responseCode == HttpURLConnection.HTTP_PARTIAL) {
+            ContentRangeInfo range = parseContentRange(contentRangeHeader);
+            if (range != null) {
+                return actualTotalBytes - writeOffset < range.end - range.start + 1;
+            }
+            return responseBodyLength >= 0 && actualTotalBytes - writeOffset < responseBodyLength;
+        }
+        return responseBodyLength >= 0 && actualTotalBytes < responseBodyLength;
     }
 
     static int classifyManifestTransferCompleteness(
@@ -3326,6 +3407,7 @@ public class DownloadService extends Worker {
             maxUncompressedBytes,
             shouldStop,
             true,
+            null,
             null
         );
     }
@@ -3343,7 +3425,8 @@ public class DownloadService extends Worker {
         long maxUncompressedBytes,
         BooleanSupplier shouldStop,
         boolean allowEngine,
-        boolean[] engineBodyFailed
+        boolean[] engineBodyFailed,
+        ManifestRetries retries
     ) throws Exception {
         debugManifestFile("downloadAndVerify ", downloadUrl);
 
@@ -3378,7 +3461,11 @@ public class DownloadService extends Worker {
             if (existing > 0) {
                 builder.header("Range", "bytes=" + existing + "-");
             }
-            try (Response response = executeTrackedCall(sharedClient.newCall(builder.build()), shouldStop)) {
+            Call call = sharedClient.newCall(builder.build());
+            try (
+                ManifestRetries.ProbeTimeout watchdog = retries == null ? null : retries.watchProbe(call::cancel);
+                Response response = executeTrackedCall(call, shouldStop)
+            ) {
                 final boolean servedByEngine = Http3.servedByEngine(response);
                 int code = response.code();
                 if (code == 416 && existing > 0) {
@@ -3522,7 +3609,9 @@ public class DownloadService extends Worker {
                         } else {
                             keepPartial = true;
                         }
-                        throw new DownloadRetryException("incomplete_download");
+                        throw DownloadRetryException.incompleteBody(
+                            isManifestBodyCut(actualTotalBytes, code, contentRangeHeader, writeOffset, contentLength)
+                        );
                     } else if (completeness > 0) {
                         if (servedByEngine && engineBodyFailed != null) {
                             engineBodyFailed[0] = true;
@@ -3532,8 +3621,14 @@ public class DownloadService extends Worker {
                         throw new DownloadRetryException("corrupt_content_range", null, true);
                     }
                 }
+            } catch (IOException error) {
+                if (call.isCanceled() && retries != null && retries.remainingProbeMillis() == 0) {
+                    throw new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR, error);
+                }
+                throw error;
             }
 
+            if (retries != null && !retries.succeeded()) throw new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR);
             if (inlineBytes != null) {
                 // Complete HTTP 200 body fits in memory (response already closed): skip partial/workFile round-trips.
                 String wireSha256 = CryptoCipher.sha256Hex(inlineBytes, 0, inlineBytes.length);
