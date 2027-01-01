@@ -6982,7 +6982,7 @@ public class CapgoUpdater {
 
                         this.writePendingDeleteIds(admissionEditor, PENDING_DELETE_IDS, pendingIds);
                         this.writePendingDeleteIds(admissionEditor, PENDING_DELETE_NO_CANCEL_IDS, noCancelIds);
-                        if (!admissionEditor.commit()) {
+                        if (!this.commitPrefs(admissionEditor)) {
                             logger.error("Failed to persist batch pending deletion markers, aborting disk delete");
                             return;
                         }
@@ -7075,7 +7075,7 @@ public class CapgoUpdater {
                                 }
                                 this.writePendingDeleteIds(finalizeEditor, PENDING_DELETE_IDS, pendingIds);
                                 this.writePendingDeleteIds(finalizeEditor, PENDING_DELETE_NO_CANCEL_IDS, noCancelIds);
-                                ok[0] = finalizeEditor.commit();
+                                ok[0] = this.commitPrefs(finalizeEditor);
                             }
                         });
                         finalizedCommitted = ok[0];
@@ -7101,7 +7101,7 @@ public class CapgoUpdater {
                             for (final AdmittedBatchDelete item : needMarkerRepair) {
                                 stageBundleInfoDeletionUpdate(repairEditor, item.id, item.deleted.setStatus(BundleStatus.DELETING));
                             }
-                            repairEditor.commit();
+                            this.commitPrefs(repairEditor);
                         });
                     }
                 } finally {

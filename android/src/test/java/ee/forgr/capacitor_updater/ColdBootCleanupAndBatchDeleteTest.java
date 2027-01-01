@@ -343,6 +343,12 @@ public class ColdBootCleanupAndBatchDeleteTest {
         verify(h.updater, never()).deleteDirectory(any(File.class));
         assertTrue(dirA.exists());
         assertTrue(dirB.exists());
+
+        // The failed admission commit must be tracked so a later identical save retries the disk write.
+        h.commitCalls.set(0);
+        final BundleInfo same = h.updater.getBundleInfo("adm0000001");
+        assertTrue(h.updater.saveBundleInfo("adm0000001", same));
+        assertEquals("Identical save after a failed batch commit must repair disk", 1, h.commitCalls.get());
     }
 
     @Test
