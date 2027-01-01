@@ -917,6 +917,8 @@ final class UpdateLifecycleTests: XCTestCase {
         for seed in 0..<300 {
             let mode = ["always", "onLaunch", "atInstall"][seed % 3]
             plugin = LifecyclePlugin()
+            // Thousands of info lines dominate this test on a slow CI runner.
+            plugin.useQuietTestLogger()
             updater = LifecycleCapgoUpdater()
             updater.setLogger(Logger.quietForTests("UpdateLifecycleTests"))
             plugin.implementation = updater
