@@ -43,7 +43,16 @@ function checkCoreShardCoverage() {
       encoding: "utf8",
     });
     for (const test of output.trim().split("\n")) {
-      counts.set(test, (counts.get(test) ?? 0) + 1);
+      if (test.startsWith(prefix)) {
+        counts.set(test, (counts.get(test) ?? 0) + 1);
+        continue;
+      }
+      // The script also emits whole classes that have no shard of their own.
+      const name = test.replace("-only-testing:CapacitorUpdaterPluginTests/", "");
+      if (listed.has(name)) {
+        throw new Error(`${name} is selected by more than one CI shard.`);
+      }
+      listed.add(name);
     }
   }
   if (counts.size !== expected.size || [...expected].some((test) => counts.get(test) !== 1)) {

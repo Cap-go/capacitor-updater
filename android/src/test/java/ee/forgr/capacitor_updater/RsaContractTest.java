@@ -101,8 +101,15 @@ public class RsaContractTest {
             String checksumHex = testCase.getJSONObject("input").getString("checksumHex");
             String expectedDecryptedHex = testCase.getJSONObject("expect").getString("decryptedHex");
 
+            // Older CLIs sign only the plaintext digest, so there is no ciphertext digest to compare.
+            JSONObject expect = testCase.getJSONObject("expect");
+            String expectedCiphertextHex = expect.isNull("ciphertextHex") ? null : expect.getString("ciphertextHex");
+
             String result = CryptoCipher.decryptChecksum(checksumHex, publicKeyPem);
             assertEquals(id, expectedDecryptedHex, result);
+            CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(checksumHex, publicKeyPem);
+            assertEquals(id, expectedDecryptedHex, signed.plain);
+            assertEquals(id, expectedCiphertextHex, signed.ciphertext);
         }
     }
 

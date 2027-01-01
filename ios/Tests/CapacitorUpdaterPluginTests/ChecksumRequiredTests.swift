@@ -47,6 +47,11 @@ final class ChecksumRequiredTests: XCTestCase {
     }
 
     private final class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
+        override init() {
+            super.init()
+            useQuietTestLogger()
+        }
+
         override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
             work()
         }

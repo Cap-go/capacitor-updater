@@ -10,6 +10,7 @@ import Foundation
 /// A refused redirect cancels the task, so callers see a transport error instead of the 3xx body.
 final class RedirectPolicyDelegate: NSObject, URLSessionTaskDelegate {
     private let lock = NSLock()
+    private var dataDelegates: [Int: URLSessionDataDelegate] = [:]
     private var allowDowngrade = false
     private var httpsOnlyEnabled = true
     /// When true every redirect target must be https, whatever `allowHttpsToHttpRedirect` says.
@@ -69,6 +70,45 @@ final class RedirectPolicyDelegate: NSObject, URLSessionTaskDelegate {
             return
         }
         completionHandler(request)
+    }
+}
+
+/// Per-task delegates need iOS 15. Before that the session delegate hands the callbacks of a streaming download to the
+/// delegate registered for its task. Tasks without one (completion handlers, or iOS 15+) are not affected.
+/// Metrics are not forwarded: implementing that callback would collect them for every task of the session.
+extension RedirectPolicyDelegate: URLSessionDataDelegate {
+    /// Must be called before the task is resumed. The entry is dropped when the task completes.
+    func setDataDelegate(_ delegate: URLSessionDataDelegate, for task: URLSessionTask) {
+        lock.lock()
+        dataDelegates[task.taskIdentifier] = delegate
+        lock.unlock()
+    }
+
+    private func dataDelegate(for task: URLSessionTask, remove: Bool = false) -> URLSessionDataDelegate? {
+        lock.lock()
+        defer { lock.unlock() }
+        return remove ? dataDelegates.removeValue(forKey: task.taskIdentifier) : dataDelegates[task.taskIdentifier]
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let delegate = dataDelegate(for: dataTask) else {
+            completionHandler(.allow)
+            return
+        }
+        delegate.urlSession?(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        dataDelegate(for: dataTask)?.urlSession?(session, dataTask: dataTask, didReceive: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        dataDelegate(for: task, remove: true)?.urlSession?(session, task: task, didCompleteWithError: error)
     }
 }
 

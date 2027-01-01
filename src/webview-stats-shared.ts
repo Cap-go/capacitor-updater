@@ -119,10 +119,17 @@ export function asStack(value: unknown): string {
   }
 }
 
-export function installErrorCaptureListeners(win: CapStatsWindow, emit: (payload: ReporterPayload) => void): void {
+export function installErrorCaptureListeners(
+  win: CapStatsWindow,
+  emit: (payload: ReporterPayload) => void,
+  canCapture: () => boolean = () => getReportsSentCount(win) < MAX_REPORTS,
+): void {
   win.addEventListener(
     'error',
     (event: Event) => {
+      if (!canCapture()) {
+        return;
+      }
       const errorEvent = event as ErrorEvent;
       const target = errorEvent?.target as (EventTarget & { src?: string; href?: string; tagName?: string }) | null;
       if (target && target !== win && (target.src || target.href)) {
@@ -149,6 +156,9 @@ export function installErrorCaptureListeners(win: CapStatsWindow, emit: (payload
   win.addEventListener(
     'unhandledrejection',
     (event: Event) => {
+      if (!canCapture()) {
+        return;
+      }
       const reason = (event as PromiseRejectionEvent)?.reason;
       emit({
         type: 'unhandled_rejection',
@@ -162,6 +172,9 @@ export function installErrorCaptureListeners(win: CapStatsWindow, emit: (payload
   document.addEventListener(
     'securitypolicyviolation',
     (event: Event) => {
+      if (!canCapture()) {
+        return;
+      }
       const cspEvent = event as SecurityPolicyViolationEvent;
       emit({
         type: 'security_policy_violation',
