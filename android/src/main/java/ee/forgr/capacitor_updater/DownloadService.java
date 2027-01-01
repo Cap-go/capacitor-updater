@@ -474,6 +474,11 @@ public class DownloadService extends Worker {
                 // Network interceptor: runs once per hop, so a redirect to http is rejected here too.
                 assertHttpsAllowed(chain.request());
                 Response response = chain.proceed(chain.request());
+                // Record serial hops even if a later hop fails and the response chain never reaches the worker.
+                ManifestConcurrency concurrency = chain.request().tag(ManifestConcurrency.class);
+                if (concurrency != null && !ManifestConcurrency.isMultiplexed(response.protocol())) {
+                    concurrency.observe(response.protocol());
+                }
                 if (isHttpsToHttpRedirect(response)) {
                     if (requiresHttps(chain.request())) {
                         String location = response.header("Location");
@@ -3460,7 +3465,10 @@ public class DownloadService extends Worker {
                 keepPartial = false;
                 throw new IOException("File exceeds maximum uncompressed size (" + transferMaxBytes + " bytes)");
             }
-            Request.Builder builder = new Request.Builder().url(downloadUrl).tag(ManifestTransport.class, recoveredTransport);
+            Request.Builder builder = new Request.Builder()
+                .url(downloadUrl)
+                .tag(ManifestTransport.class, recoveredTransport)
+                .tag(ManifestConcurrency.class, concurrency);
             if (allowEngine) {
                 Http3.markDownload(builder);
             }

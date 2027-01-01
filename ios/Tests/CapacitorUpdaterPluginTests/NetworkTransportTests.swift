@@ -1849,11 +1849,15 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["http/1.1", "h2"]), "http/1.1")
         XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", "http/1.0", "h2"]), "http/1.0")
         XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h2", "h3"]), "h3")
-        // A redirect hop over h3 followed by a local-cache transaction with no protocol keeps "h3".
-        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", nil]), "h3")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", nil]), "unknown")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["", "h2"]), "unknown")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h2"], redirectCount: 1), "unknown")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", "h2"], redirectCount: 1), "h2")
+        XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("h3-unknown"))
+        XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("quic-unknown"))
         XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["http/1.1", ""]), "http/1.1")
         XCTAssertNil(CapgoUpdater.networkProtocol(of: []))
-        XCTAssertNil(CapgoUpdater.networkProtocol(of: [nil]))
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: [nil]), "unknown")
     }
 
     func testPlainHttpDownloadStillWorksWithHTTP3Enabled() throws {

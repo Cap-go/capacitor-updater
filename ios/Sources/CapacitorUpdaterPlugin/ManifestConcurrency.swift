@@ -47,7 +47,8 @@ final class ManifestConcurrencyPolicy {
     /// ALPN names reported by URLSession metrics: "h2", "h3" (and draft "h3-29"), or "http/1.1".
     static func isMultiplexed(_ protocolName: String) -> Bool {
         let name = protocolName.lowercased()
-        return name == "h2" || name.hasPrefix("h3") || name.hasPrefix("quic")
+        if name == "h2" || name == "h3" || name == "quic" || name == "quic/1+spdy/3" { return true }
+        return name.hasPrefix("h3-") && name.count > 3 && name.utf8.dropFirst(3).allSatisfy { (48...57).contains($0) }
     }
 
     func beginRun(_ id: String) {

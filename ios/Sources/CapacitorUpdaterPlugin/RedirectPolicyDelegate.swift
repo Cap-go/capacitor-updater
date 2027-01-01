@@ -88,11 +88,18 @@ final class DownloadMetricsDelegate: NSObject, URLSessionTaskDelegate {
 extension CapgoUpdater {
     /// Prefer any serial hop over the final negotiated protocol. Ignore cache-only transactions.
     static func networkProtocol(of metrics: URLSessionTaskMetrics) -> String? {
-        return networkProtocol(of: metrics.transactionMetrics.map { $0.networkProtocolName })
+        let transactions = metrics.transactionMetrics
+        let network = transactions.filter { $0.resourceFetchType != .localCache }
+        return networkProtocol(of: network.map { $0.networkProtocolName }, redirectCount: metrics.redirectCount)
     }
 
-    static func networkProtocol(of names: [String?]) -> String? {
-        let protocols = names.compactMap { $0 }.filter { !$0.isEmpty }
-        return protocols.first { !ManifestConcurrencyPolicy.isMultiplexed($0) } ?? protocols.last
+    static func networkProtocol(of names: [String?], redirectCount: Int = 0) -> String? {
+        // A missing network hop or ALPN cannot prove that the entire chain was multiplexed.
+        if redirectCount > 0 && names.count <= redirectCount { return "unknown" }
+        for name in names {
+            guard let name, !name.isEmpty else { return "unknown" }
+            if !ManifestConcurrencyPolicy.isMultiplexed(name) { return name }
+        }
+        return names.last ?? nil
     }
 }

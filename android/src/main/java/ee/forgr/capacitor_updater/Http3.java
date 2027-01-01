@@ -383,11 +383,11 @@ final class Http3 {
             return Protocol.HTTP_1_1;
         }
         String value = negotiated.toLowerCase(Locale.ROOT);
-        if (value.startsWith("h3") || value.startsWith("quic")) {
-            return Protocol.QUIC;
-        }
         if (value.equals("h2")) {
             return Protocol.HTTP_2;
+        }
+        if (value.equals("h3") || value.matches("h3-[0-9]+") || value.equals("quic") || value.equals("quic/1+spdy/3")) {
+            return Protocol.QUIC;
         }
         if (value.equals("http/1.0")) {
             return Protocol.HTTP_1_0;
