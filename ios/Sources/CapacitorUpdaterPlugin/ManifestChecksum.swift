@@ -6,7 +6,7 @@ enum ManifestChecksumError: Error {
 
 extension CapgoUpdater {
     func verifyManifest(_ entries: [ManifestEntry]?, version: String?, checksum: Any?) throws {
-        if checksum == nil && (!requireManifestChecksum || entries?.isEmpty != false) {
+        if (checksum == nil || checksum is NSNull) && (!requireManifestChecksum || entries?.isEmpty != false) {
             return
         }
         guard let expected = checksum as? String, let entries, !entries.isEmpty, let version else {

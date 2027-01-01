@@ -28,6 +28,10 @@ public class ManifestChecksumTest {
         ManifestChecksum.verify("1.2.3", entries, signed, key, true);
         ManifestChecksum.verify("1.2.3", entries, null, key, false);
         ManifestChecksum.verify("1.2.3", null, null, key, true);
+        ManifestChecksum.verify("1.2.3", entries, JSONObject.NULL, key, false);
+        ManifestChecksum.verify("1.2.3", null, JSONObject.NULL, key, true);
+        assertThrows(IOException.class, () -> ManifestChecksum.verify("1.2.3", entries, JSONObject.NULL, key, true));
+        assertThrows(IOException.class, () -> ManifestChecksum.verify("1.2.3", entries, false, key, false));
         assertThrows(IOException.class, () -> ManifestChecksum.verify("1.2.3", entries, null, key, true));
         assertThrows(IOException.class, () -> ManifestChecksum.verify("1.2.3", entries, digest, key, false));
         assertThrows(IOException.class, () -> ManifestChecksum.verify("1.2.4", entries, signed, key, false));

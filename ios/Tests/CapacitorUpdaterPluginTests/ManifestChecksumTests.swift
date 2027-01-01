@@ -20,7 +20,10 @@ final class ManifestChecksumTests: XCTestCase {
         ]
         let digest = "14e626e3afa798346fbdb0d303f51e301e1a2ad167fda6be3bbcdbd5998962e1"
         try updater.verifyManifest(entries, version: "1.2.3", checksum: nil)
+        try updater.verifyManifest(entries, version: "1.2.3", checksum: NSNull())
         updater.requireManifestChecksum = true
+        try updater.verifyManifest(nil, version: "1.2.3", checksum: NSNull())
+        XCTAssertThrowsError(try updater.verifyManifest(entries, version: "1.2.3", checksum: NSNull()))
         try updater.verifyManifest(nil, version: "1.2.3", checksum: nil)
         XCTAssertThrowsError(try updater.verifyManifest(entries, version: "1.2.3", checksum: nil))
         try updater.verifyManifest(entries, version: "1.2.3", checksum: digest)

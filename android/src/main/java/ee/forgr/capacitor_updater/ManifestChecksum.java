@@ -20,7 +20,7 @@ final class ManifestChecksum {
     }
 
     static void verify(String version, JSONArray manifest, Object checksum, String publicKey, boolean required) throws IOException {
-        if (checksum == null && (!required || manifest == null || manifest.length() == 0)) {
+        if ((checksum == null || checksum == JSONObject.NULL) && (!required || manifest == null || manifest.length() == 0)) {
             return;
         }
         if (!(checksum instanceof String expected) || manifest == null || manifest.length() == 0 || version == null) {
