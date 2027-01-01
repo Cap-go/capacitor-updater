@@ -268,6 +268,11 @@ public class ColdStartPreviewAndBundleCacheTest {
         seedBundle(versionsDir, seedEditor, "del-bundle", "1.2.0", BundleStatus.DELETED, true, true);
         seedBundle(versionsDir, seedEditor, "missing-dir", "1.3.0", BundleStatus.SUCCESS, false, false);
         seedBundle(versionsDir, seedEditor, "no-index", "1.4.0", BundleStatus.SUCCESS, true, false);
+        seedBundle(versionsDir, seedEditor, "mismatch", "1.7.0", BundleStatus.SUCCESS, true, true);
+        seedEditor.putString(
+            "mismatch_info",
+            new BundleInfo("other-id", "1.7.0", BundleStatus.SUCCESS, new Date(), "sum-mismatch").toString()
+        );
 
         final JSONObject sessions = new JSONObject()
             .put(BundleInfo.ID_BUILTIN, new JSONObject().put("name", "Builtin").put("lastUsedAt", "2026-01-01T00:00:00.000Z"))
@@ -292,6 +297,7 @@ public class ColdStartPreviewAndBundleCacheTest {
             .put("del-bundle", new JSONObject().put("name", "Del"))
             .put("missing-dir", new JSONObject().put("name", "Missing"))
             .put("no-index", new JSONObject().put("name", "NoIndex").put("lastUsedAt", "2026-01-01T06:00:00.000Z"))
+            .put("mismatch", new JSONObject().put("name", "Mismatch"))
             .put("../escape", new JSONObject().put("name", "Escape"));
         seedEditor.putString(PREVIEW_SESSIONS_KEY, sessions.toString());
         assertTrue(seedEditor.commit());
@@ -340,6 +346,7 @@ public class ColdStartPreviewAndBundleCacheTest {
         assertNull(storedPreviewInfo.invoke(plugin, "err-bundle"));
         assertNull(storedPreviewInfo.invoke(plugin, "del-bundle"));
         assertNull(storedPreviewInfo.invoke(plugin, "missing-dir"));
+        assertNull(storedPreviewInfo.invoke(plugin, "mismatch"));
         assertNull(storedPreviewInfo.invoke(plugin, "../escape"));
 
         verify(updater, never()).list(anyBoolean());

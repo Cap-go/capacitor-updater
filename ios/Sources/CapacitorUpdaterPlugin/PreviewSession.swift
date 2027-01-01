@@ -179,7 +179,7 @@ extension CapacitorUpdaterPlugin {
         if bundle.isDeleted() || bundle.isErrorStatus() {
             return false
         }
-        return bundle.isBuiltin() || self.implementation.hasListedBundleEntry(id: id)
+        return bundle.isBuiltin() || (id == bundle.getId() && self.implementation.hasListedBundleEntry(id: id))
     }
 
     private func previewInfo(

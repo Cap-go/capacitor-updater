@@ -155,6 +155,7 @@ final class PreviewLookupPerformanceTests: XCTestCase {
         let deletedId = "\(salt)de"
         let missingDirId = "\(salt)mi"
         let missingIndexId = "\(salt)ni"
+        let mismatchId = "\(salt)mm"
         updater.currentBundleIdValue = currentId
 
         let fixtures = [
@@ -164,11 +165,21 @@ final class PreviewLookupPerformanceTests: XCTestCase {
             BundleFixture(id: errorId, version: "1.1.0", status: .ERROR, createDir: true, createIndex: true),
             BundleFixture(id: deletedId, version: "1.2.0", status: .DELETED, createDir: true, createIndex: true),
             BundleFixture(id: missingDirId, version: "1.3.0", status: .SUCCESS, createDir: false, createIndex: false),
-            BundleFixture(id: missingIndexId, version: "1.4.0", status: .SUCCESS, createDir: true, createIndex: false)
+            BundleFixture(id: missingIndexId, version: "1.4.0", status: .SUCCESS, createDir: true, createIndex: false),
+            BundleFixture(id: mismatchId, version: "1.7.0", status: .SUCCESS, createDir: true, createIndex: true)
         ]
         for fixture in fixtures {
             try seedBundle(updater: updater, fixture: fixture)
         }
+        let mismatched = BundleInfo(
+            id: "\(salt)xx",
+            version: "1.7.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "sum-\(mismatchId)"
+        )
+        try UserDefaults.standard.setObj(mismatched, forKey: "\(mismatchId)_info")
+        seededIds.append(mismatchId)
 
         UserDefaults.standard.set([
             BundleInfo.ID_BUILTIN: ["name": "Builtin", "lastUsedAt": "2026-01-01T00:00:00.000Z"],
@@ -178,7 +189,8 @@ final class PreviewLookupPerformanceTests: XCTestCase {
             errorId: ["name": "Error"],
             deletedId: ["name": "Deleted"],
             missingDirId: ["name": "MissingDir"],
-            missingIndexId: ["name": "MissingIndex", "lastUsedAt": "2026-01-01T06:00:00.000Z"]
+            missingIndexId: ["name": "MissingIndex", "lastUsedAt": "2026-01-01T06:00:00.000Z"],
+            mismatchId: ["name": "Mismatch"]
         ], forKey: previewSessionsKey)
 
         let plugin = CapacitorUpdaterPlugin()
@@ -199,6 +211,7 @@ final class PreviewLookupPerformanceTests: XCTestCase {
         XCTAssertNil(plugin.storedPreviewInfo(id: errorId))
         XCTAssertNil(plugin.storedPreviewInfo(id: deletedId))
         XCTAssertNil(plugin.storedPreviewInfo(id: missingDirId))
+        XCTAssertNil(plugin.storedPreviewInfo(id: mismatchId))
 
         XCTAssertEqual(updater.listCalls, 0)
         XCTAssertGreaterThan(updater.hasListedBundleEntryCalls, 0)
