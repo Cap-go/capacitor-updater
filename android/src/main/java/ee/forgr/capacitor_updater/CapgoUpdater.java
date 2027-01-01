@@ -8885,10 +8885,12 @@ public class CapgoUpdater {
     }
 
     private void cacheBundleInfo(final String id, final String rawJson, final BundleInfo bundleInfo) {
-        if (this.bundleInfoCache.size() >= BUNDLE_INFO_CACHE_MAX_ENTRIES && !this.bundleInfoCache.containsKey(id)) {
-            this.bundleInfoCache.clear();
+        synchronized (this.bundleInfoCache) {
+            if (this.bundleInfoCache.size() >= BUNDLE_INFO_CACHE_MAX_ENTRIES && !this.bundleInfoCache.containsKey(id)) {
+                this.bundleInfoCache.clear();
+            }
+            this.bundleInfoCache.put(id, new CachedBundleInfo(rawJson, bundleInfo));
         }
-        this.bundleInfoCache.put(id, new CachedBundleInfo(rawJson, bundleInfo));
     }
 
     int getBundleInfoCacheSizeForTesting() {
