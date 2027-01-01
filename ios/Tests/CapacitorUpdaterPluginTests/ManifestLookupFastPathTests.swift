@@ -509,6 +509,16 @@ extension ManifestLookupFastPathTests {
         XCTAssertThrowsError(try CapgoUpdater.resolveManifestTargetPath(baseDirectory: bundle, fileName: "../\u{0301}x.js"))
     }
 
+    func testLookupAndDownloadRejectBackslashFollowedByCombiningMark() throws {
+        let bundle = tempRoot.appendingPathComponent("backslash-mark-bundle")
+        try fileManager.createDirectory(at: bundle.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        let fileName = "assets/\\\u{0301}x.js"
+
+        XCTAssertThrowsError(try CapgoUpdater.normalizeManifestRelativePath(fileName))
+        XCTAssertThrowsError(try CapgoUpdater.resolveManifestTargetPath(baseDirectory: bundle, fileName: fileName))
+        XCTAssertNil(CapgoUpdater.resolveCurrentBundleFile(bundleRoot: bundle, fileName: fileName))
+    }
+
     func testCacheSnapshotMissesBecomeLiveAfterCacheDirectoryChanges() throws {
         let isolatedCache = tempRoot.appendingPathComponent("snapshot-live-cache")
         try fileManager.createDirectory(at: isolatedCache, withIntermediateDirectories: true)

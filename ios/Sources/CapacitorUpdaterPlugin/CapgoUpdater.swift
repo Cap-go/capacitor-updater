@@ -421,7 +421,8 @@ import UIKit
         if relativePath.isEmpty {
             throw SecurePathError.emptyPath
         }
-        if relativePath.contains("\\") || relativePath.contains("\0") {
+        // Scan UTF-8 bytes: a `\` or NUL followed by a combining mark is one Swift `Character`.
+        if relativePath.utf8.contains(0x5C) || relativePath.utf8.contains(0x00) {
             throw SecurePathError.windowsPath
         }
         if containsPathTraversalSegment(relativePath) {
@@ -519,7 +520,7 @@ import UIKit
         if bundleId.isEmpty {
             throw SecurePathError.emptyPath
         }
-        if bundleId.contains("\\") || bundleId.contains("\0") {
+        if bundleId.utf8.contains(0x5C) || bundleId.utf8.contains(0x00) {
             throw SecurePathError.windowsPath
         }
         if (bundleId as NSString).isAbsolutePath {
@@ -2322,7 +2323,7 @@ import UIKit
     /// A lexical check alone is not enough: with `m -> .`, the target `m/..` normalizes to the link folder but
     /// physically resolves to its parent.
     static func isSafeZipSymlinkTarget(_ target: String) -> Bool {
-        if target.isEmpty || target.contains("\0") || target.contains("\\") {
+        if target.isEmpty || target.utf8.contains(0x00) || target.utf8.contains(0x5C) {
             return false
         }
         if (target as NSString).isAbsolutePath {
