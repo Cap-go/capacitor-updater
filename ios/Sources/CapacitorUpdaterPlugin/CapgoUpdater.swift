@@ -2531,6 +2531,11 @@ import UIKit
         return !entries.contains(where: { $0.type == .symlink })
     }
 
+    #if DEBUG
+    /// Test-only override for the parallel unzip collision key, used to exercise the EEXIST ordered fallback.
+    static var parallelZipTargetKeyOverride: ((String) -> String)?
+    #endif
+
     private struct ZipOpenFailure: Error {
         let code: Int32
     }
@@ -2582,7 +2587,11 @@ import UIKit
                 directories.insert(parentRel)
             }
             if entry.type == .file {
-                guard targets.insert(Self.fastCaseFolded(normalizedRel, knownASCII: isASCII)).inserted else { return nil }
+                var key = Self.fastCaseFolded(normalizedRel, knownASCII: isASCII)
+                #if DEBUG
+                if let override = Self.parallelZipTargetKeyOverride { key = override(normalizedRel) }
+                #endif
+                guard targets.insert(key).inserted else { return nil }
                 files.append((entry, URL(fileURLWithPath: rootPrefix + normalizedRel)))
             }
         }

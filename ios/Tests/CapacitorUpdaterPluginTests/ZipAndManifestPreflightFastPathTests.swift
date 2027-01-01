@@ -125,6 +125,37 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("evil").path))
     }
 
+    func testParallelExtractFallsBackToOrderedWhenFilesystemNamesCollideDespiteDistinctKeys() throws {
+        // Simulate collision keys that disagree with the filesystem, so the parallel create hits EEXIST.
+        let probe = root.appendingPathComponent("case-probe")
+        try Data().write(to: probe)
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: root.appendingPathComponent("CASE-PROBE").path),
+            "Requires a case-insensitive filesystem"
+        )
+        CapgoUpdater.parallelZipTargetKeyOverride = { $0 }
+        defer { CapgoUpdater.parallelZipTargetKeyOverride = nil }
+        let base = root.appendingPathComponent("bundles")
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
+
+        var writer = TestZipWriter()
+        writer.addFile("App.js", Data("first".utf8))
+        for index in 0..<32 {
+            writer.addFile("assets/\(index).js", Data([UInt8(index)]))
+        }
+        writer.addFile("APP.js", Data("second".utf8))
+        let zip = root.appendingPathComponent("fs-collision.zip")
+        try writer.write(to: zip)
+        try updater.saveDownloaded(sourceZip: zip, id: "fs-collision", base: base, notify: false)
+
+        let bundle = base.appendingPathComponent("fs-collision")
+        XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("APP.js")), Data("second".utf8))
+        XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("assets/31.js")), Data([31]))
+        let topLevel = try FileManager.default.contentsOfDirectory(atPath: bundle.path).filter { $0.lowercased() == "app.js" }
+        XCTAssertEqual(topLevel.count, 1)
+    }
+
     func testBuiltinFileMatchesFastPathParityAndPrefixCacheInvalidation() throws {
         let builtinA = root.appendingPathComponent("publicA")
         let builtinB = root.appendingPathComponent("publicB")
