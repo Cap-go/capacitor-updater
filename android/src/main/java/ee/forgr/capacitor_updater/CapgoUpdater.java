@@ -1771,7 +1771,7 @@ public class CapgoUpdater {
         }
     }
 
-    private void removeCappedInterruptedBundleFiles(final String id, final String version) {
+    void removeCappedInterruptedBundleFiles(final String id, final String version) {
         deleteLock.lock();
         try {
             final BundleInfo currentInfo = this.getBundleInfo(id);

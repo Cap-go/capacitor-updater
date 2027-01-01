@@ -8404,7 +8404,7 @@ import UIKit
     /// Returns true if the bundle qualified as capped interrupted (so callers deferring the manifest partial sweep
     /// know to include its owner key in the single batch scan).
     @discardableResult
-    private func removeCappedInterruptedBundleFilesLocked(
+    func removeCappedInterruptedBundleFilesLocked(
         id: String,
         version: String,
         deferManifestPartialSweep: Bool = false
@@ -8421,6 +8421,12 @@ import UIKit
             Self.removeManifestPartials(in: cacheFolder, ownedByKeys: [CryptoCipher.shortPathKey(id)])
         }
         return true
+    }
+
+    func removeCappedInterruptedBundleFilesForTesting(id: String, version: String) {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        _ = self.removeCappedInterruptedBundleFilesLocked(id: id, version: version, deferManifestPartialSweep: true)
     }
 
     /// Removes manifest partial files owned by any of `ownerKeys` (16-char `shortPathKey(downloadId)` values)
@@ -8517,30 +8523,42 @@ import UIKit
             self.reset()
             return true
         }
+        var statsAction: String?
+        var oldVersionName: String?
+        self.deleteLock.lock()
         if bundleExists(id: id) {
             do {
                 try self.requireVersionNotBelowBuiltin(newBundle.getVersionName())
             } catch {
+                self.deleteLock.unlock()
                 return false
             }
             let currentBundleName = self.getCurrentBundle().getVersionName()
             guard let bundleDir = try? self.getBundleDirectory(id: id) else {
                 self.setBundleStatus(id: id, status: BundleStatus.ERROR)
+                self.deleteLock.unlock()
                 self.sendStats(action: "set_fail", versionName: newBundle.getVersionName())
                 return false
             }
             self.setCurrentBundle(bundle: bundleDir.path)
             self.setBundleStatus(id: id, status: BundleStatus.PENDING)
-            self.sendStats(action: "set", versionName: newBundle.getVersionName(), oldVersionName: currentBundleName)
-            return true
+            statsAction = "set"
+            oldVersionName = currentBundleName
+        } else {
+            self.setBundleStatus(id: id, status: BundleStatus.ERROR)
+            statsAction = "set_fail"
         }
-        self.setBundleStatus(id: id, status: BundleStatus.ERROR)
-        self.sendStats(action: "set_fail", versionName: newBundle.getVersionName())
-        return false
+        self.deleteLock.unlock()
+        if let statsAction {
+            self.sendStats(action: statsAction, versionName: newBundle.getVersionName(), oldVersionName: oldVersionName)
+        }
+        return statsAction == "set"
     }
 
     /// Stages a pending bundle without finalizing it, checking the version floor before changing the active path.
     func stagePendingReload(bundle: BundleInfo) -> Bool {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
         guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()) else {
             return false
         }
@@ -8557,6 +8575,8 @@ import UIKit
     /// Points the current bundle back at `bundle` without sending stats, after an
     /// install whose reload failed left the WebView on it.
     func restoreCurrentBundle(_ bundle: BundleInfo) {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
         if bundle.isBuiltin() {
             self.setCurrentBundle(bundle: "")
         } else if bundleExists(id: bundle.getId()),
@@ -8567,6 +8587,8 @@ import UIKit
 
     #if CAPGO_UPDATER_PREVIEW
     func stagePreviewFallbackReload(bundle: BundleInfo) -> Bool {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
         guard !bundle.isErrorStatus() else {
             return false
         }

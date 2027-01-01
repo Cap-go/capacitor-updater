@@ -251,6 +251,15 @@ final class ColdBootCacheAndMetadataCleanupTests: XCTestCase {
         updater.reconcileInterruptedDownloadsOnLaunch(rawBundles: updater.list(raw: true))
 
         XCTAssertTrue(fileManager.fileExists(atPath: currentDir.path))
+
+        UserDefaults.standard.set("", forKey: updater.CAP_SERVER_PATH)
+        updater.removeCappedInterruptedBundleFilesForTesting(id: currentId, version: version)
+        XCTAssertFalse(fileManager.fileExists(atPath: currentDir.path))
+        try fileManager.createDirectory(at: currentDir, withIntermediateDirectories: true)
+        try Data("<html>ok</html>".utf8).write(to: currentDir.appendingPathComponent("index.html"))
+        UserDefaults.standard.set(currentDir.path, forKey: updater.CAP_SERVER_PATH)
+        updater.removeCappedInterruptedBundleFilesForTesting(id: currentId, version: version)
+        XCTAssertTrue(fileManager.fileExists(atPath: currentDir.path))
     }
 
     func testSharedSnapshotDrainsPendingDeletesAndExcludesFromAllowedIds() throws {

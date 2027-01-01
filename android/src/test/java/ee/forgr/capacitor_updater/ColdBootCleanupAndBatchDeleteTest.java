@@ -229,6 +229,17 @@ public class ColdBootCleanupAndBatchDeleteTest {
         h.updater.reconcileInterruptedDownloadsOnLaunch();
 
         assertTrue("Current capped interrupted ERROR bundle directory must be kept", currentDir.exists());
+
+        // Recheck under deleteLock: even if the launch snapshot still names another current bundle,
+        // cleanup must keep a directory that became current before the locked removal.
+        h.store.put("server-path", "public");
+        h.updater.reconcileInterruptedDownloadsOnLaunch();
+        assertFalse("Capped interrupted ERROR directory is removed while it is not current", currentDir.exists());
+        assertTrue(currentDir.mkdirs() || currentDir.isDirectory());
+        Files.write(new File(currentDir, "index.html").toPath(), "<html>ok</html>".getBytes(StandardCharsets.UTF_8));
+        h.store.put("server-path", currentDir.getAbsolutePath());
+        h.updater.removeCappedInterruptedBundleFiles("cur0000001", "2.1.0");
+        assertTrue("Locked cleanup must keep a bundle that became current after the snapshot", currentDir.exists());
     }
 
     @Test
