@@ -68,6 +68,7 @@ function installMockBrowser(options: {
   stored?: { stack: string[]; index: number } | null;
   asyncGo?: boolean;
   throwOnSecondReplace?: boolean;
+  baseHref?: string;
 }): MockBrowserEnv {
   for (const key of globalKeys) {
     savedGlobals[key] = (globalThis as Record<string, unknown>)[key];
@@ -100,6 +101,21 @@ function installMockBrowser(options: {
 
   const setLocationPath = (urlPath: string) => {
     location.href = new URL(urlPath, origin).toString();
+  };
+
+  const resolveHistoryUrl = (url?: string | URL | null): { href: string; path: string } | null => {
+    if (url === undefined || url === null || url === '') {
+      return null;
+    }
+    const baseUrl = options.baseHref ? new URL(options.baseHref, origin).toString() : location.href;
+    const resolved = new URL(url instanceof URL ? url.toString() : url, baseUrl);
+    if (resolved.origin !== origin) {
+      throw new Error('SecurityError');
+    }
+    return {
+      href: resolved.toString(),
+      path: `${resolved.pathname}${resolved.search}${resolved.hash}`,
+    };
   };
 
   const dispatchWindowEvent = (event: MockEvent) => {
@@ -141,7 +157,8 @@ function installMockBrowser(options: {
         throw new Error('DataCloneError');
       }
       replaceCount += 1;
-      const next = url ? String(url) : browserStack[browserIndex];
+      const resolved = resolveHistoryUrl(url);
+      const next = resolved ? resolved.path : browserStack[browserIndex];
       originalReplaceCalls.push(next);
       if (options.throwOnSecondReplace && replaceCount === 2) {
         throw new Error('simulated replaceState error');
@@ -149,19 +166,28 @@ function installMockBrowser(options: {
       browserStack[browserIndex] = next;
       browserStates[browserIndex] = state ?? null;
       historyObj.state = state ?? null;
-      setLocationPath(next);
+      if (resolved) {
+        location.href = resolved.href;
+      } else {
+        setLocationPath(next);
+      }
     },
     pushState(state: unknown, _title: string, url?: string | URL | null) {
       if (typeof state === 'function') {
         throw new Error('DataCloneError');
       }
-      const next = url ? String(url) : browserStack[browserIndex];
+      const resolved = resolveHistoryUrl(url);
+      const next = resolved ? resolved.path : browserStack[browserIndex];
       originalPushCalls.push(next);
       browserStack.splice(browserIndex + 1, browserStack.length - (browserIndex + 1), next);
       browserStates.splice(browserIndex + 1, browserStates.length - (browserIndex + 1), state ?? null);
       browserIndex = browserStack.length - 1;
       historyObj.state = state ?? null;
-      setLocationPath(next);
+      if (resolved) {
+        location.href = resolved.href;
+      } else {
+        setLocationPath(next);
+      }
     },
     go(delta = 0) {
       goCalls.push(delta);
@@ -1569,6 +1595,30 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
   });
 
+  it('persists buffered iOS startup navigation after a transient read failure during deferred init', async () => {
+    const env = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
+    let failReads = true;
+    env.sessionStorage.getItem = (key: string) => {
+      if (failReads) {
+        throw new Error('SecurityError');
+      }
+      return origGet(key);
+    };
+    await loadHistoryFresh();
+    failReads = false;
+    env.history.pushState({}, '', '/one');
+    env.history.pushState({}, '', '/two');
+    await Promise.resolve();
+
+    getCallback()!({ enabled: true });
+    expect(JSON.parse(origGet('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/one', '/two'],
+      index: 2,
+    });
+  });
+
   it('discards buffered startup navigation and unpatches history when native flag is false', async () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
     const origPush = env.history.pushState;
@@ -2760,5 +2810,527 @@ describe('src/web.ts', () => {
     expect(caught).toBeInstanceOf(Error);
     expect((caught as Error).message).toBe('Cannot listChannels in web');
     expect((caught as { error?: string }).error).toBe('platform_not_supported');
+  });
+});
+
+describe('src/history.ts caching and fast paths', () => {
+  let restoreJsonParse: (() => void) | null = null;
+
+  afterEach(() => {
+    restoreJsonParse?.();
+    restoreJsonParse = null;
+  });
+
+  const setupActiveHistory = async (
+    initialPath: string,
+    stored: { stack: string[]; index: number } | null,
+    extra: { baseHref?: string } = {},
+  ) => {
+    const env = installMockBrowser({
+      initialPath,
+      readyState: 'complete',
+      keepFlag: true,
+      stored,
+      ...extra,
+    });
+    await loadHistoryFresh();
+    return env;
+  };
+
+  const spySessionStorage = (env: ReturnType<typeof installMockBrowser>, options: { failNextWrite?: boolean } = {}) => {
+    restoreJsonParse?.();
+    let getCalls = 0;
+    let setCalls = 0;
+    let parseCalls = 0;
+    let failNextWrite = options.failNextWrite ?? false;
+    const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
+    const origSet = env.sessionStorage.setItem.bind(env.sessionStorage);
+    const origParse = JSON.parse;
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+      parseCalls += 1;
+      return origParse(...args);
+    }) as typeof JSON.parse;
+    restoreJsonParse = () => {
+      JSON.parse = origParse;
+    };
+    env.sessionStorage.getItem = (key: string) => {
+      getCalls += 1;
+      return origGet(key);
+    };
+    env.sessionStorage.setItem = (key: string, value: string) => {
+      if (failNextWrite) {
+        failNextWrite = false;
+        throw new Error('QuotaExceededError');
+      }
+      setCalls += 1;
+      origSet(key, value);
+    };
+    return {
+      getCalls: () => getCalls,
+      setCalls: () => setCalls,
+      parseCalls: () => parseCalls,
+      writeExternal: (value: string) => origSet('__capgo_history_stack__', value),
+      readRaw: () => origGet('__capgo_history_stack__') ?? '',
+      readStored: () => origParse(origGet('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number },
+    };
+  };
+
+  it('avoids JSON.parse on cache hits and skips writes on same-URL and null-URL replaceState', async () => {
+    const initialStack = Array.from({ length: 100 }, (_, i) => `/p/${i}?tab=main`);
+    const env = await setupActiveHistory(initialStack[99], { stack: initialStack, index: 99 });
+    const spy = spySessionStorage(env);
+
+    for (let i = 0; i < 50; i += 1) {
+      env.history.replaceState({ scrollY: i }, '', initialStack[99]);
+      env.history.replaceState({ scrollY: i + 1 }, '', null);
+      env.history.replaceState({ scrollY: i + 2 }, '');
+    }
+
+    expect(spy.parseCalls()).toBe(0);
+    expect(spy.getCalls()).toBe(300);
+    expect(spy.setCalls()).toBe(0);
+    expect(spy.readStored()).toEqual({
+      stack: initialStack,
+      index: 99,
+    });
+  });
+
+  it('keeps exact JSON storage across rapid pushState evictions, URL-changing replaceState bursts, and popstate', async () => {
+    const initialStack = Array.from({ length: 20 }, (_, i) => `/init/${i}`);
+    const env = await setupActiveHistory(initialStack[19], { stack: initialStack, index: 19 });
+    const spy = spySessionStorage(env);
+
+    // Push past 100 entries and past the periodic 100-trim rebuild threshold, including special characters.
+    for (let i = 0; i < 230; i += 1) {
+      const url = i === 150 ? '/quote/"a"\\b?x=1&emoji=%F0%9F%9A%80' : `/route/${i}?q=${i}#top`;
+      env.history.pushState({ i }, '', url);
+    }
+    expect(spy.parseCalls()).toBe(0);
+    expect(spy.getCalls()).toBe(460);
+    expect(spy.setCalls()).toBe(230);
+
+    const afterPushesRaw = spy.readRaw();
+    const afterPushes = spy.readStored();
+    expect(afterPushes.stack).toHaveLength(100);
+    expect(afterPushes.index).toBe(99);
+    expect(afterPushes.stack[0]).toBe('/route/130?q=130#top');
+    expect(afterPushes.stack[20]).toBe('/quote/%22a%22/b?x=1&emoji=%F0%9F%9A%80');
+    expect(afterPushes.stack[99]).toBe('/route/229?q=229#top');
+    expect(afterPushesRaw).toBe(JSON.stringify(afterPushes));
+
+    // Rapid URL-changing replaceState burst at tail (exercises replaceJsonCache).
+    for (let i = 0; i < 25; i += 1) {
+      env.history.replaceState({ filter: i }, '', `/search?q=term-${i}&page=1`);
+    }
+    expect(spy.parseCalls()).toBe(0);
+    expect(spy.getCalls()).toBe(510);
+    expect(spy.setCalls()).toBe(255);
+    const afterReplacesRaw = spy.readRaw();
+    const afterReplaces = spy.readStored();
+    expect(afterReplaces.stack[99]).toBe('/search?q=term-24&page=1');
+    expect(afterReplacesRaw).toBe(JSON.stringify(afterReplaces));
+
+    // Popstate back to earlier entry, then duplicate popstate (no write), then middle replace, then branching push.
+    env.setLocationPath('/route/220?q=220#top');
+    env.dispatchWindowEvent(new MockEvent('popstate'));
+    const writesAfterBack = spy.setCalls();
+    env.dispatchWindowEvent(new MockEvent('popstate'));
+    expect(spy.setCalls()).toBe(writesAfterBack);
+
+    env.history.replaceState({ mid: true }, '', '/route/220?q=edited');
+    env.history.replaceState({ mid: 2 }, '', '/route/220?q=edited-2');
+    const afterMidRaw = spy.readRaw();
+    const afterMid = spy.readStored();
+    expect(afterMid.index).toBe(90);
+    expect(afterMid.stack[90]).toBe('/route/220?q=edited-2');
+    expect(afterMidRaw).toBe(JSON.stringify(afterMid));
+
+    env.history.pushState({ branch: true }, '', '/branched');
+    const afterBranch = spy.readStored();
+    expect(afterBranch.index).toBe(91);
+    expect(afterBranch.stack).toHaveLength(92);
+    expect(afterBranch.stack[91]).toBe('/branched');
+    expect(spy.parseCalls()).toBe(0);
+
+    // Popstate on a URL that appears more than once must bypass the unique-URL no-op shortcut.
+    env.history.pushState({ dup: 1 }, '', '/dup-pop');
+    env.history.pushState({ mid: 1 }, '', '/between-dup');
+    env.history.pushState({ dup: 2 }, '', '/dup-pop');
+    const writesBeforeDupPop = spy.setCalls();
+    env.dispatchWindowEvent(new MockEvent('popstate'));
+    expect(spy.setCalls()).toBe(writesBeforeDupPop + 1);
+    expect(spy.parseCalls()).toBe(0);
+  });
+
+  for (const badIndex of [0.5, 1.5]) {
+    it(`floors an externally written fractional index ${badIndex} and keeps saved entries`, async () => {
+      const env = await setupActiveHistory('/a', { stack: ['/a'], index: 0 });
+      const spy = spySessionStorage(env);
+      spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: badIndex }));
+      env.history.replaceState(null, '', '/changed');
+      const raw = env.sessionStorage.getItem('__capgo_history_stack__') ?? '';
+      expect(() => JSON.parse(raw)).not.toThrow();
+      const parsed = JSON.parse(raw) as { stack: string[]; index: number };
+      expect(Number.isInteger(parsed.index)).toBe(true);
+      expect(parsed.stack).toHaveLength(2);
+      expect(parsed.stack[parsed.index]).toBe('/changed');
+      // A follow-up replace must keep producing valid JSON (no stale fast-path cache).
+      env.history.replaceState(null, '', '/again');
+      const again = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '') as {
+        stack: string[];
+        index: number;
+      };
+      expect(again.index).toBe(parsed.index);
+      expect(again.stack[again.index]).toBe('/again');
+      expect(again.stack).toHaveLength(2);
+    });
+  }
+
+  it('keeps stored history valid JSON when an external write supplies a string index', async () => {
+    const env = await setupActiveHistory('/a', { stack: ['/a'], index: 0 });
+    const spy = spySessionStorage(env);
+    spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: '1' }));
+    env.history.replaceState(null, '', '/changed');
+    const raw = env.sessionStorage.getItem('__capgo_history_stack__') ?? '';
+    const parsed = JSON.parse(raw) as { stack: string[]; index: number };
+    expect(Number.isInteger(parsed.index)).toBe(true);
+    expect(parsed.stack[parsed.index]).toBe('/changed');
+  });
+
+  it('never throws out of pushState/replaceState when the stored stack cannot be reserialized', async () => {
+    const env = await setupActiveHistory('/start', { stack: ['/start'], index: 0 });
+    const spy = spySessionStorage(env);
+    spy.writeExternal('{"stack":["/a","/b"],"index":1}');
+    const originalStringify = JSON.stringify;
+    const faultHits = { push: 0, replace: 0 };
+    JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+      if (value === '/boom') {
+        faultHits.push += 1;
+        throw new RangeError('Maximum call stack size exceeded');
+      }
+      if (value === '/boom-replace') {
+        faultHits.replace += 1;
+        throw new RangeError('Maximum call stack size exceeded');
+      }
+      return (originalStringify as (...args: unknown[]) => string)(value, ...rest);
+    }) as typeof JSON.stringify;
+    try {
+      expect(() => env.history.pushState(null, '', '/boom')).not.toThrow();
+      // A URL-changing replace, so the replace serialization path really runs into the fault.
+      expect(() => env.history.replaceState(null, '', '/boom-replace')).not.toThrow();
+    } finally {
+      JSON.stringify = originalStringify;
+    }
+    expect(faultHits.push).toBeGreaterThan(0);
+    expect(faultHits.replace).toBeGreaterThan(0);
+    // The browser navigation still happened and later writes recover from storage, not a mutated cache.
+    expect(env.browserStack[env.browserIndex]).toBe('/boom-replace');
+    env.history.pushState(null, '', '/after');
+    const persisted = JSON.parse(spy.readRaw()) as { stack: string[]; index: number };
+    expect(persisted.stack[persisted.index]).toBe('/after');
+    expect(persisted.stack).toContain('/a');
+  });
+
+  it('still writes a push synchronously when the evicted oldest entry cannot be re-serialized', async () => {
+    const stack = ['/bad-oldest', ...Array.from({ length: 99 }, (_, i) => `/p/${i}`)];
+    const env = await setupActiveHistory(stack[99], { stack, index: 99 });
+    const spy = spySessionStorage(env);
+    // Force a cold push cache built from storage.
+    spy.writeExternal(JSON.stringify({ stack, index: 99 }));
+    const originalStringify = JSON.stringify;
+    JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+      if (value === '/bad-oldest') {
+        throw new RangeError('Maximum call stack size exceeded');
+      }
+      return (originalStringify as (...args: unknown[]) => string)(value, ...rest);
+    }) as typeof JSON.stringify;
+    try {
+      expect(() => env.history.pushState(null, '', '/one')).not.toThrow();
+    } finally {
+      JSON.stringify = originalStringify;
+    }
+    const persisted = JSON.parse(spy.readRaw()) as { stack: string[]; index: number };
+    expect(persisted.stack[persisted.index]).toBe('/one');
+    expect(persisted.stack).toHaveLength(100);
+    expect(persisted.stack).not.toContain('/bad-oldest');
+  });
+
+  it('writes every URL-changing navigation to sessionStorage synchronously (nothing deferred or batched)', async () => {
+    const env = await setupActiveHistory('/start', { stack: ['/start'], index: 0 });
+    const spy = spySessionStorage(env);
+    const readNow = () => JSON.parse(spy.readRaw()) as { stack: string[]; index: number };
+
+    // Each assertion runs in the same synchronous tick as the navigation: no microtask, timer or idle flush.
+    env.history.pushState(null, '', '/one');
+    expect(readNow()).toEqual({ stack: ['/start', '/one'], index: 1 });
+    env.history.pushState({ k: 1 }, '', '/two');
+    expect(readNow()).toEqual({ stack: ['/start', '/one', '/two'], index: 2 });
+    env.history.replaceState(null, '', '/two-b');
+    expect(readNow()).toEqual({ stack: ['/start', '/one', '/two-b'], index: 2 });
+    const writesBefore = spy.setCalls();
+    for (let i = 0; i < 50; i += 1) {
+      env.history.pushState(null, '', `/burst-${i}`);
+      // A "crash"/reload right here must still find this entry persisted.
+      const persisted = readNow();
+      expect(persisted.stack[persisted.index]).toBe(`/burst-${i}`);
+    }
+    expect(spy.setCalls() - writesBefore).toBe(50);
+
+    // Simulated reload: a fresh module instance reads exactly what was written synchronously.
+    const raw = spy.readRaw();
+    await loadHistoryFresh();
+    expect(spy.readRaw()).toBe(raw);
+  });
+
+  it('does not resurrect cleared or externally replaced sessionStorage while enabled', async () => {
+    const env = await setupActiveHistory('/here', { stack: ['/old', '/here'], index: 1 });
+    const spy = spySessionStorage(env);
+
+    // Clearing sessionStorage (e.g. during logout) must invalidate parsed and incremental caches.
+    env.sessionStorage.clear();
+    env.history.pushState(null, '', '/new');
+    expect(spy.readStored()).toEqual({ stack: ['/new'], index: 0 });
+    expect(spy.parseCalls()).toBe(0);
+
+    // Subsequent push continues hitting cache without JSON.parse.
+    env.history.pushState(null, '', '/after-clear');
+    expect(spy.readStored()).toEqual({ stack: ['/new', '/after-clear'], index: 1 });
+    expect(spy.parseCalls()).toBe(0);
+
+    // Clearing before a same-URL replaceState must still persist the current route instead of no-oping.
+    env.sessionStorage.clear();
+    env.history.replaceState({ logout: true }, '', '/after-clear');
+    expect(spy.readStored()).toEqual({ stack: ['/after-clear'], index: 0 });
+
+    // Warm incremental push and replace caches, then externally replace sessionStorage.
+    env.history.pushState(null, '', '/v1');
+    env.history.replaceState(null, '', '/v2');
+    env.history.pushState(null, '', '/v3');
+    spy.writeExternal(JSON.stringify({ stack: ['/ext-a', '/v3'], index: 1 }));
+    env.history.pushState(null, '', '/ext-next');
+    expect(spy.parseCalls()).toBe(1);
+    expect(spy.readStored()).toEqual({ stack: ['/ext-a', '/v3', '/ext-next'], index: 2 });
+
+    // External replacement before a URL-changing replaceState must also invalidate replaceJsonCache.
+    spy.writeExternal(JSON.stringify({ stack: ['/ext-x', '/ext-next'], index: 1 }));
+    env.history.replaceState(null, '', '/ext-replaced');
+    expect(spy.parseCalls()).toBe(2);
+    expect(spy.readStored()).toEqual({ stack: ['/ext-x', '/ext-replaced'], index: 1 });
+
+    // A preinstalled pushState wrapper that clears sessionStorage during the call must not resurrect prior routes.
+    restoreGlobals();
+    const envWrapped = installMockBrowser({
+      initialPath: '/here',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/old', '/here'], index: 1 },
+    });
+    const basePush = envWrapped.history.pushState.bind(envWrapped.history);
+    envWrapped.history.pushState = (state: unknown, title: string, url?: string | URL | null) => {
+      basePush(state, title, url);
+      envWrapped.sessionStorage.clear();
+    };
+    await loadHistoryFresh();
+    envWrapped.history.pushState(null, '', '/new');
+    expect(JSON.parse(envWrapped.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/new'],
+      index: 0,
+    });
+  });
+
+  it('defers history.state fingerprinting during deferForNativeAuth startup reconcile when URLs are unique', async () => {
+    const env = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/start'], index: 1 },
+    });
+    let pushedAfterDup = false;
+    (
+      env.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', () => {
+      if (!pushedAfterDup && String((env.window.location as { href: string }).href).endsWith('/dup')) {
+        pushedAfterDup = true;
+        env.history.pushState({ id: 'after-back' }, '', '/after-dup');
+      }
+    });
+    const listener = captureKeepUrlPathListener(env);
+    // Structured-cloneable marker (real browsers reject own toJSON functions with DataCloneError).
+    let stringifyCalls = 0;
+    const trackedState = { payload: 'large-fingerprint-marker' };
+    const originalStringify = JSON.stringify;
+    JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+      const out = (originalStringify as (...args: unknown[]) => string)(value, ...rest);
+      if (typeof out === 'string' && out.includes('large-fingerprint-marker')) {
+        stringifyCalls += 1;
+      }
+      return out;
+    }) as typeof JSON.stringify;
+    try {
+      env.history.replaceState(trackedState, '', '/start');
+
+      await loadHistoryFresh();
+      // Initial deferForNativeAuth setup must NOT eagerly JSON.stringify history.state.
+      expect(stringifyCalls).toBe(0);
+
+      for (let i = 0; i < 20; i += 1) {
+        // Push the marker itself (history.state is read-only in real browsers) so eager fingerprinting would be counted.
+        env.history.pushState(trackedState, '', `/unique-${i}`);
+      }
+      expect(stringifyCalls).toBe(0);
+
+      // Duplicate URLs still disambiguate via lazy state fingerprinting on an actual Back traversal before a wrapped push.
+      env.history.pushState({ id: 'first' }, '', '/dup');
+      env.history.pushState({ id: 'second' }, '', '/dup');
+      expect(stringifyCalls).toBe(0);
+      env.history.go(-1);
+      expect(pushedAfterDup).toBe(true);
+
+      listener.getCallback()!({ enabled: true });
+      const persisted = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}') as {
+        stack: string[];
+        index: number;
+      };
+      expect(persisted.stack.filter((entry) => entry === '/dup')).toHaveLength(1);
+      expect(persisted.stack.slice(-2)).toEqual(['/dup', '/after-dup']);
+      expect(persisted.index).toBe(persisted.stack.length - 1);
+      expect(env.browserStack[env.browserIndex]).toBe('/after-dup');
+      expect(env.history.state).toEqual({ id: 'after-back' });
+
+      env.history.go(-1);
+      expect(env.browserStack[env.browserIndex]).toBe('/dup');
+      expect(env.history.state).toEqual({ id: 'first' });
+    } finally {
+      JSON.stringify = originalStringify;
+    }
+  });
+
+  it('invalidates cached history on disable/re-enable and recovers cleanly after sessionStorage write failures', async () => {
+    const env = await setupActiveHistory('/start', { stack: ['/prev', '/start'], index: 1 });
+
+    // Disable clears storage and invalidates cache.
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: false } }),
+    );
+    expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+
+    // External storage pre-populated while disabled must be read fresh on re-enable.
+    env.sessionStorage.setItem('__capgo_history_stack__', JSON.stringify({ stack: ['/external', '/start'], index: 1 }));
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
+    );
+    env.history.pushState(null, '', '/after-reenable');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/external', '/start', '/after-reenable'],
+      index: 2,
+    });
+
+    // Simulate transient QuotaExceededError on setItem: cache must be dropped so subsequent reads re-sync from storage.
+    const spy = spySessionStorage(env, { failNextWrite: true });
+    env.history.pushState(null, '', '/lost-on-quota');
+    expect(spy.readStored()).toEqual({
+      stack: ['/external', '/start', '/after-reenable'],
+      index: 2,
+    });
+    // Next navigation re-parses storage (proving cache invalidation), reconciles location, and persists cleanly.
+    env.history.pushState(null, '', '/recovered');
+    expect(spy.parseCalls()).toBe(1);
+    expect(spy.readStored()).toEqual({
+      stack: ['/external', '/start', '/after-reenable', '/lost-on-quota', '/recovered'],
+      index: 4,
+    });
+  });
+
+  it('records browser-accepted URLs for relative, query, hash, base href, and leaves storage unchanged on native rejection', async () => {
+    const env = await setupActiveHistory('/base/page', { stack: ['/base/page'], index: 0 });
+
+    env.history.pushState(null, '', 'dir/page');
+    env.history.pushState(null, '', '?filter=open');
+    env.history.replaceState(null, '', '#details');
+    env.history.pushState(null, '', '/a/./b/../c?x=1');
+    env.history.pushState(null, '', '/trailing?');
+    env.history.pushState(null, '', '/trailing-hash#');
+    env.history.pushState(null, '', new URL('https://app.local/from-url?k=v#h'));
+
+    const expectedStack = [
+      '/base/page',
+      '/base/dir/page',
+      '/base/dir/page?filter=open#details',
+      '/a/c?x=1',
+      '/trailing',
+      '/trailing-hash',
+      '/from-url?k=v#h',
+    ];
+    expect(() => env.history.pushState(null, '', 'https://other.example/cross?a=1')).toThrow('SecurityError');
+    expect(() => env.history.replaceState(null, '', '//other.example/proto-rel')).toThrow('SecurityError');
+    expect(() => env.history.pushState(null, '', 'http://[::invalid')).toThrow();
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: expectedStack,
+      index: expectedStack.length - 1,
+    });
+
+    // Verify <base href="/app/"> resolution is NOT applied twice against the already-updated location.
+    restoreGlobals();
+    const envBase = await setupActiveHistory('/app/home', { stack: ['/app/home'], index: 0 }, { baseHref: '/app/' });
+    envBase.history.pushState(null, '', 'dir/page');
+    envBase.history.replaceState(null, '', 'dir/other?k=1#s');
+    envBase.history.pushState(null, '', '');
+    envBase.history.pushState(null, '', null);
+    expect(() => envBase.history.pushState(null, '', 'https://evil.example/hijack')).toThrow('SecurityError');
+    expect(JSON.parse(envBase.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/app/home', '/app/dir/other?k=1#s', '/app/dir/other?k=1#s', '/app/dir/other?k=1#s'],
+      index: 3,
+    });
+
+    // A preinstalled wrapper supplying url ?? '/new' on omitted/null URLs must record the updated location.
+    restoreGlobals();
+    const envDefaultUrl = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/start'], index: 0 },
+    });
+    const basePush = envDefaultUrl.history.pushState.bind(envDefaultUrl.history);
+    const baseReplace = envDefaultUrl.history.replaceState.bind(envDefaultUrl.history);
+    envDefaultUrl.history.pushState = (state: unknown, title: string, url?: string | URL | null) =>
+      basePush(state, title, url ?? '/new');
+    envDefaultUrl.history.replaceState = (state: unknown, title: string, url?: string | URL | null) =>
+      baseReplace(state, title, url ?? '/replaced');
+    await loadHistoryFresh();
+    envDefaultUrl.history.pushState(null, '', null);
+    expect(JSON.parse(envDefaultUrl.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/new'],
+      index: 1,
+    });
+    envDefaultUrl.history.replaceState(null, '');
+    expect(JSON.parse(envDefaultUrl.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/replaced'],
+      index: 1,
+    });
+  });
+
+  it('persists cached navigations across simulated reload when a fresh history instance restores', async () => {
+    const env = await setupActiveHistory('/home', null);
+
+    env.history.pushState({ step: 1 }, '', '/catalog?sort=price');
+    env.history.replaceState({ step: 1, scroll: 200 }, '', '/catalog?sort=price');
+    env.history.pushState({ step: 2 }, '', '/product/42#reviews');
+    env.history.replaceState({ step: 2, tab: 'specs' }, '', '/product/42#specs');
+
+    const persistedRaw = env.sessionStorage.getItem('__capgo_history_stack__');
+    expect(persistedRaw).not.toBeNull();
+    const persisted = JSON.parse(persistedRaw!) as { stack: string[]; index: number };
+    expect(persisted).toEqual({
+      stack: ['/home', '/catalog?sort=price', '/product/42#specs'],
+      index: 2,
+    });
+
+    // Simulate reload into a fresh document with the same persisted sessionStorage payload.
+    restoreGlobals();
+    const reloadedEnv = await setupActiveHistory('/product/42#specs', persisted);
+
+    expect(reloadedEnv.browserStack).toEqual(['/home', '/catalog?sort=price', '/product/42#specs']);
+    expect(reloadedEnv.browserIndex).toBe(2);
+    expect(reloadedEnv.popstateEvents).toHaveLength(1);
   });
 });

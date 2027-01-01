@@ -159,6 +159,83 @@ function cloneHistoryState(state: unknown): unknown {
   }
 }
 
+function isCleanRelativeUrl(url: string): boolean {
+  const len = url.length;
+  if (len === 0 || url.charCodeAt(0) !== 47) {
+    return false;
+  }
+  if (len > 1 && url.charCodeAt(1) === 47) {
+    return false;
+  }
+  let part = 0; // 0 = path, 1 = query, 2 = hash
+  for (let i = 1; i < len; i += 1) {
+    const c = url.charCodeAt(i);
+    if (c === 63) {
+      if (part === 0) {
+        if (i + 1 === len || url.charCodeAt(i + 1) === 35) {
+          return false;
+        }
+        part = 1;
+        continue;
+      }
+      return false;
+    }
+    if (c === 35) {
+      if (part < 2) {
+        if (i + 1 === len) {
+          return false;
+        }
+        part = 2;
+        continue;
+      }
+      return false;
+    }
+    if (part === 0) {
+      if (c === 46 && url.charCodeAt(i - 1) === 47) {
+        const n1 = i + 1 < len ? url.charCodeAt(i + 1) : -1;
+        if (n1 === -1 || n1 === 47 || n1 === 63 || n1 === 35) {
+          return false;
+        }
+        if (n1 === 46) {
+          const n2 = i + 2 < len ? url.charCodeAt(i + 2) : -1;
+          if (n2 === -1 || n2 === 47 || n2 === 63 || n2 === 35) {
+            return false;
+          }
+        }
+      } else if (c === 37) {
+        // Defer percent-encoded path segments (e.g. %2e dot-segments) to URL parsing.
+        return false;
+      }
+    }
+    const isSafe =
+      (c >= 97 && c <= 122) || // a-z
+      (c >= 65 && c <= 90) || // A-Z
+      (c >= 48 && c <= 57) || // 0-9
+      c === 47 || // /
+      c === 45 || // -
+      c === 46 || // .
+      c === 95 || // _
+      c === 126 || // ~
+      c === 58 || // :
+      c === 64 || // @
+      c === 33 || // !
+      c === 36 || // $
+      c === 38 || // &
+      c === 40 || // (
+      c === 41 || // )
+      c === 42 || // *
+      c === 43 || // +
+      c === 44 || // ,
+      c === 59 || // ;
+      c === 61 || // =
+      c === 37; // %
+    if (!isSafe) {
+      return false;
+    }
+  }
+  return true;
+}
+
 if (isBrowser) {
   const win = window as CapHistoryWindow;
 
@@ -182,32 +259,113 @@ if (isBrowser) {
 
     type StoredHistory = { stack: string[]; index: number };
     type StartupStateSnapshot = { hasState: boolean; state: unknown };
+    type ReplaceJsonCache = {
+      stack: string[];
+      index: number;
+      prefix: string;
+      suffix: string;
+    };
+    type PushJsonCache = {
+      stack: string[];
+      itemsJson: string;
+      itemLengths: number[];
+      trims: number;
+    };
+
+    const UNCOMPUTED_FINGERPRINT = Symbol('uncomputedFingerprint');
+    let cachedStored: StoredHistory | null = null;
+    let cachedRaw: string | null | undefined = undefined;
+    let replaceJsonCache: ReplaceJsonCache | null = null;
+    let pushJsonCache: PushJsonCache | null = null;
+    let lastLocationHref: string | null = null;
+    let lastLocationOrigin: string | null = null;
+    let lastLocationNormalized: string | null = null;
+
+    const invalidateStoredCache = (): void => {
+      cachedStored = null;
+      cachedRaw = undefined;
+      replaceJsonCache = null;
+      pushJsonCache = null;
+    };
 
     const readStored = (): StoredHistory => {
+      let raw: string | null;
       try {
-        const raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY);
-        if (!raw) {
-          return { stack: [], index: -1 };
-        }
-        const parsed = JSON.parse(raw) as StoredHistory;
-        if (!parsed || !Array.isArray(parsed.stack) || typeof parsed.index !== 'number') {
-          return { stack: [], index: -1 };
-        }
-        return parsed;
+        raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
       } catch {
+        invalidateStoredCache();
         return { stack: [], index: -1 };
+      }
+      if (cachedStored !== null && raw === cachedRaw) {
+        return cachedStored;
+      }
+      invalidateStoredCache();
+      let next: StoredHistory = { stack: [], index: -1 };
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as StoredHistory;
+          if (parsed && Array.isArray(parsed.stack) && typeof parsed.index === 'number') {
+            // Externally written fractional indices (e.g. 1.5) are floored so every consumer sees an integer slot.
+            next = Number.isInteger(parsed.index) ? parsed : { stack: parsed.stack, index: Math.floor(parsed.index) };
+          }
+        } catch {
+          // Malformed JSON falls back to empty stack.
+        }
+      }
+      cachedRaw = raw;
+      cachedStored = next;
+      return next;
+    };
+
+    const serializeStored = (stack: string[], index: number, replacedIndex?: number): string => {
+      if (
+        replacedIndex !== undefined &&
+        replacedIndex === index &&
+        // Externally written indices like 0.5 must use full serialization so stored JSON stays valid.
+        Number.isInteger(index) &&
+        index >= 0 &&
+        index < stack.length
+      ) {
+        if (replaceJsonCache && replaceJsonCache.stack === stack && replaceJsonCache.index === index) {
+          return `${replaceJsonCache.prefix}${JSON.stringify(stack[index])}${replaceJsonCache.suffix}`;
+        }
+        const before = index > 0 ? `${JSON.stringify(stack.slice(0, index)).slice(1, -1)},` : '';
+        const after = index < stack.length - 1 ? `,${JSON.stringify(stack.slice(index + 1)).slice(1, -1)}` : '';
+        const prefix = `{"stack":[${before}`;
+        const suffix = `${after}],"index":${index}}`;
+        replaceJsonCache = { stack, index, prefix, suffix };
+        return `${prefix}${JSON.stringify(stack[index])}${suffix}`;
+      }
+      replaceJsonCache = null;
+      return JSON.stringify({ stack, index });
+    };
+
+    const writeStoredPayload = (stack: string[], index: number, payload: string): void => {
+      try {
+        window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
+        cachedStored = { stack, index };
+        cachedRaw = payload;
+      } catch {
+        // Storage might be unavailable; fail silently and drop cache so future reads stay accurate.
+        invalidateStoredCache();
       }
     };
 
-    const writeStored = (stack: string[], index: number): void => {
+    const writeStored = (stack: string[], index: number, replacedIndex?: number): void => {
+      pushJsonCache = null;
+      let payload: string;
       try {
-        window.sessionStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify({ stack, index }));
+        payload = serializeStored(stack, index, replacedIndex);
       } catch {
-        // Storage might be unavailable; fail silently.
+        // Persistence is best-effort (as on main): an unserializable stack must never throw out of navigation.
+        invalidateStoredCache();
+        return;
       }
+      writeStoredPayload(stack, index, payload);
     };
 
     const clearStored = (): void => {
+      invalidateStoredCache();
       try {
         window.sessionStorage.removeItem(HISTORY_STORAGE_KEY);
       } catch {
@@ -215,11 +373,45 @@ if (isBrowser) {
       }
     };
 
-    const normalize = (url?: string | URL | null): string | null => {
+    const currentRelativeUrl = (): string | null => {
       try {
-        const base = url ?? window.location.href;
-        const parsed = new URL(base instanceof URL ? base.toString() : base, window.location.href);
-        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+        const loc = window.location;
+        if (
+          typeof loc.pathname === 'string' &&
+          typeof loc.search === 'string' &&
+          typeof loc.hash === 'string' &&
+          loc.pathname.length > 0 &&
+          loc.pathname.charCodeAt(0) === 47 &&
+          loc.search !== '?' &&
+          loc.hash !== '#'
+        ) {
+          return `${loc.pathname}${loc.search}${loc.hash}`;
+        }
+        const href = loc.href;
+        if (typeof href === 'string') {
+          if (href === lastLocationHref && lastLocationNormalized !== null) {
+            return lastLocationNormalized;
+          }
+          if (
+            lastLocationOrigin !== null &&
+            href.length > lastLocationOrigin.length &&
+            href.startsWith(lastLocationOrigin)
+          ) {
+            const rest = href.slice(lastLocationOrigin.length);
+            if (isCleanRelativeUrl(rest)) {
+              lastLocationHref = href;
+              lastLocationNormalized = rest;
+              return rest;
+            }
+          }
+        }
+        const parsed = new URL(href, href);
+        const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+        lastLocationHref = href;
+        lastLocationNormalized = normalized;
+        lastLocationOrigin =
+          parsed.origin && parsed.origin !== 'null' && href.startsWith(parsed.origin) ? parsed.origin : null;
+        return normalized;
       } catch {
         return null;
       }
@@ -252,9 +444,11 @@ if (isBrowser) {
     let trackPhysicalUntilRestore = false;
     let physicalNavStartIndex: number | null = null;
     let physicalOriginUrl: string | null = null;
-    let physicalOriginStateFingerprint: string | null = null;
+    let physicalOriginState: unknown = undefined;
+    let physicalOriginStateFingerprint: string | null | typeof UNCOMPUTED_FINGERPRINT = UNCOMPUTED_FINGERPRINT;
     let physicalStack: string[] = [];
-    let physicalStateFingerprints: (string | null)[] = [];
+    let physicalStates: unknown[] = [];
+    let physicalStateFingerprints: (string | null | typeof UNCOMPUTED_FINGERPRINT)[] = [];
     let physicalEntryIds: number[] = [];
     let physicalIndex = 0;
     let physicalBaseOffset = 0;
@@ -510,8 +704,10 @@ if (isBrowser) {
       trackPhysicalUntilRestore = false;
       physicalNavStartIndex = null;
       physicalOriginUrl = null;
-      physicalOriginStateFingerprint = null;
+      physicalOriginState = undefined;
+      physicalOriginStateFingerprint = UNCOMPUTED_FINGERPRINT;
       physicalStack = [];
+      physicalStates = [];
       physicalStateFingerprints = [];
       physicalEntryIds = [];
       physicalIndex = 0;
@@ -525,10 +721,30 @@ if (isBrowser) {
       }
       const excess = physicalStack.length - MAX_STACK_ENTRIES;
       physicalStack = physicalStack.slice(excess);
+      physicalStates = physicalStates.slice(excess);
       physicalStateFingerprints = physicalStateFingerprints.slice(excess);
       physicalEntryIds = physicalEntryIds.slice(excess);
       physicalBaseOffset += excess;
       physicalIndex = Math.max(0, physicalIndex - excess);
+    };
+
+    const getPhysicalStateFingerprint = (idx: number): string | null => {
+      const cached = physicalStateFingerprints[idx];
+      if (cached !== UNCOMPUTED_FINGERPRINT) {
+        return cached;
+      }
+      const computed = fingerprintHistoryState(physicalStates[idx]);
+      physicalStateFingerprints[idx] = computed;
+      return computed;
+    };
+
+    const getPhysicalOriginStateFingerprint = (): string | null => {
+      if (physicalOriginStateFingerprint !== UNCOMPUTED_FINGERPRINT) {
+        return physicalOriginStateFingerprint;
+      }
+      const computed = fingerprintRewindState(physicalOriginState);
+      physicalOriginStateFingerprint = computed;
+      return computed;
     };
 
     const resolvePopstatePhysicalIndex = (
@@ -553,7 +769,7 @@ if (isBrowser) {
         const identityState = hasEventState ? eventState : currentState;
         const identityFingerprint = fingerprintHistoryState(identityState);
         if (identityFingerprint !== null) {
-          const stateMatches = matches.filter((i) => physicalStateFingerprints[i] === identityFingerprint);
+          const stateMatches = matches.filter((i) => getPhysicalStateFingerprint(i) === identityFingerprint);
           if (stateMatches.length === 1) {
             return stateMatches[0];
           }
@@ -566,13 +782,14 @@ if (isBrowser) {
       if (!trackPhysicalUntilRestore) {
         return;
       }
-      const fingerprint = fingerprintHistoryState(state);
       if (mode === 'push') {
         physicalStack = physicalStack.slice(0, physicalIndex + 1);
+        physicalStates = physicalStates.slice(0, physicalIndex + 1);
         physicalStateFingerprints = physicalStateFingerprints.slice(0, physicalIndex + 1);
         physicalEntryIds = physicalEntryIds.slice(0, physicalIndex + 1);
         physicalStack.push(url);
-        physicalStateFingerprints.push(fingerprint);
+        physicalStates.push(state);
+        physicalStateFingerprints.push(UNCOMPUTED_FINGERPRINT);
         physicalEntryIds.push(entryId ?? 0);
         physicalIndex = physicalStack.length - 1;
         trimPhysicalTracking();
@@ -580,16 +797,19 @@ if (isBrowser) {
       }
       if (physicalBaseOffset === 0 && physicalIndex === 0) {
         physicalOriginUrl = url;
-        physicalOriginStateFingerprint = fingerprintRewindState(state);
+        physicalOriginState = state;
+        physicalOriginStateFingerprint = UNCOMPUTED_FINGERPRINT;
       }
       if (physicalStack.length === 0) {
         physicalStack = [url];
-        physicalStateFingerprints = [fingerprint];
+        physicalStates = [state];
+        physicalStateFingerprints = [UNCOMPUTED_FINGERPRINT];
         physicalEntryIds = [entryId ?? 0];
         physicalIndex = 0;
       } else {
         physicalStack[physicalIndex] = url;
-        physicalStateFingerprints[physicalIndex] = fingerprint;
+        physicalStates[physicalIndex] = state;
+        physicalStateFingerprints[physicalIndex] = UNCOMPUTED_FINGERPRINT;
       }
     };
 
@@ -620,7 +840,7 @@ if (isBrowser) {
         }
       }
       if (targetUrl !== null) {
-        if (normalize() !== targetUrl) {
+        if (currentRelativeUrl() !== targetUrl) {
           return false;
         }
         if (targetStateFingerprint !== null && hasIdentityState) {
@@ -639,22 +859,20 @@ if (isBrowser) {
         return;
       }
       const stored = readStored();
-      const current = normalize();
+      const current = currentRelativeUrl();
       if (!current) {
         return;
       }
       if (stored.stack.length === 0) {
-        stored.stack.push(current);
-        stored.index = 0;
-        writeStored(stored.stack, stored.index);
+        writeStored([current], 0);
       }
     };
 
-    const record = (url: string | URL | null | undefined, replace: boolean) => {
+    const record = (replace: boolean) => {
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
       }
-      const normalized = normalize(url);
+      const normalized = currentRelativeUrl();
       if (!normalized) {
         return;
       }
@@ -680,7 +898,75 @@ if (isBrowser) {
         }
         return;
       }
-      const updated = applyNavigationToStack(readStored(), normalized, replace);
+      const stored = readStored();
+      if (replace && stored.stack.length > 0 && stored.stack.length <= MAX_STACK_ENTRIES) {
+        const idx = stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
+        if (stored.stack[idx] === normalized && stored.index === idx) {
+          return;
+        }
+        stored.stack[idx] = normalized;
+        stored.index = idx;
+        writeStored(stored.stack, idx, idx);
+        return;
+      }
+      if (
+        !replace &&
+        stored.stack.length <= MAX_STACK_ENTRIES &&
+        (stored.stack.length === 0 || stored.index >= stored.stack.length - 1)
+      ) {
+        try {
+          if (pushJsonCache === null || pushJsonCache.stack !== stored.stack) {
+            if (stored.stack.length === 0) {
+              pushJsonCache = { stack: stored.stack, itemsJson: '', itemLengths: [], trims: 0 };
+            } else {
+              const encoded = stored.stack.map((entry) => JSON.stringify(entry));
+              pushJsonCache = {
+                stack: stored.stack,
+                itemsJson: encoded.join(','),
+                itemLengths: encoded.map((entry) => entry.length),
+                trims: 0,
+              };
+            }
+          }
+          const encodedNext = JSON.stringify(normalized);
+          stored.stack.push(normalized);
+          let itemsJson = pushJsonCache.itemsJson;
+          if (stored.stack.length > MAX_STACK_ENTRIES) {
+            stored.stack.shift();
+            pushJsonCache.trims += 1;
+            if (pushJsonCache.trims >= MAX_STACK_ENTRIES) {
+              const rebuilt = stored.stack.map((entry) => JSON.stringify(entry));
+              itemsJson = rebuilt.join(',');
+              pushJsonCache.itemLengths = rebuilt.map((entry) => entry.length);
+              pushJsonCache.trims = 0;
+            } else {
+              const droppedLen = pushJsonCache.itemLengths.shift();
+              itemsJson =
+                droppedLen !== undefined && pushJsonCache.itemLengths.length > 0
+                  ? `${itemsJson.slice(droppedLen + 1)},${encodedNext}`
+                  : encodedNext;
+              pushJsonCache.itemLengths.push(encodedNext.length);
+            }
+          } else {
+            itemsJson = itemsJson.length > 0 ? `${itemsJson},${encodedNext}` : encodedNext;
+            pushJsonCache.itemLengths.push(encodedNext.length);
+          }
+          pushJsonCache.itemsJson = itemsJson;
+          const nextIndex = stored.stack.length - 1;
+          stored.index = nextIndex;
+          replaceJsonCache = null;
+          writeStoredPayload(stored.stack, nextIndex, `{"stack":[${itemsJson}],"index":${nextIndex}}`);
+        } catch {
+          // An entry that cannot be re-serialized (even one about to be evicted) must not block this navigation's
+          // synchronous write: drop the possibly mutated cache and use main's trim-then-serialize full path.
+          invalidateStoredCache();
+          const fresh = applyNavigationToStack(readStored(), normalized, replace);
+          writeStored(fresh.stack, fresh.index);
+          return;
+        }
+        return;
+      }
+      const updated = applyNavigationToStack(stored, normalized, replace);
       writeStored(updated.stack, updated.index);
     };
 
@@ -737,7 +1023,6 @@ if (isBrowser) {
       const navIdx = getNavigationEntryIndex(win);
       const targetUrl = physicalOriginUrl;
       const targetNavIndex = physicalNavStartIndex;
-      const targetStateFingerprint = physicalOriginStateFingerprint;
       let ambiguous: boolean;
       let offset: number;
       if (physicalNavStartIndex !== null && navIdx !== null) {
@@ -747,6 +1032,7 @@ if (isBrowser) {
         ambiguous = physicalOffsetAmbiguous;
         offset = physicalBaseOffset + physicalIndex;
       }
+      const targetStateFingerprint = !ambiguous && offset > 0 ? getPhysicalOriginStateFingerprint() : null;
       clearPhysicalTracking();
       return { ambiguous, offset, targetUrl, targetNavIndex, targetStateFingerprint };
     };
@@ -894,7 +1180,7 @@ if (isBrowser) {
       if (stored.index !== targetIndex) {
         writeStored(stored.stack, targetIndex);
       }
-      const normalizedCurrent = normalize();
+      const normalizedCurrent = currentRelativeUrl();
       if (stored.stack.length === 1 && normalizedCurrent === stored.stack[0]) {
         clearStartupMetadata();
         hasRestored = true;
@@ -1024,9 +1310,11 @@ if (isBrowser) {
           }
           if (resolvedPhysical !== null) {
             physicalIndex = resolvedPhysical;
-            physicalStateFingerprints[physicalIndex] = fingerprintHistoryState(acceptedPopState);
+            physicalStates[physicalIndex] = acceptedPopState;
+            physicalStateFingerprints[physicalIndex] = UNCOMPUTED_FINGERPRINT;
             if (physicalBaseOffset === 0 && physicalIndex === 0) {
-              physicalOriginStateFingerprint = fingerprintRewindState(acceptedPopState);
+              physicalOriginState = acceptedPopState;
+              physicalOriginStateFingerprint = UNCOMPUTED_FINGERPRINT;
             }
             syncStartupMetadataLength(targetHistory.stack.length);
             const resolvedEntryId = physicalEntryIds[physicalIndex];
@@ -1094,7 +1382,7 @@ if (isBrowser) {
       if (pendingReconciledToken !== 0) {
         return false;
       }
-      const preUrl = normalize();
+      const preUrl = currentRelativeUrl();
       if (!preUrl) {
         return false;
       }
@@ -1115,10 +1403,11 @@ if (isBrowser) {
         }
         return false;
       }
-      const preState = readStartupState();
       const isPendingStartup = !featureActive && pendingNativeFlag;
       if (trackPhysicalUntilRestore) {
         let traversed = false;
+        let preState: unknown;
+        let hasPreState = false;
         const navIdx = physicalNavStartIndex !== null ? getNavigationEntryIndex(win) : null;
         if (navIdx !== null && physicalNavStartIndex !== null) {
           traversed = navIdx !== physicalNavStartIndex + physicalBaseOffset + physicalIndex;
@@ -1127,12 +1416,25 @@ if (isBrowser) {
           if (preUrl !== currentPhysicalUrl) {
             traversed = true;
           } else {
-            const preFingerprint = fingerprintHistoryState(preState);
-            const hasOtherSameUrl = physicalStack.some((u, i) => i !== physicalIndex && u === preUrl);
-            traversed = hasOtherSameUrl && preFingerprint !== physicalStateFingerprints[physicalIndex];
+            let hasOtherSameUrl = false;
+            for (let i = 0; i < physicalStack.length; i += 1) {
+              if (i !== physicalIndex && physicalStack[i] === preUrl) {
+                hasOtherSameUrl = true;
+                break;
+              }
+            }
+            if (hasOtherSameUrl) {
+              preState = readStartupState();
+              hasPreState = true;
+              const preFingerprint = fingerprintHistoryState(preState);
+              traversed = preFingerprint !== getPhysicalStateFingerprint(physicalIndex);
+            }
           }
         }
         if (traversed) {
+          if (!hasPreState) {
+            preState = readStartupState();
+          }
           reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);
           markPopstateReconciled();
         }
@@ -1141,6 +1443,7 @@ if (isBrowser) {
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
       const currentTracked = targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
       if (currentTracked && preUrl !== currentTracked) {
+        const preState = readStartupState();
         reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);
         markPopstateReconciled();
       }
@@ -1202,7 +1505,7 @@ if (isBrowser) {
         clearPendingReconciledMarker();
         return;
       }
-      const normalized = normalize();
+      const normalized = currentRelativeUrl();
       if (!normalized) {
         return;
       }
@@ -1215,7 +1518,18 @@ if (isBrowser) {
         return;
       }
       restoredEntryCount = 0;
-      const updated = applyPopstateToStack(readStored(), normalized);
+      const stored = readStored();
+      if (stored.stack.length <= MAX_STACK_ENTRIES) {
+        const idx = stored.stack.lastIndexOf(normalized);
+        if (idx >= 0 && stored.stack.indexOf(normalized) === idx) {
+          if (idx === stored.index) {
+            return;
+          }
+          writeStored(stored.stack, idx);
+          return;
+        }
+      }
+      const updated = applyPopstateToStack(stored, normalized);
       writeStored(updated.stack, updated.index);
     };
 
@@ -1247,7 +1561,7 @@ if (isBrowser) {
             hasRestored = true;
             restoredEntryCount = 0;
           }
-          record(url, false);
+          record(false);
           if (!shouldCancelRewind) {
             if (isRewinding) {
               compensateRewindPush?.();
@@ -1269,7 +1583,7 @@ if (isBrowser) {
         }
         const result = nativeReplaceState.call(history, state, title, url as any);
         if (generation === patchGeneration) {
-          record(url, true);
+          record(true);
         }
         return result;
       };
@@ -1284,6 +1598,7 @@ if (isBrowser) {
 
     const unpatchHistory = () => {
       patchGeneration += 1;
+      invalidateStoredCache();
       if (originalPushState && history.pushState === patchedPushState) {
         history.pushState = originalPushState;
       }
@@ -1490,7 +1805,7 @@ if (isBrowser) {
     if (deferForNativeAuth) {
       pendingNativeFlag = true;
       const existing = readStored();
-      const initial = normalize();
+      const initial = currentRelativeUrl();
       if (existing.stack.length > 0) {
         pendingHadSavedHistory = true;
         pendingHistory = clampHistoryIndex(existing);
@@ -1501,12 +1816,15 @@ if (isBrowser) {
       pendingTouched = false;
       if (existing.stack.length > 0) {
         initStartupMetadata(pendingHistory.stack.length, pendingHistory.index, history.state);
+        const initialStateSnapshot = startupStates[pendingHistory.index]?.state;
         trackPhysicalUntilRestore = true;
         physicalNavStartIndex = getNavigationEntryIndex(win);
         physicalOriginUrl = initial || null;
-        physicalOriginStateFingerprint = fingerprintRewindState(history.state);
+        physicalOriginState = initialStateSnapshot;
+        physicalOriginStateFingerprint = UNCOMPUTED_FINGERPRINT;
         physicalStack = [initial ?? ''];
-        physicalStateFingerprints = [fingerprintHistoryState(history.state)];
+        physicalStates = [initialStateSnapshot];
+        physicalStateFingerprints = [UNCOMPUTED_FINGERPRINT];
         physicalEntryIds = [logicalEntryIds[pendingHistory.index] ?? 0];
         physicalIndex = 0;
         physicalBaseOffset = 0;

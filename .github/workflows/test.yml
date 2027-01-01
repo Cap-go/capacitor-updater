@@ -149,6 +149,7 @@ jobs:
     permissions:
       contents: read
     # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
+    # The packed example app runs in verify_packed_android, in parallel; check:wiring runs in check_wiring.
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
@@ -162,13 +163,13 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
           dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
           dependency-cache-path: node_modules
-      - name: Check plugin wiring
-        run: bun run check:wiring
       - name: Check Cap 9 deprecated APIs
         run: bun run check:cap9-deprecated
       - name: Setup Java and Gradle dependency cache
         id: android_gradle
         uses: ./.github/actions/setup-android-gradle
+        with:
+          cache-scope: plugin
       - name: Check Java 21
         uses: Cap-go/.github/actions/check-java-21@main
       - name: Build plugin bundle
@@ -179,11 +180,15 @@ jobs:
       - name: Verify Android plugin compiles with shakeMenu enabled
         working-directory: android
         run: ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true
-      - name: Verify packed package in example app (Android)
-        shell: bash
-        run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
-      # This job resolves the plugin and the example app (build, test, release), so its Gradle home covers
-      # every Android job. Only main saves; pull requests restore main's entry read-only.
+      - name: Decrypt bundles freshly encrypted by the latest Capgo CLI
+        # The committed fixtures ran above; also check compatibility with the current CLI release.
+        run: |
+          bun add --no-save @capgo/cli@latest
+          bunx --no-install capgo --version
+          bun run generate:cli-crypto
+          bun run native:contract:cli:android
+      # This job resolves the plugin build, unit tests and lint. Only main saves; pull requests restore
+      # main's entry read-only.
       - name: Stop Gradle daemons before caching
         if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
         working-directory: android
@@ -199,13 +204,53 @@ jobs:
             ~/.gradle/wrapper/dists
             ~/.m2/repository/org/robolectric
           key: ${{ steps.android_gradle.outputs.cache-key }}
-      - name: Decrypt bundles freshly encrypted by the latest Capgo CLI
-        # The committed fixtures ran above; also check compatibility with the current CLI release.
-        run: |
-          bun add --no-save @capgo/cli@latest
-          bunx --no-install capgo --version
-          bun run generate:cli-crypto
-          bun run native:contract:cli:android
+
+  # Split from build_android so the plugin unit tests and the packed example app build run in parallel,
+  # each well under the 10 minute cap.
+  verify_packed_android:
+    permissions:
+      contents: read
+    # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
+          dependency-cache-path: node_modules
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
+        with:
+          cache-scope: example
+      - name: Build plugin bundle
+        run: bun run build
+      - name: Verify packed package in example app (Android)
+        shell: bash
+        run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
+      # This job resolves the example app (debug and release). Only main saves; pull requests restore
+      # main's entry read-only.
+      - name: Stop Gradle daemons before caching
+        if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
+        working-directory: android
+        run: ./gradlew --stop
+      - name: Save Gradle dependency cache
+        if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+            ~/.gradle/wrapper/dists
+            ~/.m2/repository/org/robolectric
+          key: ${{ steps.android_gradle.outputs.cache-key }}
 
   build_android_next_capacitor:
     if: >-
@@ -238,6 +283,8 @@ jobs:
       - name: Setup Java and Gradle dependency cache
         id: android_gradle
         uses: ./.github/actions/setup-android-gradle
+        with:
+          cache-scope: plugin
       - name: Install the Android platform that Capacitor next compiles against
         # AGP does not see a platform that it downloads in the same run, so install it first.
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" > /dev/null
