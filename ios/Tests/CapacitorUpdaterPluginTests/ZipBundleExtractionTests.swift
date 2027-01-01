@@ -141,6 +141,41 @@ final class ZipBundleExtractionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: zipURL.path), "source zip is removed after extraction")
     }
 
+    /// Nested links stored before their target must install when unzip stages under `/var`.
+    /// `F_GETPATH` returns `/private/var/...`; `standardizedFileURL` strips `/private` only if the path exists.
+    func testSaveDownloadedKeepsNestedSymlinkStoredBeforeTargetWhenPathIsUnderVar() throws {
+        var staging = URL(fileURLWithPath: "/var/tmp", isDirectory: true)
+            .appendingPathComponent("capgo-zip-var-symlink-\(UUID().uuidString)", isDirectory: true)
+        if (try? FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)) == nil {
+            staging = root.appendingPathComponent("var-symlink-staging", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: staging) }
+
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("<html></html>".utf8))
+        writer.addDirectory("assets")
+        writer.addSymlink("assets/alias.js", target: "app.js")
+        writer.addFile("assets/app.js", Data("app".utf8))
+        writer.addSymlink("assets/missing.js", target: "later.js")
+        let zipURL = try writeZip(writer, name: "nested-before-target.zip")
+        let base = root.appendingPathComponent("var-symlink-bundles")
+        let updater = makeUpdater()
+        updater.unzipStagingRootOverride = staging
+
+        try updater.saveDownloaded(sourceZip: zipURL, id: "ok", base: base, notify: false)
+
+        let bundle = base.appendingPathComponent("ok")
+        let alias = bundle.appendingPathComponent("assets/alias.js").path
+        let missing = bundle.appendingPathComponent("assets/missing.js").path
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: alias), "app.js")
+        XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("assets/alias.js")), Data("app".utf8))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: missing), "later.js")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: staging.path)
+            .filter { $0.hasPrefix("capgo_unzip_") }
+        XCTAssertTrue(leftovers.isEmpty, "the temp unzip folder is removed after install")
+    }
+
     func testSaveDownloadedUnflattensSingleTopLevelFolder() throws {
         var writer = TestZipWriter()
         writer.addDirectory("dist")
