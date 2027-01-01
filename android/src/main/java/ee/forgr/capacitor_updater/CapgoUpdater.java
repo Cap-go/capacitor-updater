@@ -264,6 +264,7 @@ public class CapgoUpdater {
     public String defaultChannel = "";
     public String appId = "";
     public volatile boolean previewSession = false;
+    boolean requireManifestChecksum;
     public String publicKey = "";
     public String deviceID = "";
     public int timeout = 20000;
@@ -6662,7 +6663,9 @@ public class CapgoUpdater {
                         while (keys.hasNext()) {
                             String key = keys.next();
                             if (jsonResponse.has(key)) {
-                                if ("session_key".equals(key)) {
+                                if ("manifest_checksum".equals(key)) {
+                                    ret.put("manifestChecksum", jsonResponse.get(key));
+                                } else if ("session_key".equals(key)) {
                                     ret.put("sessionKey", jsonResponse.get(key));
                                 } else {
                                     ret.put(key, jsonResponse.get(key));
@@ -6729,7 +6732,25 @@ public class CapgoUpdater {
             logger.info("Auto-update parameters: " + json);
         }
 
-        makeJsonRequest(updateUrl, json, callback);
+        makeJsonRequest(updateUrl, json, (result) -> {
+            try {
+                ManifestChecksum.verify(
+                    result.get("version") instanceof String version ? version : null,
+                    result.get("manifest") instanceof JSONArray entries ? entries : null,
+                    result.get("manifestChecksum"),
+                    publicKey,
+                    requireManifestChecksum
+                );
+            } catch (IOException error) {
+                Map<String, Object> failure = new HashMap<>();
+                failure.put("message", error.getMessage());
+                failure.put("error", "manifest_checksum_error");
+                failure.put("kind", "failed");
+                callback.callback(failure);
+                return;
+            }
+            callback.callback(result);
+        });
     }
 
     public void unsetChannel(

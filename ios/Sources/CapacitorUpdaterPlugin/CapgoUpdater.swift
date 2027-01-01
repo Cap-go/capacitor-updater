@@ -90,6 +90,7 @@ import UIKit
     #if CAPGO_UPDATER_PREVIEW
     public var previewSession = false
     #endif
+    var requireManifestChecksum = false
     public var publicKey: String = ""
     /// When true (default) every URL the updater talks to must be https, including redirect hops. Config `httpsOnly`.
     /// Config `http3` (default true): bundle and manifest downloads may use HTTP/3 (see `preferHTTP3`).
@@ -3208,6 +3209,15 @@ import UIKit
             return latest
         }
 
+        do {
+            try verifyManifest(responseValue.manifest, version: responseValue.version, checksum: responseValue.manifest_checksum)
+        } catch {
+            latest.message = "Manifest checksum verification failed"
+            latest.error = "manifest_checksum_error"
+            latest.kind = "failed"
+            return latest
+        }
+        latest.manifestChecksum = responseValue.manifest_checksum
         applyLatestResponse(responseValue)
 
         if latest.statusCode < 200 || latest.statusCode >= 300 {

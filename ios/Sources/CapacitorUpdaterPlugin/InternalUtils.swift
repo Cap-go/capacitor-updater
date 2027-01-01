@@ -269,6 +269,7 @@ extension ManifestEntry {
 
 // swiftlint:disable identifier_name
 struct AppVersionDec: Decodable {
+    let manifest_checksum: String?
     let version: String?
     let checksum: String?
     let url: String?
@@ -287,6 +288,7 @@ struct AppVersionDec: Decodable {
 // swiftlint:enable identifier_name
 
 public class AppVersion: NSObject {
+    var manifestChecksum: String?
     var version: String = ""
     var checksum: String = ""
     var url: String = ""
@@ -333,6 +335,9 @@ extension AppVersion {
         }
         if let data {
             dict["data"] = data
+        }
+        if let manifestChecksum {
+            dict["manifestChecksum"] = manifestChecksum
         }
         if let manifest {
             dict["manifest"] = manifest.map { $0.toDict() }

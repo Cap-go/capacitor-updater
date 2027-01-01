@@ -1398,6 +1398,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.persistModifyUrl = this.getConfig().getBoolean("persistModifyUrl", false);
         this.persistDefaultChannelOnReinstall = this.getConfig().getBoolean("persistDefaultChannelOnReinstall", true);
         this.allowSetDefaultChannel = this.getConfig().getBoolean("allowSetDefaultChannel", true);
+        this.implementation.requireManifestChecksum = this.getConfig().getBoolean("requireManifestChecksum", false);
         this.implementation.setPublicKey(normalizeConfiguredPublicKey(this.getConfig().getString("publicKey", "")));
         // Log public key prefix if encryption is enabled
         String keyId = this.implementation.getKeyId();
@@ -4638,6 +4639,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.info("Downloading " + url);
             startNewThread(() -> {
                 try {
+                    ManifestChecksum.verify(
+                        version,
+                        manifest,
+                        call.getData().opt("manifestChecksum"),
+                        implementation.publicKey,
+                        implementation.requireManifestChecksum
+                    );
                     final BundleInfo downloaded = this.downloadBundle(url, version, sessionKey, checksum, manifest);
                     if (downloaded.isErrorStatus()) {
                         throw new RuntimeException("Download failed: " + downloaded.getStatus());
@@ -7360,6 +7368,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         final JSONArray manifest = payload.optJSONArray("manifest");
+        ManifestChecksum.verify(
+            version,
+            manifest,
+            payload.opt("manifestChecksum"),
+            implementation.publicKey,
+            implementation.requireManifestChecksum
+        );
         final String url = payload.optString("url", "");
         if ((url == null || url.isEmpty()) && (manifest == null || manifest.length() == 0)) {
             throw new IOException("Preview payload is missing download information");

@@ -731,6 +731,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         implementation.setLogger(logger)
         CryptoCipher.setLogger(logger)
 
+        implementation.requireManifestChecksum = getConfig().getBoolean("requireManifestChecksum", false)
         implementation.setPublicKey(Self.normalizedConfiguredPublicKey(getConfig().getString("publicKey")))
         implementation.notifyDownloadRaw = { [weak self] id, percent, ignoreMultipleOfTen, bundle in
             self?.notifyDownload(
@@ -2591,12 +2592,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.saveCallForAsyncHandling(call)
         self.runBackgroundDownloadWork {
             do {
+                let entries = self.manifestEntries(from: manifestArray)
+                let globalChecksum = call.getValue("manifestChecksum")
+                if globalChecksum != nil && entries?.count != manifestArray?.count {
+                    throw ManifestChecksumError.invalid
+                }
+                try self.implementation.verifyManifest(entries, version: version, checksum: globalChecksum)
                 let next = try self.downloadBundle(
                     urlString: urlString,
                     version: version,
                     sessionKey: sessionKey,
                     checksum: checksum,
-                    manifestEntries: self.manifestEntries(from: manifestArray)
+                    manifestEntries: entries
                 )
                 var updateAvailablePayload: JSObject = [:]
                 updateAvailablePayload["bundle"] = self.bundlePayload(next)
