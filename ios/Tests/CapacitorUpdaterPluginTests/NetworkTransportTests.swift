@@ -920,6 +920,7 @@ final class NetworkTransportTests: XCTestCase {
         var dropCode: URLError.Code = .networkConnectionLost
         /// Returns drops as the resume failure a resumed request reports.
         var wrapDropsAsResumeFailures = false
+        var interruptBody = false
         var onPause: (TimeInterval) -> Void = { _ in /* Nothing to observe by default. */ }
 
         var now: TimeInterval {
@@ -963,6 +964,9 @@ final class NetworkTransportTests: XCTestCase {
                 return DownloadRequestResult(fileURL: nil, response: nil, error: error, timedOut: false)
             }
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)
+            if interruptBody {
+                return DownloadRequestResult(fileURL: nil, response: response, error: URLError(.networkConnectionLost), timedOut: false)
+            }
             var file: URL?
             if status == 200 {
                 let body = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1023,6 +1027,64 @@ final class NetworkTransportTests: XCTestCase {
         try withOutageUpdater(files: 40) { updater, download in
             updater.status = { _, now in now < 3 ? nil : 200 }
             XCTAssertEqual(try download().getStatus(), BundleStatus.PENDING.storedValue)
+        }
+    }
+
+    func testInterruptedManifestBodyKeepsHTTPFailureStatus() throws {
+        for status in [503, 200] {
+            try withOutageUpdater(files: 1) { updater, download in
+                updater.status = { _, _ in status }
+                updater.interruptBody = true
+                XCTAssertThrowsError(try download())
+                XCTAssertEqual(updater.requests, status == 503 ? ManifestRetries.quickAttempts : ManifestRetries.maxAttempts)
+            }
+        }
+    }
+
+    func testLateSuccessfulManifestProbeCannotInstallAFile() throws {
+        try withOutageUpdater(files: 1) { updater, download in
+            updater.status = { [weak updater] _, _ in
+                guard let updater, updater.requests > ManifestRetries.quickAttempts else { return nil }
+                updater.advance(ManifestRetries.longWaitWindow)
+                return 200
+            }
+            XCTAssertThrowsError(try download())
+            XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts + 1)
+        }
+    }
+
+    func testInFlightManifestProbeExpiresAtSharedDeadline() {
+        var now: TimeInterval = 0
+        let retries = makeRetries(now: { now }, pause: { now += $0 })
+        XCTAssertTrue(retries.wait(afterAttempt: 3, retryable: true, networkDrop: true))
+        XCTAssertEqual(retries.remainingProbeTime(), ManifestRetries.longWaitWindow - now)
+        now = ManifestRetries.longWaitWindow
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            XCTAssertFalse(retries.beforeRequest())
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(retries.succeeded())
+        XCTAssertFalse(retries.beforeRequest())
+    }
+
+    func testManifestRetryableAnswerAndRejectedResumeReleaseSiblings() {
+        for clean in [false, true] {
+            var now: TimeInterval = 0
+            var launch = false
+            let retries = makeRetries(now: { now }, pause: { now += $0 }, launchWaiting: { launch })
+            XCTAssertTrue(retries.wait(afterAttempt: 3, retryable: true, networkDrop: true))
+            let start = now
+            XCTAssertTrue(retries.wait(afterAttempt: clean ? 4 : 1, retryable: true, networkDrop: false, cleanGetFallback: clean))
+            XCTAssertEqual(now - start, clean ? 0.75 : 0.25, accuracy: 0.001)
+            launch = true
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                XCTAssertTrue(retries.beforeRequest())
+                done.signal()
+            }
+            XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
         }
     }
 

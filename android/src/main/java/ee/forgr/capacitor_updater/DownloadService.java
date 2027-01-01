@@ -3103,9 +3103,9 @@ public class DownloadService extends Worker {
                     MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
                     shouldStop,
                     allowEngine,
-                    engineBodyFailed
+                    engineBodyFailed,
+                    retries
                 );
-                retries.succeeded();
                 return;
             } catch (Exception error) {
                 if (engineBodyFailed[0]) {
@@ -3407,6 +3407,7 @@ public class DownloadService extends Worker {
             maxUncompressedBytes,
             shouldStop,
             true,
+            null,
             null
         );
     }
@@ -3424,7 +3425,8 @@ public class DownloadService extends Worker {
         long maxUncompressedBytes,
         BooleanSupplier shouldStop,
         boolean allowEngine,
-        boolean[] engineBodyFailed
+        boolean[] engineBodyFailed,
+        ManifestRetries retries
     ) throws Exception {
         debugManifestFile("downloadAndVerify ", downloadUrl);
 
@@ -3459,7 +3461,11 @@ public class DownloadService extends Worker {
             if (existing > 0) {
                 builder.header("Range", "bytes=" + existing + "-");
             }
-            try (Response response = executeTrackedCall(sharedClient.newCall(builder.build()), shouldStop)) {
+            Call call = sharedClient.newCall(builder.build());
+            long remaining = retries == null ? -1 : retries.remainingProbeMillis();
+            if (remaining == 0) throw new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR);
+            if (remaining > 0) call.timeout().deadline(remaining, TimeUnit.MILLISECONDS);
+            try (Response response = executeTrackedCall(call, shouldStop)) {
                 final boolean servedByEngine = Http3.servedByEngine(response);
                 int code = response.code();
                 if (code == 416 && existing > 0) {
@@ -3617,6 +3623,7 @@ public class DownloadService extends Worker {
                 }
             }
 
+            if (retries != null && !retries.succeeded()) throw new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR);
             if (inlineBytes != null) {
                 // Complete HTTP 200 body fits in memory (response already closed): skip partial/workFile round-trips.
                 String wireSha256 = CryptoCipher.sha256Hex(inlineBytes, 0, inlineBytes.length);

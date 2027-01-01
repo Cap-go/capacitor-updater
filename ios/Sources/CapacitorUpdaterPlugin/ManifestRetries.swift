@@ -76,9 +76,11 @@ final class ManifestRetries {
         var lostSteps = 0
         while !shouldStop() {
             lock.lock()
+            let expired = remainingLocked() == 0
             let lost = outageLost
             let free = probe == nil || probe === current
             lock.unlock()
+            if expired { return false }
             if lost {
                 // Give the probe a moment to record its own error as the failure of the download.
                 lostSteps += 1
@@ -94,11 +96,27 @@ final class ManifestRetries {
         return false
     }
 
-    /// Called after every successful request: the server answers, so an outage is over.
-    func succeeded() {
+    private func remainingLocked() -> TimeInterval? {
+        guard probe != nil, let windowOpenedAt else { return nil }
+        let remaining = Self.longWaitWindow - (clock() - windowOpenedAt)
+        if remaining <= 0 { outageLost = true }
+        return max(0, remaining)
+    }
+
+    func remainingProbeTime() -> TimeInterval? {
         lock.lock()
         defer { lock.unlock() }
+        return remainingLocked()
+    }
+
+    /// Release siblings before local processing, unless the shared window already expired.
+    @discardableResult
+    func succeeded() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard remainingLocked() != 0, !outageLost else { return false }
         probe = nil
+        return true
     }
 
     /// Waits after try number `attempt` of a file failed. True means try again (after `beforeRequest`).
@@ -108,6 +126,9 @@ final class ManifestRetries {
     ///   - cleanGetFallback: the extra try without a resume after the quick tries, as before.
     func wait(afterAttempt attempt: Int, retryable: Bool, networkDrop: Bool, cleanGetFallback: Bool = false) -> Bool {
         let current = Thread.current
+        if !networkDrop && (cleanGetFallback || (retryable && attempt < Self.quickAttempts)) && !succeeded() {
+            return false
+        }
         if cleanGetFallback {
             return sleep(Self.quickDelay * Double(Self.quickAttempts), probing: false)
         }

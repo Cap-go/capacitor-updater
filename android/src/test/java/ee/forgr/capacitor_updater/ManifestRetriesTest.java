@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -268,17 +269,15 @@ public class ManifestRetriesTest {
         assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
         CountDownLatch holding = new CountDownLatch(1);
         AtomicBoolean releasedEarly = new AtomicBoolean();
-        Thread other = new Thread(() -> {
-            try {
-                // Another file that also used its quick tries waits for the probe.
-                assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
-                holding.countDown();
-                assertTrue(retries.beforeRequest(() -> false));
-                if (!answered.get()) releasedEarly.set(true);
-            } catch (Exception e) {
-                releasedEarly.set(true);
-            }
+        FutureTask<Void> waiting = new FutureTask<>(() -> {
+            // Another file that also used its quick tries waits for the probe.
+            assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+            holding.countDown();
+            assertTrue(retries.beforeRequest(() -> false));
+            if (!answered.get()) releasedEarly.set(true);
+            return null;
         });
+        Thread other = new Thread(waiting);
         other.start();
         assertTrue(holding.await(5, TimeUnit.SECONDS));
         Thread.sleep(100);
@@ -286,9 +285,48 @@ public class ManifestRetriesTest {
         assertTrue(retries.beforeRequest(() -> false));
         answered.set(true);
         retries.succeeded();
-        other.join(5_000);
-        assertFalse(other.isAlive());
+        waiting.get(5, TimeUnit.SECONDS);
         assertFalse(releasedEarly.get());
+    }
+
+    @Test
+    public void lateSuccessfulProbeCannotInstallAFile() throws Exception {
+        serve((path) -> {
+            if (requests.get() <= ManifestRetries.QUICK_ATTEMPTS) return DROP;
+            now.addAndGet(ManifestRetries.LONG_WAIT_WINDOW_MS);
+            return 200;
+        });
+        assertFails(manifest(1), false);
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS + 1, requests.get());
+    }
+
+    @Test
+    public void inFlightProbeCannotOutliveTheSharedWindow() throws Exception {
+        ManifestRetries retries = new ManifestRetries(true, () -> false, () -> false);
+        assertTrue(retries.await(3, true, true, () -> false));
+        assertEquals(ManifestRetries.LONG_WAIT_WINDOW_MS - now.get(), retries.remainingProbeMillis());
+        now.set(ManifestRetries.LONG_WAIT_WINDOW_MS);
+        FutureTask<Boolean> held = new FutureTask<>(() -> retries.beforeRequest(() -> false));
+        new Thread(held).start();
+        assertFalse(held.get(5, TimeUnit.SECONDS));
+        assertFalse(retries.succeeded());
+        assertFalse(retries.beforeRequest(() -> false));
+    }
+
+    @Test
+    public void retryableAnswerAndRejectedResumeReleaseSiblings() throws Exception {
+        for (boolean clean : new boolean[] { false, true }) {
+            AtomicBoolean launch = new AtomicBoolean();
+            ManifestRetries retries = new ManifestRetries(true, () -> false, launch::get);
+            assertTrue(retries.await(3, true, true, () -> false));
+            long start = now.get();
+            assertTrue(retries.await(clean ? 4 : 1, true, false, clean, () -> false));
+            assertEquals(clean ? 750 : 250, now.get() - start);
+            launch.set(true);
+            FutureTask<Boolean> held = new FutureTask<>(() -> retries.beforeRequest(() -> false));
+            new Thread(held).start();
+            assertTrue(held.get(5, TimeUnit.SECONDS));
+        }
     }
 
     @Test
@@ -556,34 +594,22 @@ public class ManifestRetriesTest {
             now.addAndGet(ms);
             if (heldSteps.incrementAndGet() == 5) failed.set(true);
         };
-        Thread other = new Thread(() -> {
-            try {
-                assertFalse(retries.beforeRequest(() -> false));
-            } catch (Exception e) {
-                throw new AssertionError(e);
-            }
-        });
+        FutureTask<Boolean> other = new FutureTask<>(() -> retries.beforeRequest(() -> false));
         // The probe gets a 503: the outage is lost, the held file waits until the download failed.
         assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS + 1, true, false, () -> false));
-        other.start();
-        other.join(5_000);
+        new Thread(other).start();
+        assertFalse(other.get(5, TimeUnit.SECONDS));
         assertEquals(5, heldSteps.get());
 
         // Without a recorded failure it gives up after a bounded wait.
         ManifestRetries lost = new ManifestRetries(true, () -> false, () -> false);
         assertTrue(lost.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
         assertFalse(lost.await(ManifestRetries.QUICK_ATTEMPTS + 1, true, false, () -> false));
-        Thread held = new Thread(() -> {
-            try {
-                assertFalse(lost.beforeRequest(() -> false));
-            } catch (Exception e) {
-                throw new AssertionError(e);
-            }
-        });
+        FutureTask<Boolean> held = new FutureTask<>(() -> lost.beforeRequest(() -> false));
         heldSteps.set(0);
         ManifestRetries.pause = (ms) -> heldSteps.incrementAndGet();
-        held.start();
-        held.join(5_000);
+        new Thread(held).start();
+        assertFalse(held.get(5, TimeUnit.SECONDS));
         assertEquals(20, heldSteps.get());
     }
 
@@ -593,16 +619,9 @@ public class ManifestRetriesTest {
         assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
         retries.abandon();
         ManifestRetries.pause = (ms) -> now.addAndGet(ms);
-        Thread held = new Thread(() -> {
-            try {
-                assertFalse(retries.beforeRequest(() -> false));
-            } catch (Exception e) {
-                throw new AssertionError(e);
-            }
-        });
-        held.start();
-        held.join(5_000);
-        assertFalse(held.isAlive());
+        FutureTask<Boolean> held = new FutureTask<>(() -> retries.beforeRequest(() -> false));
+        new Thread(held).start();
+        assertFalse(held.get(5, TimeUnit.SECONDS));
     }
 
     @Test(timeout = 20_000)

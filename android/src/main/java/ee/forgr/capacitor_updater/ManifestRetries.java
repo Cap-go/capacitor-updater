@@ -71,6 +71,7 @@ final class ManifestRetries {
             if (downloadFailed.getAsBoolean()) return false;
             final boolean lost;
             synchronized (this) {
+                if (remainingProbeMillis() == 0) return false;
                 lost = outageLost;
                 if (!lost && (probe == null || probe == Thread.currentThread())) return true;
             }
@@ -90,9 +91,19 @@ final class ManifestRetries {
         endProbeOf(Thread.currentThread());
     }
 
-    /** Called after every successful request: the server answers, so an outage is over. */
-    synchronized void succeeded() {
+    /** Remaining shared budget, including the in-flight transfer. Negative outside an outage. */
+    synchronized long remainingProbeMillis() {
+        if (probe == null || windowOpenedAt == null) return -1;
+        long remaining = LONG_WAIT_WINDOW_MS - (clock.getAsLong() - windowOpenedAt);
+        if (remaining <= 0) outageLost = true;
+        return Math.max(0, remaining);
+    }
+
+    /** A complete transfer or retryable HTTP answer releases siblings before local processing. */
+    synchronized boolean succeeded() {
+        if (remainingProbeMillis() == 0 || outageLost) return false;
         probe = null;
+        return true;
     }
 
     /**
@@ -114,6 +125,7 @@ final class ManifestRetries {
     boolean await(int attempt, boolean retryable, boolean networkDrop, boolean cleanRetry, BooleanSupplier shouldStop)
         throws IOException, InterruptedException
     {
+        if (retryable && !networkDrop && (cleanRetry || attempt < QUICK_ATTEMPTS) && !succeeded()) return false;
         if (cleanRetry && retryable) return sleep(QUICK_DELAY_MS * QUICK_ATTEMPTS, shouldStop, false);
         if (attempt < QUICK_ATTEMPTS) {
             if (!retryable) {
