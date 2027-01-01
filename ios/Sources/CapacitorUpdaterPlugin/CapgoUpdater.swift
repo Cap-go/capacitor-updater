@@ -2313,7 +2313,10 @@ import UIKit
             } catch let openFailure as ZipOpenFailure where openFailure.code == EEXIST {
                 // The volume can match names the existence check above did not (APFS folds `Straße.js` and
                 // `STRASSE.js`). Remove the earlier entry without following links and retry once: last entry wins.
-                try fileManager.removeItem(at: destPath)
+                // `unlink` removes files and symlinks themselves; only a directory needs `removeItem`.
+                if Darwin.unlink(destPath.path) != 0 {
+                    try fileManager.removeItem(at: destPath)
+                }
                 do {
                     try extractRegularFile(archive, entry: entry, target: destPath, bufferSize: bufferSize, scratch: scratch)
                 } catch let retryFailure as ZipOpenFailure {
