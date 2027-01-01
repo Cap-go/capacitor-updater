@@ -661,8 +661,43 @@ jobs:
             e2e-results
             ${{ runner.temp }}/emulator.log
 
-  e2e_ios:
+  # Plugin dist and OTA bundles are plain web output. Build them once on Linux so the macOS jobs never
+  # restore node_modules (extracting that cache alone took over 3 minutes on a macOS runner).
+  e2e_web:
     needs: changes
+    if: needs.changes.outputs.ios != 'false'
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    name: e2e web build
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
+          dependency-cache-path: |
+            node_modules
+            example-app/node_modules
+          install-example: 'true'
+      - name: Build plugin and OTA bundles
+        run: bun scripts/maestro/build-bundles.mjs all
+      - name: Upload plugin dist and OTA bundles
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-web
+          include-hidden-files: true
+          retention-days: 1
+          path: |
+            dist
+            .maestro-artifacts
+
+  e2e_ios:
+    needs: [changes, e2e_web]
     if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
@@ -685,30 +720,35 @@ jobs:
           persist-credentials: false
       - name: Start booting a simulator
         run: echo "CAPGO_E2E_IOS_UDID=$(bash scripts/e2e/ios-boot-simulator.sh)" >> "$GITHUB_ENV"
+      - name: Download plugin dist and OTA bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-web
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
         with:
           # The runner image already has Node; downloading Node 26 costs about 4 minutes on macOS.
           setup-node: 'false'
           bun-version: ${{ env.BUN_VERSION }}
-          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
-          dependency-cache-path: |
-            node_modules
-            example-app/node_modules
-          install-example: 'true'
-      - name: Cache SwiftPM and DerivedData
-        uses: actions/cache@v6
+          # Only the example app is installed, by build-apps, straight from the registry.
+          install-dependencies: 'false'
+      # Xcode compilation caching is content addressed, so it survives a fresh checkout on a new runner,
+      # unlike incremental DerivedData. Only the cache store is kept.
+      - name: Restore Xcode compilation cache
+        uses: actions/cache/restore@v6
         with:
-          path: |
-            ~/Library/Caches/org.swift.swiftpm
-            .e2e-ios-derived
-          key: ${{ runner.os }}-e2e-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
+          path: .e2e-ios-derived/CompilationCache.noindex
+          key: ${{ runner.os }}-e2e-ios-cas-v1-${{ hashFiles('ios/Sources/**', 'Package.swift', 'example-app/bun.lock', 'example-app/ios/App/App.xcodeproj/project.pbxproj') }}
           restore-keys: |
-            ${{ runner.os }}-e2e-ios-
-      - name: Build OTA bundles
-        run: bun scripts/maestro/build-bundles.mjs all
+            ${{ runner.os }}-e2e-ios-cas-v1-
       - name: Build apps (${{ matrix.apps }})
         run: bun scripts/e2e/build-apps.mjs ios "$RUNNER_TEMP/e2e-apps" ${{ matrix.apps }}
+      - name: Save Xcode compilation cache
+        if: always() && matrix.shard == 'live'
+        uses: actions/cache/save@v6
+        with:
+          path: .e2e-ios-derived/CompilationCache.noindex
+          key: ${{ runner.os }}-e2e-ios-cas-v1-${{ hashFiles('ios/Sources/**', 'Package.swift', 'example-app/bun.lock', 'example-app/ios/App/App.xcodeproj/project.pbxproj') }}
       - name: Run E2E scenarios
         run: node scripts/e2e/run.mjs --platform ios --apps "$RUNNER_TEMP/e2e-apps" ${{ matrix.scenarios }}
       - name: Upload results

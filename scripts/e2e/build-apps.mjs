@@ -48,6 +48,8 @@ for (const app of apps) {
         // The generic destination builds every simulator architecture; only the host's is ever run.
         `ARCHS=${os.arch() === 'arm64' ? 'arm64' : 'x86_64'}`,
         'ONLY_ACTIVE_ARCH=YES',
+        // Content-addressed compile cache (Xcode 26), kept in the DerivedData folder CI restores.
+        'COMPILATION_CACHE_ENABLE_CACHING=YES',
         'DEBUG_INFORMATION_FORMAT=dwarf',
         'build',
       ],
