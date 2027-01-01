@@ -920,7 +920,7 @@ final class NetworkTransportTests: XCTestCase {
         var dropCode: URLError.Code = .networkConnectionLost
         /// Returns drops as the resume failure a resumed request reports.
         var wrapDropsAsResumeFailures = false
-        var interruptBody = false
+        var bodyError: URLError.Code?
         var onPause: (TimeInterval) -> Void = { _ in /* Nothing to observe by default. */ }
 
         var now: TimeInterval {
@@ -964,8 +964,9 @@ final class NetworkTransportTests: XCTestCase {
                 return DownloadRequestResult(fileURL: nil, response: nil, error: error, timedOut: false)
             }
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)
-            if interruptBody {
-                return DownloadRequestResult(fileURL: nil, response: response, error: URLError(.networkConnectionLost), timedOut: false)
+            if let bodyError {
+                let failure = NetworkError.sessionTaskFailed(URLError(bodyError))
+                return DownloadRequestResult(fileURL: nil, response: response, error: failure, timedOut: false)
             }
             var file: URL?
             if status == 200 {
@@ -1035,11 +1036,24 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
+    func testManifestCancellationTakesPrecedenceOverStalledErrorBody() throws {
+        try withOutageUpdater(files: 1) { updater, download in
+            updater.status = { _, _ in 503 }
+            updater.bodyError = .cancelled
+            XCTAssertThrowsError(try download()) { error in
+                let cause = CapgoUpdater.manifestFailureCause(error)
+                XCTAssertEqual(cause.domain, NSURLErrorDomain)
+                XCTAssertEqual(cause.code, NSURLErrorCancelled)
+            }
+            XCTAssertEqual(updater.requests, 1)
+        }
+    }
+
     func testInterruptedManifestBodyKeepsHTTPFailureStatus() throws {
         for status in [503, 200] {
             try withOutageUpdater(files: 1) { updater, download in
                 updater.status = { _, _ in status }
-                updater.interruptBody = true
+                updater.bodyError = .networkConnectionLost
                 XCTAssertThrowsError(try download())
                 XCTAssertEqual(updater.requests, status == 503 ? ManifestRetries.quickAttempts : ManifestRetries.maxAttempts)
             }

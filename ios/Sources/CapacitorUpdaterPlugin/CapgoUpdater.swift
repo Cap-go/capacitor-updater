@@ -4621,8 +4621,13 @@ import UIKit
         }
         resume.data = result.resumeData
 
-        // A failed HTTP status is conclusive even if the error body was interrupted.
+        // A sibling cancellation must not be counted as another HTTP failure or retried.
+        // A connection drop while reading an error body still keeps the HTTP status.
         let statusCode = result.response?.statusCode ?? 200
+        if !(200..<300).contains(statusCode), let error = result.error {
+            let cause = Self.manifestFailureCause(error)
+            if cause.domain == NSURLErrorDomain && cause.code == NSURLErrorCancelled { throw error }
+        }
         if (statusCode == 416 || statusCode == 412) && resumeData != nil {
             resume.data = nil
             try? FileManager.default.removeItem(at: partialURL)
