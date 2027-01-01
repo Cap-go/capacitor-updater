@@ -495,6 +495,15 @@ public class ManifestRetriesTest {
             )
         );
         assertFalse(DownloadService.isNetworkDrop(new java.io.IOException("Unexpected response code: 404")));
+        // A body that stopped before its advertised length lost the connection; a short but whole range did not.
+        assertTrue(DownloadService.isNetworkDrop(DownloadService.DownloadRetryException.incompleteBody(true)));
+        assertFalse(DownloadService.isNetworkDrop(DownloadService.DownloadRetryException.incompleteBody(false)));
+        assertTrue(DownloadService.isManifestBodyCut(400, 200, null, 0, 1000));
+        assertFalse(DownloadService.isManifestBodyCut(1000, 200, null, 0, 1000));
+        assertFalse(DownloadService.isManifestBodyCut(400, 200, null, 0, -1));
+        assertTrue(DownloadService.isManifestBodyCut(700, 206, "bytes 500-999/1000", 500, 500));
+        assertFalse(DownloadService.isManifestBodyCut(800, 206, "bytes 500-799/1000", 500, 300));
+        assertTrue(DownloadService.isManifestBodyCut(700, 206, null, 500, 500));
     }
 
     @Test

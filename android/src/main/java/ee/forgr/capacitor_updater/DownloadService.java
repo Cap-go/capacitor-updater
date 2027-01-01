@@ -79,6 +79,8 @@ public class DownloadService extends Worker {
     static class DownloadRetryException extends RuntimeException {
 
         final boolean resumeRejected;
+        /** The body stopped before the advertised length: the connection dropped, not a server answer. */
+        final boolean bodyCut;
 
         DownloadRetryException(String message) {
             this(message, null, false);
@@ -89,8 +91,17 @@ public class DownloadService extends Worker {
         }
 
         DownloadRetryException(String message, Throwable cause, boolean resumeRejected) {
+            this(message, cause, resumeRejected, false);
+        }
+
+        private DownloadRetryException(String message, Throwable cause, boolean resumeRejected, boolean bodyCut) {
             super(message, cause);
             this.resumeRejected = resumeRejected;
+            this.bodyCut = bodyCut;
+        }
+
+        static DownloadRetryException incompleteBody(boolean bodyCut) {
+            return new DownloadRetryException("incomplete_download", null, false, bodyCut);
         }
     }
 
@@ -3193,8 +3204,8 @@ public class DownloadService extends Worker {
     /** True when a request got no answer: timeout, reset or closed connection, no route, unknown host, cut body. HTTP errors are not. */
     static boolean isNetworkDrop(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            // An HTTP status or a rejected resume is an answer from the server.
-            if (cause instanceof DownloadRetryException) return false;
+            // An HTTP status or a rejected resume is an answer from the server; a cut body is not.
+            if (cause instanceof DownloadRetryException) return ((DownloadRetryException) cause).bodyCut;
         }
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             if (
@@ -3217,6 +3228,27 @@ public class DownloadService extends Worker {
             ) return true;
         }
         return false;
+    }
+
+    /**
+     * True when a short transfer stopped before the length the server advertised for this response.
+     * A 206 that carries its whole advertised range but less than the full file is a server answer.
+     */
+    static boolean isManifestBodyCut(
+        long actualTotalBytes,
+        int responseCode,
+        String contentRangeHeader,
+        long writeOffset,
+        long responseBodyLength
+    ) {
+        if (responseCode == HttpURLConnection.HTTP_PARTIAL) {
+            ContentRangeInfo range = parseContentRange(contentRangeHeader);
+            if (range != null) {
+                return actualTotalBytes - writeOffset < range.end - range.start + 1;
+            }
+            return responseBodyLength >= 0 && actualTotalBytes - writeOffset < responseBodyLength;
+        }
+        return responseBodyLength >= 0 && actualTotalBytes < responseBodyLength;
     }
 
     static int classifyManifestTransferCompleteness(
@@ -3571,7 +3603,9 @@ public class DownloadService extends Worker {
                         } else {
                             keepPartial = true;
                         }
-                        throw new DownloadRetryException("incomplete_download");
+                        throw DownloadRetryException.incompleteBody(
+                            isManifestBodyCut(actualTotalBytes, code, contentRangeHeader, writeOffset, contentLength)
+                        );
                     } else if (completeness > 0) {
                         if (servedByEngine && engineBodyFailed != null) {
                             engineBodyFailed[0] = true;
