@@ -887,6 +887,9 @@ public class CapgoUpdater {
      * clears it.
      */
     static final String FAILED_ACTIVATION_KEY = "capgo_failed_activation";
+    /** Bumped on every recorded failure so an in-flight up_to_date check cannot erase a newer one. */
+    static final String FAILED_ACTIVATION_GENERATION_KEY = "capgo_failed_activation_generation";
+    private static final Object FAILED_ACTIVATION_LOCK = new Object();
 
     void markFailedActivation(final BundleInfo bundle) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
@@ -898,8 +901,16 @@ public class CapgoUpdater {
             return;
         }
         final String checksum = bundle.getChecksum() == null ? "" : bundle.getChecksum();
-        prefsEditor.putString(FAILED_ACTIVATION_KEY, version + "\n" + checksum);
-        prefsEditor.commit();
+        synchronized (FAILED_ACTIVATION_LOCK) {
+            prefsEditor.putString(FAILED_ACTIVATION_KEY, version + "\n" + checksum);
+            prefsEditor.putLong(FAILED_ACTIVATION_GENERATION_KEY, this.failedActivationGeneration() + 1);
+            prefsEditor.commit();
+        }
+    }
+
+    /** Snapshot taken before an update check; pass it to {@link #clearFailedActivationOnUpToDate}. */
+    long failedActivationGeneration() {
+        return this.prefs == null ? 0L : this.prefs.getLong(FAILED_ACTIVATION_GENERATION_KEY, 0L);
     }
 
     /**
@@ -929,11 +940,17 @@ public class CapgoUpdater {
      * An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
      * download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
      */
-    void clearFailedActivationOnUpToDate(final String error) {
+    void clearFailedActivationOnUpToDate(final String error, final long generationAtCheckStart) {
         if (CHANNEL_PAUSED_ERROR.equals(error)) {
             return;
         }
-        this.clearFailedActivation();
+        synchronized (FAILED_ACTIVATION_LOCK) {
+            // A failure recorded while the check was in flight is newer than this answer: keep it.
+            if (this.failedActivationGeneration() != generationAtCheckStart) {
+                return;
+            }
+            this.clearFailedActivation();
+        }
     }
 
     void clearFailedActivation() {

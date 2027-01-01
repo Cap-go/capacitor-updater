@@ -170,6 +170,7 @@ public class HeadlessUpdateWorker extends Worker {
 
             final AtomicReference<Map<String, Object>> latestRef = new AtomicReference<>();
             final CountDownLatch latestDone = new CountDownLatch(1);
+            final long failedActivationGeneration = updater.failedActivationGeneration();
             updater.getLatest(updateUrl, null, (res) -> {
                 latestRef.set(res);
                 latestDone.countDown();
@@ -186,7 +187,7 @@ public class HeadlessUpdateWorker extends Worker {
             if (latest == null || latest.containsKey("error") || latest.containsKey("kind")) {
                 if (latest != null && "up_to_date".equals(latest.get("kind"))) {
                     final Object error = latest.get("error");
-                    updater.clearFailedActivationOnUpToDate(error instanceof String ? (String) error : null);
+                    updater.clearFailedActivationOnUpToDate(error instanceof String ? (String) error : null, failedActivationGeneration);
                 }
                 return "no_update";
             }

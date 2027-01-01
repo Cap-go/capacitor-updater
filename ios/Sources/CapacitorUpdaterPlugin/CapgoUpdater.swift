@@ -6687,8 +6687,20 @@ import UIKit
         guard !version.isEmpty, !bundle.isBuiltin() else {
             return
         }
+        Self.failedActivationLock.lock()
+        defer { Self.failedActivationLock.unlock() }
         UserDefaults.standard.set([version, bundle.getChecksum()], forKey: Self.failedActivationKey)
+        UserDefaults.standard.set(self.failedActivationGeneration() + 1, forKey: Self.failedActivationGenerationKey)
         UserDefaults.standard.synchronize()
+    }
+
+    /// Bumped on every recorded failure so an in-flight up_to_date check cannot erase a newer one.
+    static let failedActivationGenerationKey = "capgo_failed_activation_generation"
+    private static let failedActivationLock = NSLock()
+
+    /// Snapshot taken before an update check; pass it to `clearFailedActivationOnUpToDate`.
+    func failedActivationGeneration() -> Int {
+        UserDefaults.standard.integer(forKey: Self.failedActivationGenerationKey)
     }
 
     /// True when the automatic offer is the exact bundle that already failed activation. Any other offer
@@ -6710,8 +6722,14 @@ import UIKit
 
     /// An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
     /// download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
-    func clearFailedActivationOnUpToDate(error: String?) {
+    func clearFailedActivationOnUpToDate(error: String?, generationAtCheckStart: Int) {
         if error == Self.channelPausedError {
+            return
+        }
+        Self.failedActivationLock.lock()
+        defer { Self.failedActivationLock.unlock() }
+        // A failure recorded while the check was in flight is newer than this answer: keep it.
+        guard self.failedActivationGeneration() == generationAtCheckStart else {
             return
         }
         self.clearFailedActivation()

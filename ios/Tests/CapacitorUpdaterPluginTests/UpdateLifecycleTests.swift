@@ -17,6 +17,8 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     var downloadError: Error?
     var onDownloadTransfer: (() -> Void)?
     var latestResponse = AppVersion()
+    /// Runs once while the next getLatest is in flight, before its response is returned.
+    var duringLatest: (() -> Void)?
     var getLatestCalls = 0
     var downloadCalls = 0
     var setErrorCalls = 0
@@ -40,6 +42,9 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 
     override func getLatest(url: URL, channel: String?, appIdOverride: String? = nil) -> AppVersion {
         getLatestCalls += 1
+        let whileInFlight = duringLatest
+        duringLatest = nil
+        whileInFlight?()
         return latestResponse
     }
 
@@ -2400,6 +2405,29 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.backgroundDownload()
         plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
         XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+    }
+
+    func testSlowUpToDateResponseKeepsFailureRecordedDuringTheCheck() {
+        updater.clearFailedActivation()
+        let upToDate = AppVersion()
+        upToDate.kind = "up_to_date"
+        upToDate.error = "no_new_version_available"
+        updater.latestResponse = upToDate
+        let failing = pendingBundle()
+
+        // The readiness watchdog records the failure while the background check waits on the network.
+        updater.duringLatest = { [updater] in updater.markFailedActivation(bundle: failing) }
+        plugin.backgroundDownload()
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        // Same race on the periodic check, with an older failure already recorded.
+        updater.duringLatest = { [updater] in updater.markFailedActivation(bundle: failing) }
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        // A failure recorded before the check started is still cleared by up_to_date.
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
     }
 
     func testFailedActivationMatchingRules() {
