@@ -179,7 +179,9 @@ final class CliCryptoFixtureTests: XCTestCase {
             }
         }
     }
+
     /// Encrypted bytes that miss the signed digest surface the same checksum error as a plaintext mismatch.
+    /// A V3 checksum signs no encrypted bytes: the same tampering is refused by the decryption or the plaintext digest.
     func testDownloadVerifiedMapsCiphertextMismatchToChecksumError() throws {
         for fixture in try loadFixtures() {
             let bundle = try XCTUnwrap(fixture.bundles.first)
@@ -191,6 +193,7 @@ final class CliCryptoFixtureTests: XCTestCase {
             tampered[tampered.count - 17] ^= 1
             updater.payload = tampered
             defer { updater.shutdown() }
+            let signsCiphertext = try CryptoCipher.decryptBundleChecksum(checksum: bundle.checksum, publicKey: fixture.publicKey).ciphertext != nil
             let tamperedVersion = "9.9.9-cli-tampered-\(bundle.id)"
             // Bundle records live in the shared UserDefaults, so drop any left by earlier runs first.
             for stale in updater.list(raw: true) where stale.getVersionName() == tamperedVersion {
@@ -205,17 +208,24 @@ final class CliCryptoFixtureTests: XCTestCase {
                     expectedChecksum: bundle.checksum
                 )
             ) { error in
+                guard signsCiphertext else { return }
                 XCTAssertEqual(error as? ObjectSavableError, .checksum, "\(fixture.label): \(error)")
+            }
+            let records = updater.list(raw: true).filter { $0.getVersionName() == tamperedVersion }
+            XCTAssertTrue(records.allSatisfy { $0.isErrorStatus() }, "\(fixture.label): a tampered bundle must never be installable")
+            guard signsCiphertext else {
+                records.forEach { _ = updater.saveBundleInfo(id: $0.getId(), bundle: nil) }
+                continue
             }
             XCTAssertTrue(updater.sentStatsActions.contains("checksum_fail"), fixture.label)
             // No ERROR record may stay behind, or the next automatic check would not download this version again.
-            let leftover = updater.list(raw: true).filter { $0.getVersionName() == tamperedVersion && $0.isErrorStatus() }
-            XCTAssertTrue(leftover.isEmpty, "\(fixture.label): \(leftover)")
+            XCTAssertTrue(records.isEmpty, "\(fixture.label): \(records)")
         }
     }
 
-    /// The unchecked entry point cannot decrypt, so it rejects an encrypted download before any network I/O.
-    func testUncheckedDownloadRejectsEncryptedBundleBeforeNetwork() throws {
+    /// The public unchecked entry point stays available on the LTS lines: it decrypts and returns the digest of the
+    /// decrypted zip, which the caller must verify. The updater itself only uses `downloadVerified`.
+    func testUncheckedDownloadDecryptsAndReportsTheChecksumToVerify() throws {
         for fixture in try loadFixtures() {
             let bundle = try XCTUnwrap(fixture.bundles.first)
             let updater = FixtureDownloadCapgoUpdater()
@@ -224,18 +234,17 @@ final class CliCryptoFixtureTests: XCTestCase {
             updater.setPublicKey(fixture.publicKey)
             updater.payload = bundle.encrypted
             defer { updater.shutdown() }
+            let url = root.appendingPathComponent("\(bundle.id).zip")
+            let version = "9.9.9-cli-unchecked-\(bundle.id)"
 
-            XCTAssertThrowsError(
-                try updater.download(
-                    url: root.appendingPathComponent("\(bundle.id).zip"),
-                    version: "9.9.9-cli-unchecked-\(bundle.id)",
-                    sessionKey: bundle.ivSessionKey
-                )
-            ) { error in
-                XCTAssertEqual((error as NSError).domain, "ChecksumError", fixture.label)
-                XCTAssertEqual((error as NSError).code, 2, fixture.label)
-            }
+            // With a public key, a missing session key is still refused before any network I/O.
+            XCTAssertThrowsError(try updater.download(url: url, version: version, sessionKey: ""), fixture.label)
             XCTAssertEqual(updater.downloadRequests, 0, fixture.label)
+
+            let installed = try updater.download(url: url, version: version, sessionKey: bundle.ivSessionKey)
+            defer { _ = updater.delete(id: installed.getId()) }
+            XCTAssertEqual(installed.getChecksum(), bundle.sha256, fixture.label)
+            XCTAssertEqual(updater.downloadRequests, 1, fixture.label)
         }
     }
 
