@@ -917,7 +917,9 @@ public class CapgoUpdater {
      * failure is recorded or the running bundle changes (e.g. a rollback) while the check is in flight.
      */
     String failedActivationSnapshot() {
-        return this.failedActivationGeneration() + ":" + this.getCurrentBundle().getId();
+        synchronized (FAILED_ACTIVATION_LOCK) {
+            return this.failedActivationGeneration() + ":" + this.getCurrentBundle().getId();
+        }
     }
 
     /**

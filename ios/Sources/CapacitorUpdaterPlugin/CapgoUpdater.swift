@@ -6705,6 +6705,12 @@ import UIKit
     /// Snapshot taken before an update check; pass it to `clearFailedActivationOnUpToDate`. It changes when a
     /// failure is recorded or the running bundle changes (e.g. a rollback) while the check is in flight.
     func failedActivationSnapshot() -> String {
+        Self.failedActivationLock.lock()
+        defer { Self.failedActivationLock.unlock() }
+        return self.unlockedFailedActivationSnapshot()
+    }
+
+    private func unlockedFailedActivationSnapshot() -> String {
         "\(self.failedActivationGeneration()):\(self.getCurrentBundle().getId())"
     }
 
@@ -6735,7 +6741,7 @@ import UIKit
         Self.failedActivationLock.lock()
         defer { Self.failedActivationLock.unlock() }
         // A failure recorded, or a rollback done, while the check was in flight is newer than this answer: keep it.
-        guard self.failedActivationSnapshot() == snapshotAtCheckStart else {
+        guard self.unlockedFailedActivationSnapshot() == snapshotAtCheckStart else {
             return
         }
         self.clearFailedActivation()
