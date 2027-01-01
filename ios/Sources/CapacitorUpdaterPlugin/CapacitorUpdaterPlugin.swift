@@ -5860,7 +5860,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         backendError: String,
         res: AppVersion,
         current: BundleInfo,
-        failedActivationGeneration: Int,
+        failedActivationSnapshot: String,
         plannedDirectUpdate: Bool,
         taskToken: BackgroundTaskToken? = nil,
         downloadAttemptId: UInt64? = nil
@@ -5874,7 +5874,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if responseKind == "up_to_date" {
             self.implementation.clearFailedActivationOnUpToDate(
                 error: backendError,
-                generationAtCheckStart: failedActivationGeneration
+                snapshotAtCheckStart: failedActivationSnapshot,
+                statusCode: res.statusCode
             )
         }
 
@@ -6210,7 +6211,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             #endif
             let taskToken = self.startDownloadBackgroundTask(forAttemptId: downloadAttemptId)
             self.logger.info("Check for update via \(currentUpdateUrl)")
-            let failedActivationGeneration = self.implementation.failedActivationGeneration()
+            let failedActivationSnapshot = self.implementation.failedActivationSnapshot()
             let res = self.implementation.getLatest(url: url, channel: nil)
             var current = self.implementation.getCurrentBundle()
             #if CAPGO_UPDATER_PREVIEW
@@ -6229,7 +6230,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     backendError: backendError,
                     res: res,
                     current: current,
-                    failedActivationGeneration: failedActivationGeneration,
+                    failedActivationSnapshot: failedActivationSnapshot,
                     plannedDirectUpdate: plannedDirectUpdate,
                     taskToken: taskToken,
                     downloadAttemptId: downloadAttemptId
@@ -7356,7 +7357,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         #endif
-        let failedActivationGeneration = self.implementation.failedActivationGeneration()
+        let failedActivationSnapshot = self.implementation.failedActivationSnapshot()
         let res = self.implementation.getLatest(url: url, channel: nil)
         let current = self.implementation.getCurrentBundle()
         #if CAPGO_UPDATER_PREVIEW
@@ -7373,7 +7374,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if responseKind == "up_to_date" {
                 self.implementation.clearFailedActivationOnUpToDate(
                     error: backendError,
-                    generationAtCheckStart: failedActivationGeneration
+                    snapshotAtCheckStart: failedActivationSnapshot,
+                    statusCode: res.statusCode
                 )
             }
             return

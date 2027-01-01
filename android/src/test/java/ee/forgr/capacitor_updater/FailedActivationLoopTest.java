@@ -559,6 +559,16 @@ public class FailedActivationLoopTest {
         invokeBackgroundDownload(plugin);
         plugin.runPeriodicUpdateCheck();
         assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+
+        // Any other non-2xx status tagged up_to_date is a failed check too.
+        final Map<String, Object> serverError = new HashMap<>();
+        serverError.put("kind", "up_to_date");
+        serverError.put("error", "no_new_version_available");
+        serverError.put("statusCode", 503);
+        updater.latestResponse.set(serverError);
+        invokeBackgroundDownload(plugin);
+        plugin.runPeriodicUpdateCheck();
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
     }
 
     @Test
@@ -591,6 +601,20 @@ public class FailedActivationLoopTest {
         updater.duringLatest.set(() -> updater.markFailedActivation(broken));
         plugin.runPeriodicUpdateCheck();
         assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+        // The check reported the failed bundle, then rollback finished before its up_to_date answer: keep the record.
+        final String rolledBackTo = updater.getCurrentBundle().getId();
+        final BundleInfo failed = updater.download("https://updates.example.com/3.0.0.zip", "3.0.0", "", "rollbackchecksum");
+        assertTrue(updater.set(failed));
+        updater.markFailedActivation(failed);
+        updater.latestResponse.set(upToDate);
+        updater.duringLatest.set(() -> updater.set(rolledBackTo));
+        plugin.runPeriodicUpdateCheck();
+        assertEquals(rolledBackTo, updater.getCurrentBundle().getId());
+        assertTrue(updater.isFailedActivationOffer("3.0.0", "rollbackchecksum"));
+        updater.set(failed);
+        updater.duringLatest.set(() -> updater.set(rolledBackTo));
+        invokeBackgroundDownload(plugin);
+        assertTrue(updater.isFailedActivationOffer("3.0.0", "rollbackchecksum"));
     }
 
     @Test

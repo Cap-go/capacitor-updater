@@ -6698,9 +6698,14 @@ import UIKit
     static let failedActivationGenerationKey = "capgo_failed_activation_generation"
     private static let failedActivationLock = NSLock()
 
-    /// Snapshot taken before an update check; pass it to `clearFailedActivationOnUpToDate`.
     func failedActivationGeneration() -> Int {
         UserDefaults.standard.integer(forKey: Self.failedActivationGenerationKey)
+    }
+
+    /// Snapshot taken before an update check; pass it to `clearFailedActivationOnUpToDate`. It changes when a
+    /// failure is recorded or the running bundle changes (e.g. a rollback) while the check is in flight.
+    func failedActivationSnapshot() -> String {
+        "\(self.failedActivationGeneration()):\(self.getCurrentBundle().getId())"
     }
 
     /// True when the automatic offer is the exact bundle that already failed activation. Any other offer
@@ -6722,14 +6727,15 @@ import UIKit
 
     /// An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
     /// download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
-    func clearFailedActivationOnUpToDate(error: String?, generationAtCheckStart: Int) {
-        if error == Self.channelPausedError {
+    func clearFailedActivationOnUpToDate(error: String?, snapshotAtCheckStart: String, statusCode: Int) {
+        // A non-2xx status is a failed check: the channel did not move. 0 means unknown.
+        if error == Self.channelPausedError || statusCode >= 300 {
             return
         }
         Self.failedActivationLock.lock()
         defer { Self.failedActivationLock.unlock() }
-        // A failure recorded while the check was in flight is newer than this answer: keep it.
-        guard self.failedActivationGeneration() == generationAtCheckStart else {
+        // A failure recorded, or a rollback done, while the check was in flight is newer than this answer: keep it.
+        guard self.failedActivationSnapshot() == snapshotAtCheckStart else {
             return
         }
         self.clearFailedActivation()

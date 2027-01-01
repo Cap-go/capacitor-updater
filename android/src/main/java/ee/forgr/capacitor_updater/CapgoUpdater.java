@@ -908,9 +908,16 @@ public class CapgoUpdater {
         }
     }
 
-    /** Snapshot taken before an update check; pass it to {@link #clearFailedActivationOnUpToDate}. */
     long failedActivationGeneration() {
         return this.prefs == null ? 0L : this.prefs.getLong(FAILED_ACTIVATION_GENERATION_KEY, 0L);
+    }
+
+    /**
+     * Snapshot taken before an update check; pass it to {@link #clearFailedActivationOnUpToDate}. It changes when a
+     * failure is recorded or the running bundle changes (e.g. a rollback) while the check is in flight.
+     */
+    String failedActivationSnapshot() {
+        return this.failedActivationGeneration() + ":" + this.getCurrentBundle().getId();
     }
 
     /**
@@ -939,15 +946,15 @@ public class CapgoUpdater {
     /**
      * An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
      * download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
-     * HTTP 429 is a failed check: the channel did not move.
+     * A non-2xx status (429, 5xx, ...) is a failed check: the channel did not move. 0 means unknown.
      */
-    void clearFailedActivationOnUpToDate(final String error, final long generationAtCheckStart, final int statusCode) {
-        if (CHANNEL_PAUSED_ERROR.equals(error) || statusCode == 429) {
+    void clearFailedActivationOnUpToDate(final String error, final String snapshotAtCheckStart, final int statusCode) {
+        if (CHANNEL_PAUSED_ERROR.equals(error) || statusCode >= 300) {
             return;
         }
         synchronized (FAILED_ACTIVATION_LOCK) {
-            // A failure recorded while the check was in flight is newer than this answer: keep it.
-            if (this.failedActivationGeneration() != generationAtCheckStart) {
+            // A failure recorded, or a rollback done, while the check was in flight is newer than this answer: keep it.
+            if (!this.failedActivationSnapshot().equals(snapshotAtCheckStart)) {
                 return;
             }
             this.clearFailedActivation();

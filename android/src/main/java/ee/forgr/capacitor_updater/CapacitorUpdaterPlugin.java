@@ -8121,7 +8121,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
                 return;
             }
-            final long failedActivationGeneration = this.implementation.failedActivationGeneration();
+            final String failedActivationSnapshot = this.implementation.failedActivationSnapshot();
             this.implementation.getLatest(this.updateUrl, null, (res) -> {
                 if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
                     return;
@@ -8143,7 +8143,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     } else {
                         logger.info("No new version available");
                         if ("up_to_date".equals(kind)) {
-                            this.implementation.clearFailedActivationOnUpToDate(error, failedActivationGeneration, statusCode);
+                            this.implementation.clearFailedActivationOnUpToDate(error, failedActivationSnapshot, statusCode);
                         }
                     }
                 } else if (jsRes.has("version")) {
@@ -10309,7 +10309,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             logger.info("Check for update via: " + CapacitorUpdaterPlugin.this.updateUrl);
             try {
-                final long failedActivationGeneration = CapacitorUpdaterPlugin.this.implementation.failedActivationGeneration();
+                final String failedActivationSnapshot = CapacitorUpdaterPlugin.this.implementation.failedActivationSnapshot();
                 CapacitorUpdaterPlugin.this.implementation.getLatest(CapacitorUpdaterPlugin.this.updateUrl, null, (res) -> {
                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                         return;
@@ -10351,7 +10351,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             logger.info("No new version available");
                             CapacitorUpdaterPlugin.this.implementation.clearFailedActivationOnUpToDate(
                                 error,
-                                failedActivationGeneration,
+                                failedActivationSnapshot,
                                 statusCode
                             );
                         } else if ("blocked".equals(kind)) {
