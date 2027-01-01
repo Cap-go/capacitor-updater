@@ -33,6 +33,7 @@ public class AsyncBundleDeletionTest {
     public void tearDown() {
         CapgoUpdater.asyncDeleteRenameOverrideForTesting = null;
         CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = null;
+        CapgoUpdater.asyncDeleteDrainEnteredHookForTesting = null;
         CapgoUpdater.drainPendingBundleDeletions(10_000L);
     }
 
@@ -320,11 +321,14 @@ public class AsyncBundleDeletionTest {
             // Drain with tiny timeout while blocked returns false cleanly.
             assertFalse(CapgoUpdater.drainPendingBundleDeletions(20L));
 
-            // Release background worker shortly after low-disk check starts waiting.
+            final CountDownLatch drainEntered = new CountDownLatch(1);
+            CapgoUpdater.asyncDeleteDrainEnteredHookForTesting = drainEntered::countDown;
             final Thread releaser = new Thread(() -> {
                 try {
-                    Thread.sleep(60L);
-                } catch (InterruptedException ignored) {}
+                    drainEntered.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
                 allowUnlink.countDown();
             });
             releaser.start();
@@ -447,10 +451,14 @@ public class AsyncBundleDeletionTest {
             assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
             assertTrue(CapgoUpdater.hasPendingBundleDeletions());
 
+            final CountDownLatch drainEntered = new CountDownLatch(1);
+            CapgoUpdater.asyncDeleteDrainEnteredHookForTesting = drainEntered::countDown;
             final Thread releaser = new Thread(() -> {
                 try {
-                    Thread.sleep(60L);
-                } catch (InterruptedException ignored) {}
+                    drainEntered.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
                 allowUnlink.countDown();
             });
             releaser.start();
@@ -522,10 +530,14 @@ public class AsyncBundleDeletionTest {
             assertTrue(CapgoUpdater.hasPendingBundleDeletions());
 
             final AtomicBoolean stopped = new AtomicBoolean(false);
+            final CountDownLatch drainEntered = new CountDownLatch(1);
+            CapgoUpdater.asyncDeleteDrainEnteredHookForTesting = drainEntered::countDown;
             final Thread canceller = new Thread(() -> {
                 try {
-                    Thread.sleep(80L);
-                } catch (InterruptedException ignored) {}
+                    drainEntered.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
                 stopped.set(true);
             });
             final File dummyZip = new File(docs, "dummy.zip");
@@ -987,10 +999,14 @@ public class AsyncBundleDeletionTest {
             assertTrue(CapgoUpdater.hasPendingBundleDeletions());
 
             final AtomicBoolean stopped = new AtomicBoolean(false);
+            final CountDownLatch drainEntered = new CountDownLatch(1);
+            CapgoUpdater.asyncDeleteDrainEnteredHookForTesting = drainEntered::countDown;
             final Thread stopper = new Thread(() -> {
                 try {
-                    Thread.sleep(60L);
-                } catch (InterruptedException ignored) {}
+                    drainEntered.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
                 stopped.set(true);
             });
             stopper.start();
@@ -1035,10 +1051,14 @@ public class AsyncBundleDeletionTest {
             assertTrue(CapgoUpdater.hasPendingBundleDeletions());
 
             final AtomicBoolean stopped = new AtomicBoolean(false);
+            final CountDownLatch drainEntered = new CountDownLatch(1);
+            CapgoUpdater.asyncDeleteDrainEnteredHookForTesting = drainEntered::countDown;
             final Thread stopper = new Thread(() -> {
                 try {
-                    Thread.sleep(60L);
-                } catch (InterruptedException ignored) {}
+                    drainEntered.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
                 stopped.set(true);
             });
             stopper.start();

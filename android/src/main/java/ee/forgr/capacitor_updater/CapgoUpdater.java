@@ -258,6 +258,7 @@ public class CapgoUpdater {
     private static final ExecutorService asyncDeleteExecutor = createAsyncDeleteExecutor();
     static volatile java.util.function.BiPredicate<File, File> asyncDeleteRenameOverrideForTesting = null;
     static volatile java.util.function.Consumer<File> asyncDeleteBeforeUnlinkHookForTesting = null;
+    static volatile Runnable asyncDeleteDrainEnteredHookForTesting = null;
     static final long MAX_UNZIP_BYTES = 1024L * 1024L * 1024L;
     static final int MAX_UNZIP_ENTRIES = 50_000;
     static final long DOWNLOAD_FUTURE_TIMEOUT_MINUTES = 10;
@@ -586,6 +587,16 @@ public class CapgoUpdater {
     static boolean drainPendingBundleDeletions(final long timeoutMs, final java.util.function.BooleanSupplier stopped) {
         if (Boolean.TRUE.equals(ON_ASYNC_DELETE_THREAD.get())) {
             return true;
+        }
+        final boolean pendingAtEntry;
+        synchronized (asyncDeleteWaitLock) {
+            pendingAtEntry = pendingAsyncDeleteCount > 0;
+        }
+        if (pendingAtEntry) {
+            final Runnable drainHook = asyncDeleteDrainEnteredHookForTesting;
+            if (drainHook != null) {
+                drainHook.run();
+            }
         }
         final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
         final long sliceCapNanos = TimeUnit.MILLISECONDS.toNanos(ASYNC_DELETE_DRAIN_POLL_SLICE_MS);
