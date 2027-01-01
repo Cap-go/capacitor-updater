@@ -612,7 +612,7 @@ import UIKit
 
     /// Owned separately from `CapgoUpdater` because URLSession retains its delegate strongly.
     private let redirectPolicy = RedirectPolicyDelegate()
-    /// Task delegate set only on https download tasks, to log the negotiated protocol (see `DownloadMetricsDelegate`).
+    /// Collect protocol metrics for all manifest tasks and for HTTPS bundles.
     private let downloadMetricsDelegate = DownloadMetricsDelegate()
 
     /// Follow redirects from HTTPS to plain HTTP. Off by default so a redirect can never downgrade updater traffic.
@@ -860,6 +860,11 @@ import UIKit
             logger.error("\(label) timed out after \(Int(request.timeoutInterval))s")
         }
         return RequestResult(data: responseData, response: httpResponse, error: requestError, timedOut: timedOut)
+    }
+
+    static func shouldCollectDownloadMetrics(for url: URL?, manifest: Bool) -> Bool {
+        // A plain HTTP manifest response must also be able to return the shared queue to its base width.
+        manifest || isHTTPS(url)
     }
 
     static func isHTTPS(_ url: URL?) -> Bool {
@@ -1476,15 +1481,13 @@ import UIKit
                 try? FileManager.default.removeItem(at: movedFileURL)
             }
         }
-        // Plain http keeps exactly the previous path: no HTTP/3 hint and no metrics delegate.
-        let secureDownload = Self.isHTTPS(request.url)
-        let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
+        let request = Self.preferHTTP3(request, enabled: self.http3Enabled)
+        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         let downloadTask = resumeData.map { self.urlSession.downloadTask(withResumeData: $0, completionHandler: completion) }
             ?? self.urlSession.downloadTask(with: request, completionHandler: completion)
-        if secureDownload {
+        if Self.shouldCollectDownloadMetrics(for: request.url, manifest: taskTracker != nil) {
             downloadTask.delegate = self.downloadMetricsDelegate
         }
-        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         taskTracker?.register(downloadTask)
         defer {
             taskTracker?.unregister(downloadTask)
@@ -2720,10 +2723,11 @@ import UIKit
         let outcome = BlockingResult<DownloadRequestResult>()
         let resumedBytes = Self.rangeRequestStartBytes(request)
         let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
-        let secureDownload = Self.isHTTPS(request.url)
-        let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
+        let request = Self.preferHTTP3(request, enabled: self.http3Enabled)
+        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         let dataTask = self.urlSession.dataTask(with: request)
-        let metricsHandler = secureDownload ? self.downloadMetricsDelegate.onMetrics : nil
+        let collectMetrics = Self.shouldCollectDownloadMetrics(for: request.url, manifest: taskTracker != nil)
+        let metricsHandler = collectMetrics ? self.downloadMetricsDelegate.onMetrics : nil
         let delegate = StreamingDataTransferDelegate(
             plan: plan,
             outcome: outcome,
@@ -2733,7 +2737,6 @@ import UIKit
             onMetrics: metricsHandler
         )
         dataTask.delegate = delegate
-        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         taskTracker?.register(dataTask)
         defer {
             taskTracker?.unregister(dataTask)

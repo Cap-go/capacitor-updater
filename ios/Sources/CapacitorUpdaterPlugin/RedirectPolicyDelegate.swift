@@ -72,8 +72,8 @@ final class RedirectPolicyDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// Task delegate attached only to https bundle and manifest download tasks, to log the negotiated protocol.
-/// The session delegate (`RedirectPolicyDelegate`) does not collect metrics, so plain http downloads and API calls
+/// Task delegate for HTTPS bundles and manifest downloads over either HTTP or HTTPS.
+/// The session delegate (`RedirectPolicyDelegate`) does not collect metrics, so plain HTTP ZIPs and API calls
 /// keep the exact same delegate setup as before. Redirects still reach the session delegate, because this one does not
 /// implement them. Must not retain the updater strongly.
 final class DownloadMetricsDelegate: NSObject, URLSessionTaskDelegate {
