@@ -173,6 +173,8 @@ import UIKit
     private let pendingStatsFileName = "capgo_pending_stats.json"
     /// When set, pending stats persist under this directory instead of `libraryDir` (unit tests only).
     internal var pendingStatsDirectoryOverride: URL?
+    /// When set, ZIP extraction stages under this directory instead of `libraryDir` (unit tests only).
+    internal var unzipStagingRootOverride: URL?
 
     private struct QueuedStatsEvent {
         let event: StatsEvent
@@ -2428,6 +2430,19 @@ import UIKit
         return URL(fileURLWithPath: parentPath).appendingPathComponent(actual)
     }
 
+    /// Lexical check that `linkPath` stays inside `directory`. The link is resolved against the already
+    /// standardized directory: `standardizedFileURL` strips `/private` only from paths that exist, so a
+    /// `/private/var/...` parent (from `F_GETPATH`) and a not-yet-extracted target would otherwise differ.
+    static func symlinkTargetStaysInDirectory(linkPath: String, directory: URL) -> Bool {
+        let canonicalDir = directory.standardizedFileURL.path
+        let base = URL(fileURLWithPath: canonicalDir, isDirectory: true)
+        let isAbsolutePath = (linkPath as NSString).isAbsolutePath
+        let linkURL = URL(fileURLWithPath: linkPath, relativeTo: isAbsolutePath ? nil : base)
+        let canonicalPath = linkURL.standardizedFileURL.path
+        let normalizedDir = canonicalDir.hasSuffix("/") ? canonicalDir : "\(canonicalDir)/"
+        return canonicalPath == canonicalDir || canonicalPath.hasPrefix(normalizedDir)
+    }
+
     private static func parentRelativePath(_ relativePath: String) -> String {
         guard let lastSlash = relativePath.utf8.lastIndex(of: 0x2F) else { return "" }
         return String(relativePath[..<lastSlash])
@@ -2496,13 +2511,7 @@ import UIKit
             let parentDir = try ensureZipDirectories(root: root, relativePath: Self.parentRelativePath(relativePath), entryPath: entry.path)
             let target = parentDir.appendingPathComponent(Self.lastRelativeComponent(relativePath))
 
-            let isAbsolutePath = (linkPath as NSString).isAbsolutePath
-            let linkURL = URL(fileURLWithPath: linkPath, relativeTo: isAbsolutePath ? nil : parentDir)
-            let canonicalPath = linkURL.standardizedFileURL.path
-            let canonicalDir = parentDir.standardizedFileURL.path
-            let normalizedDir = canonicalDir.hasSuffix("/") ? canonicalDir : "\(canonicalDir)/"
-
-            if canonicalPath != canonicalDir && !canonicalPath.hasPrefix(normalizedDir) {
+            if !Self.symlinkTargetStaysInDirectory(linkPath: linkPath, directory: parentDir) {
                 throw CustomError.cannotUnzip
             }
 
@@ -2834,7 +2843,7 @@ import UIKit
     func saveDownloaded(sourceZip: URL, id: String, base: URL, notify: Bool, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
         try prepareFolder(source: base)
         let destPersist: URL = base.appendingPathComponent(id)
-        let destUnZip: URL = libraryDir.appendingPathComponent(TEMP_UNZIP_PREFIX + randomString(length: 10))
+        let destUnZip: URL = (unzipStagingRootOverride ?? libraryDir).appendingPathComponent(TEMP_UNZIP_PREFIX + randomString(length: 10))
 
         var unzipPercent = 0
         self.notifyDownload(id: id, percent: 75)
