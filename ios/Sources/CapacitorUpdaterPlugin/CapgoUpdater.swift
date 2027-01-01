@@ -6414,6 +6414,11 @@ import UIKit
         guard Darwin.lstat(marker.path, &markerInfo) == 0, (markerInfo.st_mode & S_IFMT) == S_IFREG else {
             return nil
         }
+        // Cache eviction removes the oldest files first: keep the marker newer than any trash it guards, so the
+        // marker never disappears while UUID trash folders remain (which would disable the sweep for that root).
+        if createIfNeeded {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: marker.path)
+        }
         return root
     }
 

@@ -661,6 +661,18 @@ extension AsyncBundleDeletionTests {
         XCTAssertEqual(CapgoUpdater.ownedTrashRoot(in: parent, createIfNeeded: false)?.path, root.path)
     }
 
+    func testTrashMarkerStaysNewerThanTrashSoOldestFirstEvictionCannotOrphanIt() throws {
+        let parent = tempRoot.appendingPathComponent("cache-marker-age", isDirectory: true)
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let root = try XCTUnwrap(CapgoUpdater.ownedTrashRoot(in: parent, createIfNeeded: true))
+        let marker = root.appendingPathComponent(CapgoUpdater.trashOwnerMarkerName)
+        let old = Date().addingTimeInterval(-30 * 24 * 60 * 60)
+        try fileManager.setAttributes([.modificationDate: old], ofItemAtPath: marker.path)
+        XCTAssertEqual(CapgoUpdater.ownedTrashRoot(in: parent, createIfNeeded: true)?.path, root.path)
+        let refreshed = try XCTUnwrap(fileManager.attributesOfItem(atPath: marker.path)[.modificationDate] as? Date)
+        XCTAssertGreaterThan(refreshed.timeIntervalSince1970, old.timeIntervalSince1970 + 29 * 24 * 60 * 60)
+    }
+
     func testUpdaterTrashFolderNameRequiresUUID() {
         XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(UUID().uuidString))
         XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(UUID().uuidString.lowercased()))
