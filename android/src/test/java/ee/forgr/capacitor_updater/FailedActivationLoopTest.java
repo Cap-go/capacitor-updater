@@ -548,6 +548,17 @@ public class FailedActivationLoopTest {
         updater.latestResponse.set(failed);
         invokeBackgroundDownload(plugin);
         assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+
+        // HTTP 429 is a failed check even if the body is tagged up_to_date.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        final Map<String, Object> rateLimited = new HashMap<>();
+        rateLimited.put("kind", "up_to_date");
+        rateLimited.put("error", "too_many_requests");
+        rateLimited.put("statusCode", 429);
+        updater.latestResponse.set(rateLimited);
+        invokeBackgroundDownload(plugin);
+        plugin.runPeriodicUpdateCheck();
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
     }
 
     @Test
@@ -699,18 +710,22 @@ public class FailedActivationLoopTest {
                         whileInFlight.run();
                     }
                     final String offered = offeredVersion.get();
-                    final String json = offered.startsWith("kind:")
-                        ? "{\"kind\":\"up_to_date\",\"error\":\"" + offered.substring(5) + "\",\"message\":\"none\"}"
-                        : "{\"version\":\"" +
-                          offeredVersion.get() +
-                          "\",\"url\":\"http://127.0.0.1:" +
-                          port +
-                          "/bundle.zip\",\"checksum\":\"" +
-                          zipSha +
-                          "\"}";
+                    final boolean rateLimited = offered.startsWith("429:");
+                    final String json = rateLimited
+                        ? "{\"kind\":\"up_to_date\",\"error\":\"" + offered.substring(4) + "\",\"message\":\"none\"}"
+                        : offered.startsWith("kind:")
+                          ? "{\"kind\":\"up_to_date\",\"error\":\"" + offered.substring(5) + "\",\"message\":\"none\"}"
+                          : "{\"version\":\"" +
+                            offeredVersion.get() +
+                            "\",\"url\":\"http://127.0.0.1:" +
+                            port +
+                            "/bundle.zip\",\"checksum\":\"" +
+                            zipSha +
+                            "\"}";
                     final byte[] body = json.getBytes(StandardCharsets.UTF_8);
                     final String headers =
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                        (rateLimited ? "HTTP/1.1 429 Too Many Requests\r\n" : "HTTP/1.1 200 OK\r\n") +
+                        "Content-Type: application/json\r\nContent-Length: " +
                         body.length +
                         "\r\nConnection: close\r\n\r\n";
                     final OutputStream os = client.getOutputStream();
@@ -894,7 +909,16 @@ public class FailedActivationLoopTest {
                 assertEquals(generationBefore + 1, launchUpdater.failedActivationGeneration());
                 assertNotNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
 
+                // HTTP 429 tagged up_to_date is still a failed check: keep the record.
+                offeredVersion.set("429:too_many_requests");
+                assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
+                assertNotNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+                final Field blockedUntil = CapgoUpdater.class.getDeclaredField("rateLimitBlockedUntilMs");
+                blockedUntil.setAccessible(true);
+                blockedUntil.setLong(null, 0L);
+
                 // Capgo answers an up-to-date device with kind up_to_date and no version: the headless worker clears it.
+                offeredVersion.set("kind:no_new_version_available");
                 assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
                 assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
 

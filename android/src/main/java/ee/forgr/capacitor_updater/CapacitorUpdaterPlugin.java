@@ -8143,7 +8143,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     } else {
                         logger.info("No new version available");
                         if ("up_to_date".equals(kind)) {
-                            this.implementation.clearFailedActivationOnUpToDate(error, failedActivationGeneration);
+                            this.implementation.clearFailedActivationOnUpToDate(error, failedActivationGeneration, statusCode);
                         }
                     }
                 } else if (jsRes.has("version")) {
@@ -10349,7 +10349,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                         if ("up_to_date".equals(kind)) {
                             logger.info("No new version available");
-                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivationOnUpToDate(error, failedActivationGeneration);
+                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivationOnUpToDate(
+                                error,
+                                failedActivationGeneration,
+                                statusCode
+                            );
                         } else if ("blocked".equals(kind)) {
                             logger.info("Update check blocked with error: " + error);
                         } else {

@@ -939,9 +939,10 @@ public class CapgoUpdater {
     /**
      * An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
      * download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
+     * HTTP 429 is a failed check: the channel did not move.
      */
-    void clearFailedActivationOnUpToDate(final String error, final long generationAtCheckStart) {
-        if (CHANNEL_PAUSED_ERROR.equals(error)) {
+    void clearFailedActivationOnUpToDate(final String error, final long generationAtCheckStart, final int statusCode) {
+        if (CHANNEL_PAUSED_ERROR.equals(error) || statusCode == 429) {
             return;
         }
         synchronized (FAILED_ACTIVATION_LOCK) {

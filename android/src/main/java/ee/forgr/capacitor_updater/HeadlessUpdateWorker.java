@@ -187,7 +187,13 @@ public class HeadlessUpdateWorker extends Worker {
             if (latest == null || latest.containsKey("error") || latest.containsKey("kind")) {
                 if (latest != null && "up_to_date".equals(latest.get("kind"))) {
                     final Object error = latest.get("error");
-                    updater.clearFailedActivationOnUpToDate(error instanceof String ? (String) error : null, failedActivationGeneration);
+                    final Object status = latest.get("statusCode");
+                    final int statusCode = status instanceof Number ? ((Number) status).intValue() : 0;
+                    updater.clearFailedActivationOnUpToDate(
+                        error instanceof String ? (String) error : null,
+                        failedActivationGeneration,
+                        statusCode
+                    );
                 }
                 return "no_update";
             }
