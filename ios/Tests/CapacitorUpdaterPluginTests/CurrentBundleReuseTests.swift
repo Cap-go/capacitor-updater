@@ -398,6 +398,8 @@ extension CurrentBundleReuseTests {
 
     func testLowDiskSpaceCountsOnlyTheFilesToDownload() throws {
         updater.freeSpace = lowSpace
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
+        updater.countLimit = 120
 
         let target = try install(try largeManifest(installed: true))
 
@@ -408,6 +410,8 @@ extension CurrentBundleReuseTests {
 
     func testLowDiskSpaceStillRefusesANewBundle() throws {
         updater.freeSpace = lowSpace
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
+        updater.countLimit = 120
 
         assertRefusedForSpace(try largeManifest(installed: false))
     }
@@ -422,6 +426,8 @@ extension CurrentBundleReuseTests {
 
     func testLowDiskSpaceStillRejectsATamperedDownload() throws {
         updater.freeSpace = lowSpace
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
+        updater.countLimit = 120
         let manifest = try largeManifest(installed: true)
         remote["/index.html"] = Data("evil".utf8)
 
@@ -459,8 +465,9 @@ extension CurrentBundleReuseTests {
         defer { try? manager.removeItem(at: builtin) }
         updater.builtinFolder = builtin
         updater.freeSpace = lowSpace
-        // Hashing 600 files and 6 MiB can pass the 5 s limit on a busy runner: the builtin copy must be counted.
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
         updater.countLimit = 120
+        // Hashing 600 files and 6 MiB can pass the 5 s limit on a busy runner: the builtin copy must be counted.
         let large = String(repeating: "x", count: 6 * 1024 * 1024)
         try write(large, to: builtin.appendingPathComponent("large.js"))
         var manifest = try largeManifest(installed: true)
@@ -489,6 +496,7 @@ extension CurrentBundleReuseTests {
         defer { try? manager.removeItem(at: builtin) }
         updater.builtinFolder = builtin
         updater.freeSpace = lowSpace
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
         updater.countLimit = 120
         let large = String(repeating: "x", count: 6 * 1024 * 1024)
         try write(large, to: builtin.appendingPathComponent("large.js"))
@@ -513,6 +521,8 @@ extension CurrentBundleReuseTests {
     func testFilesLostAfterTheCountStopTheDownloadWithoutChargingARetry() throws {
         let version = "2.0.0"
         updater.freeSpace = lowSpace
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
+        updater.countLimit = 120
         let manifest = try largeManifest(installed: true)
         let directory: URL = current
         updater.afterEstimate = { try? FileManager.default.removeItem(at: directory) }
@@ -542,6 +552,8 @@ extension CurrentBundleReuseTests {
     func testARefusedRecountWinsOverAnEarlierWorkerError() throws {
         let version = "2.0.0"
         updater.freeSpace = lowSpace
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
+        updater.countLimit = 120
         let manifest = try largeManifest(installed: true)
         remote = [:]
         let directory: URL = current
@@ -576,6 +588,8 @@ extension CurrentBundleReuseTests {
 
     func testARefusedRecountRemovesOnlyItsOwnPartials() throws {
         updater.freeSpace = lowSpace
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
+        updater.countLimit = 120
         let manifest = try largeManifest(installed: true)
         let (directory, folder): (URL, URL) = (current, cache)
         let other = CapgoUpdater.manifestPartialURL(cacheFolder: folder, downloadId: "other\(salt)", hash: hash("other"), fileName: "a.js")
@@ -614,6 +628,8 @@ extension CurrentBundleReuseTests {
 
     func testAFewFilesLostAfterTheCountAreDownloaded() throws {
         updater.freeSpace = lowSpace
+        // A full count on slow runners; the 5 s production limit could skip the builtin check.
+        updater.countLimit = 120
         let manifest = try largeManifest(installed: true)
         let lost = (0..<3).map { current.appendingPathComponent("\($0).js") }
         updater.afterEstimate = { for file in lost { try? FileManager.default.removeItem(at: file) } }
