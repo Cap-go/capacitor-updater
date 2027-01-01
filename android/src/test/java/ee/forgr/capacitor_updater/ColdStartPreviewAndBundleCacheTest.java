@@ -273,6 +273,11 @@ public class ColdStartPreviewAndBundleCacheTest {
             "mismatch_info",
             new BundleInfo("other-id", "1.7.0", BundleStatus.SUCCESS, new Date(), "sum-mismatch").toString()
         );
+        seedBundle(versionsDir, seedEditor, "builtin-mismatch", "1.8.0", BundleStatus.SUCCESS, true, true);
+        seedEditor.putString(
+            "builtin-mismatch_info",
+            new BundleInfo(BundleInfo.ID_BUILTIN, "1.8.0", BundleStatus.SUCCESS, new Date(), "sum-builtin-mismatch").toString()
+        );
 
         final JSONObject sessions = new JSONObject()
             .put(BundleInfo.ID_BUILTIN, new JSONObject().put("name", "Builtin").put("lastUsedAt", "2026-01-01T00:00:00.000Z"))
@@ -298,6 +303,7 @@ public class ColdStartPreviewAndBundleCacheTest {
             .put("missing-dir", new JSONObject().put("name", "Missing"))
             .put("no-index", new JSONObject().put("name", "NoIndex").put("lastUsedAt", "2026-01-01T06:00:00.000Z"))
             .put("mismatch", new JSONObject().put("name", "Mismatch"))
+            .put("builtin-mismatch", new JSONObject().put("name", "BuiltinMismatch"))
             .put("../escape", new JSONObject().put("name", "Escape"));
         seedEditor.putString(PREVIEW_SESSIONS_KEY, sessions.toString());
         assertTrue(seedEditor.commit());
@@ -347,6 +353,7 @@ public class ColdStartPreviewAndBundleCacheTest {
         assertNull(storedPreviewInfo.invoke(plugin, "del-bundle"));
         assertNull(storedPreviewInfo.invoke(plugin, "missing-dir"));
         assertNull(storedPreviewInfo.invoke(plugin, "mismatch"));
+        assertNull(storedPreviewInfo.invoke(plugin, "builtin-mismatch"));
         assertNull(storedPreviewInfo.invoke(plugin, "../escape"));
 
         verify(updater, never()).list(anyBoolean());

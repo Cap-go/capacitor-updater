@@ -851,7 +851,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (bundle.isDeleted() || bundle.isErrorStatus()) {
             return false;
         }
-        return bundle.isBuiltin() || (id.equals(bundle.getId()) && this.implementation.hasListedBundleEntry(id));
+        return id.equals(bundle.getId()) && (bundle.isBuiltin() || this.implementation.hasListedBundleEntry(id));
     }
 
     private JSObject previewInfo(final String id, final JSONObject metadata, final String currentBundleId) throws JSONException {
