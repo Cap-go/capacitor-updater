@@ -47,6 +47,7 @@ import UIKit
     internal var maxZipTotalUncompressedBytesOverride: UInt64?
     internal var maxBrotliDecompressedBytesOverride: UInt64?
     private static let manifestTaskTrackerKey = "com.capgo.activeManifestTaskTracker"
+    private static let manifestProbeKey = "com.capgo.manifestProbe"
     private static let streamingTransferPlanKey = "com.capgo.streamingTransferPlan"
     private static let currentBundleHashBufferKey = "com.capgo.currentBundleHashBuffer"
     private static let currentBundleHashBufferBytes = 64 * 1024
@@ -1383,6 +1384,7 @@ import UIKit
             inactivityTimeout: TimeInterval,
             overallTimeout: TimeInterval
         ) -> DownloadRequestResult? {
+            let retries = Thread.current.threadDictionary[CapgoUpdater.manifestProbeKey] as? ManifestRetries
             var completedResult: DownloadRequestResult?
             while completedResult == nil {
                 lock.lock()
@@ -1397,7 +1399,8 @@ import UIKit
                 lock.unlock()
                 let overallElapsed = now - startUptime
                 let remainingInactivity = inactivityTimeout - inactivityElapsed
-                let remainingOverall = overallTimeout - overallElapsed
+                // A sibling answer removes the outage cap without resetting the normal resource timeout.
+                let remainingOverall = min(overallTimeout - overallElapsed, retries?.remainingProbeTime() ?? .infinity)
                 if remainingInactivity <= 0 || remainingOverall <= 0 {
                     break
                 }
@@ -4645,21 +4648,34 @@ import UIKit
         let resume = ManifestResumeState()
         var attempt = 1
         var usedCleanGetFallback = false
+        var lastError: Error?
         while true {
+            try retries.requireAdmission(lastError: lastError)
             do {
-                try downloadManifestFileOnce(task, version: version, bundleId: bundleId, decryptionSession: decryptionSession, resume: resume)
+                try downloadManifestFileOnce(
+                    task, version: version, bundleId: bundleId, decryptionSession: decryptionSession, resume: resume, retries: retries
+                )
                 return
             } catch {
-                let isResumeRejection = Self.manifestFailureCause(error).domain == Self.manifestResumeErrorDomain
-                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
+                let failure = Self.manifestFailureCause(error)
+                let isResumeRejection = failure.domain == Self.manifestResumeErrorDomain
+                let networkDrop = ManifestRetries.isNetworkDrop(failure)
+                // A resumed request that lost its connection already dropped its partial: it rides out the drop.
+                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !networkDrop
+                    && !usedCleanGetFallback
                 if useCleanGetFallback {
                     usedCleanGetFallback = true
                     resume.data = nil
                 }
-                guard Self.isRetryableManifestError(error),
-                      retries.wait(afterAttempt: attempt, cleanGetFallback: useCleanGetFallback) else {
+                guard retries.wait(
+                    afterAttempt: attempt,
+                    retryable: Self.isRetryableManifestError(error),
+                    networkDrop: networkDrop,
+                    cleanGetFallback: useCleanGetFallback
+                ) else {
                     throw error
                 }
+                lastError = error
                 attempt += 1
             }
         }
@@ -4692,7 +4708,7 @@ import UIKit
 
     private func downloadManifestFileOnce(
         _ task: ManifestDownloadTask, version: String, bundleId: String, decryptionSession: CryptoCipher.DecryptionSession,
-        resume: ManifestResumeState
+        resume: ManifestResumeState, retries: ManifestRetries
     ) throws {
         let downloadUrl = task.downloadUrl
         let destFilePath = task.destFilePath
@@ -4741,6 +4757,8 @@ import UIKit
         let streamPlan = (resumeData == nil && !hasPartial)
             ? StreamingTransferPlan(directFileURL: partialURL, inlineMaxBytes: Self.manifestInlineMaxBytes, hashWireBytes: true)
             : nil
+        guard retries.remainingProbeTime() != 0 else { throw NSError(domain: ManifestRetries.networkOutageErrorDomain, code: 1) }
+        Thread.current.threadDictionary[Self.manifestProbeKey] = retries
         streamPlan?.memoryBudget = manifestMemoryBudget
         defer {
             streamPlan?.releaseMemory()
@@ -4750,6 +4768,7 @@ import UIKit
         }
         let result = resumeData.map { performDownloadRequest(request, label: label, resumeData: $0) }
             ?? performDownloadRequest(request, label: label)
+        Thread.current.threadDictionary.removeObject(forKey: Self.manifestProbeKey)
         if streamPlan != nil {
             Thread.current.threadDictionary.removeObject(forKey: Self.streamingTransferPlanKey)
         }
@@ -4759,6 +4778,29 @@ import UIKit
             }
         }
         resume.data = result.resumeData
+
+        // A sibling cancellation must not be counted as another HTTP failure or retried.
+        // A connection drop while reading an error body still keeps the HTTP status.
+        let statusCode = result.response?.statusCode ?? 200
+        if !(200..<300).contains(statusCode), let error = result.error {
+            let cause = Self.manifestFailureCause(error)
+            if cause.domain == NSURLErrorDomain && cause.code == NSURLErrorCancelled { throw error }
+        }
+        if (statusCode == 416 || statusCode == 412) && resumeData != nil {
+            resume.data = nil
+            try? FileManager.default.removeItem(at: partialURL)
+            let statusError = NSError(
+                domain: "StatusCodeError",
+                code: statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "Resumed transfer rejected with status \(statusCode) for \(fileName)"]
+            )
+            throw Self.resumeVerificationError(statusError, fileName: fileName)
+        }
+        let useExistingPartial = statusCode == 416 && existingBytes > 0 && result.error == nil && !result.timedOut
+        if !(200..<300).contains(statusCode) && !useExistingPartial {
+            resume.data = nil
+            throw NSError(domain: "StatusCodeError", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Failed to fetch. Status code (\(statusCode)) invalid for file \(fileName) at url \(downloadUrl)"])
+        }
 
         if result.timedOut {
             if streamPlan?.startedWritingFile != true {
@@ -4788,6 +4830,8 @@ import UIKit
             self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
             throw error
         }
+
+        guard retries.succeeded() else { throw NSError(domain: ManifestRetries.networkOutageErrorDomain, code: 1) }
 
         // In-memory fast path: complete fresh HTTP 200 body <= 512 KiB (no temp file, no clonefile, no re-read).
         if let inlineData = streamPlan?.inlineData, (result.response?.statusCode ?? 200) == 200 {
@@ -4856,7 +4900,6 @@ import UIKit
             }
         }
 
-        let statusCode = result.response?.statusCode ?? 200
         var inputURL = partialURL
         var storeOffset = existingBytes
         if statusCode == 206 && existingBytes > 0 {
@@ -4874,20 +4917,9 @@ import UIKit
                 )
             }
         }
-        if (statusCode == 416 || statusCode == 412) && resumeData != nil {
-            resume.data = nil
-            try? FileManager.default.removeItem(at: partialURL)
-            let statusError = NSError(
-                domain: "StatusCodeError",
-                code: statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "Resumed transfer rejected with status \(statusCode) for \(fileName)"]
-            )
-            throw Self.resumeVerificationError(statusError, fileName: fileName)
-        } else if statusCode == 416 && existingBytes > 0 {
+        if useExistingPartial {
             logger.debug("Range not satisfiable, using existing partial \(partialURL.lastPathComponent)")
             resumed = true
-        } else if statusCode < 200 || statusCode >= 300 {
-            throw NSError(domain: "StatusCodeError", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Failed to fetch. Status code (\(statusCode)) invalid for file \(fileName) at url \(downloadUrl)"])
         } else if streamPlan?.wroteDirectFile == true {
             inputURL = partialURL
         } else {
