@@ -444,14 +444,13 @@ extension CurrentBundleReuseTests {
     func testFilesNotCheckedInTimeCountAsDownloads() throws {
         let manifest = try largeManifest(installed: true)
 
-        XCTAssertEqual(
-            updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 0).bytes,
-            CapgoUpdater.manifestDiskEstimate(fileCount: 600)
-        )
-        XCTAssertEqual(
-            updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 60).bytes,
-            CapgoUpdater.manifestDiskEstimate(fileCount: 1)
-        )
+        let unchecked = updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 0)
+        XCTAssertEqual(unchecked.missing, 600)
+        XCTAssertEqual(unchecked.bytes, CapgoUpdater.manifestDiskEstimate(fileCount: 600))
+        // The byte floor is the same for 1 to 512 files: the count proves every entry was checked.
+        let checked = updater.missingFilesDiskEstimate(manifest: manifest, sessionKey: "", limit: 60)
+        XCTAssertEqual(checked.missing, 1)
+        XCTAssertEqual(checked.bytes, CapgoUpdater.manifestDiskEstimate(fileCount: 1))
     }
 
     /// 6 MiB, so 100 MiB + 2 x 6 MiB does not fit in `lowSpace`.
