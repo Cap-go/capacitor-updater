@@ -517,6 +517,8 @@ extension ManifestLookupFastPathTests {
         XCTAssertThrowsError(try CapgoUpdater.normalizeManifestRelativePath(fileName))
         XCTAssertThrowsError(try CapgoUpdater.resolveManifestTargetPath(baseDirectory: bundle, fileName: fileName))
         XCTAssertNil(CapgoUpdater.resolveCurrentBundleFile(bundleRoot: bundle, fileName: fileName))
+        XCTAssertFalse(CapgoUpdater.isSafeZipSymlinkTarget("assets/\\\u{0301}x.js"))
+        XCTAssertTrue(CapgoUpdater.isSafeZipSymlinkTarget("assets/app.js"))
     }
 
     func testCacheSnapshotMissesBecomeLiveAfterCacheDirectoryChanges() throws {

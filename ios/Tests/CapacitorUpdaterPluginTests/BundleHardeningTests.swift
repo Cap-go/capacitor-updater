@@ -319,6 +319,9 @@ extension BundleHardeningTests {
             "a/b",
             "a\\b",
             "a\0b",
+            "/\u{0301}nested",
+            "foo/\u{0301}bar",
+            "a\\\u{0301}b",
             root.appendingPathComponent("bundle").path
         ]
         for invalidId in invalidIds {
@@ -341,6 +344,10 @@ extension BundleHardeningTests {
 
         let deleted = updater.delete(id: "\(bundleId)/index.html")
         XCTAssertFalse(deleted)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexFile.path))
+
+        let combiningDeleted = updater.delete(id: "\(bundleId)/\u{0301}index.html")
+        XCTAssertFalse(combiningDeleted)
         XCTAssertTrue(FileManager.default.fileExists(atPath: indexFile.path))
     }
 

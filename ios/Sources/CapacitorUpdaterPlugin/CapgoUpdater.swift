@@ -526,7 +526,8 @@ import UIKit
         if (bundleId as NSString).isAbsolutePath {
             throw SecurePathError.absolutePath
         }
-        if bundleId == "." || bundleId == ".." || bundleId.contains("/") {
+        // Scan UTF-8 bytes: a `/` followed by a combining mark is one Swift `Character`.
+        if bundleId == "." || bundleId == ".." || bundleId.utf8.contains(0x2F) {
             throw SecurePathError.pathTraversal
         }
         let bundleRoot = libraryDir.appendingPathComponent("NoCloud/ionic_built_snapshots")
