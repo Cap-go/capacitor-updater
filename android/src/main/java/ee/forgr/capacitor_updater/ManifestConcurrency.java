@@ -80,8 +80,8 @@ final class ManifestConcurrency {
     }
 
     /** Bytes a transfer may hold in memory: its declared length when it fits inline, else one full buffer. */
-    static int transferCost(long contentLength) {
-        if (contentLength >= 0 && contentLength <= DownloadService.MANIFEST_INLINE_MAX_BYTES) {
+    static int transferCost(long contentLength, boolean canInline) {
+        if (canInline && contentLength >= 0 && contentLength <= DownloadService.MANIFEST_INLINE_MAX_BYTES) {
             return (int) Math.max(1L, contentLength);
         }
         return TRANSFER_BUFFER_BYTES;

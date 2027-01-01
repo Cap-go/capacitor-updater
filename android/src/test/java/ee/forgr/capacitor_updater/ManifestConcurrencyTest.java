@@ -109,12 +109,18 @@ public class ManifestConcurrencyTest {
     public void memoryBudgetMatchesTheBaseCapWorstCase() {
         assertEquals(32 * 256 * 1024, ManifestConcurrency.memoryBudgetBytes(false));
         assertEquals(6 * 256 * 1024, ManifestConcurrency.memoryBudgetBytes(true));
-        assertEquals(4096, ManifestConcurrency.transferCost(4096));
-        assertEquals(1, ManifestConcurrency.transferCost(0));
-        assertEquals(ManifestConcurrency.TRANSFER_BUFFER_BYTES, ManifestConcurrency.transferCost(-1));
-        assertEquals(ManifestConcurrency.TRANSFER_BUFFER_BYTES, ManifestConcurrency.transferCost(10L * 1024 * 1024));
+        assertEquals(4096, ManifestConcurrency.transferCost(4096, true));
+        assertEquals(1, ManifestConcurrency.transferCost(0, true));
+        assertEquals(ManifestConcurrency.TRANSFER_BUFFER_BYTES, ManifestConcurrency.transferCost(-1, true));
+        assertEquals(ManifestConcurrency.TRANSFER_BUFFER_BYTES, ManifestConcurrency.transferCost(10L * 1024 * 1024, true));
         // At the base cap every transfer fits at once, so HTTP/1.1 and low-RAM runs never wait for memory.
-        assertTrue(32L * ManifestConcurrency.transferCost(-1) <= ManifestConcurrency.memoryBudgetBytes(false));
+        assertTrue(32L * ManifestConcurrency.transferCost(-1, true) <= ManifestConcurrency.memoryBudgetBytes(false));
+    }
+
+    @Test
+    public void resumedSmallBodyReservesTheFullDiskWriteBuffer() {
+        assertEquals(CryptoCipher.ioBufferBytes(), ManifestConcurrency.transferCost(4096, false));
+        assertEquals(4096, ManifestConcurrency.transferCost(4096, true));
     }
 
     @Test

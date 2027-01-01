@@ -3432,9 +3432,14 @@ public class DownloadService extends Worker {
                     }
                     // Never wait for memory with the response open: an unread HTTP/2 stream keeps buffering in OkHttp.
                     // A body the budget cannot cover streams straight to disk through a small buffer instead.
+                    boolean canInline =
+                        existing == 0 &&
+                        !resumed &&
+                        writeCode == HttpURLConnection.HTTP_OK &&
+                        (contentLength < 0 || contentLength <= MANIFEST_INLINE_MAX_BYTES);
                     boolean leanBody = false;
                     if (concurrency != null) {
-                        int cost = ManifestConcurrency.transferCost(contentLength);
+                        int cost = ManifestConcurrency.transferCost(contentLength, canInline);
                         if (concurrency.tryReserveMemory(cost)) {
                             memoryHeld = cost;
                         } else {
@@ -3444,13 +3449,7 @@ public class DownloadService extends Worker {
                     try {
                         InputStream body = responseBody.byteStream();
                         boolean freshTransfer = !shouldAppendHttpBody(writeCode, existing);
-                        boolean canInline =
-                            !leanBody &&
-                            existing == 0 &&
-                            !resumed &&
-                            writeCode == HttpURLConnection.HTTP_OK &&
-                            (contentLength < 0 || contentLength <= MANIFEST_INLINE_MAX_BYTES);
-                        if (canInline) {
+                        if (canInline && !leanBody) {
                             final File[] spilledFresh = new File[1];
                             final MessageDigest[] spilledDigest = new MessageDigest[1];
                             final byte[] inlineBuf;
