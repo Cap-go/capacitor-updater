@@ -469,7 +469,18 @@ public class AndroidManifestReliabilityTest {
                 })
                 .build();
             File target = new File(tempRoot, name);
-            try (MockedStatic<DownloadService> service = Mockito.mockStatic(DownloadService.class, Mockito.CALLS_REAL_METHODS)) {
+            int localSlots = policy.availableLocalWork();
+            AtomicBoolean copied = new AtomicBoolean();
+            try (
+                MockedStatic<DownloadService> service = Mockito.mockStatic(DownloadService.class, (invocation) -> {
+                    if (invocation.getMethod().getName().equals("writeFileAtomic")) {
+                        assertEquals(available, policy.availableMemory());
+                        assertEquals(localSlots - 1, policy.availableLocalWork());
+                        copied.set(true);
+                    }
+                    return invocation.callRealMethod();
+                })
+            ) {
                 invokeDownloadAndVerify(worker, "https://cdn.example.test/" + name, target, hash, false, name);
                 service.verify(() ->
                     DownloadService.writeHttpBody(
@@ -484,6 +495,8 @@ public class AndroidManifestReliabilityTest {
                     )
                 );
             }
+            assertTrue(copied.get());
+            assertEquals(localSlots, policy.availableLocalWork());
             assertArrayEquals(body, Files.readAllBytes(target.toPath()));
             assertEquals(available, policy.availableMemory());
         } finally {

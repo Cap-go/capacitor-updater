@@ -3720,6 +3720,9 @@ public class DownloadService extends Worker {
                     }
                 }
 
+                // Resumes and failed renames copy through writeFileAtomic after the body budget is released.
+                boolean boundInstall = !isBrotli && concurrency != null;
+                if (boundInstall) concurrency.acquireLocalWork(shouldStop);
                 try {
                     if (isBrotli) {
                         decompressBrotli(source, finalTargetFile, targetFile.getName(), expectedHash, maxUncompressedBytes, shouldStop);
@@ -3761,6 +3764,8 @@ public class DownloadService extends Worker {
                         keepPartial = false;
                     }
                     throw e;
+                } finally {
+                    if (boundInstall) concurrency.releaseLocalWork();
                 }
             } finally {
                 if (permitAcquired) {
