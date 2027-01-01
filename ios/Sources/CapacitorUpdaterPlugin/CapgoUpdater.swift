@@ -3745,7 +3745,7 @@ import UIKit
             if let realParentPtr = Darwin.realpath(parentPath, nil) {
                 defer { free(realParentPtr) }
                 let realParentPath = String(cString: realParentPtr)
-                if (realParentPath == realRootPath || CapgoUpdater.pathHasUTF8Prefix(realParentPath, prefix: realRootPrefix)),
+                if realParentPath == realRootPath || CapgoUpdater.pathHasUTF8Prefix(realParentPath, prefix: realRootPrefix),
                    fstatat(AT_FDCWD, realParentPath, &realParentInfo, 0) == 0 {
                     verifiedRealParent = realParentPath
                 }
