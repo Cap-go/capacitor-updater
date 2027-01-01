@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import CapacitorUpdaterPlugin
@@ -29,6 +30,24 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
 
     override func tearDownWithError() throws {
         try? FileManager.default.removeItem(at: root)
+    }
+
+    /// `fileExists` can miss a case variant that exclusive create still treats as the same name.
+    private func volumeCollidesCaseVariantNames() throws -> Bool {
+        let first = root.appendingPathComponent("case-probe")
+        try Data().write(to: first)
+        let second = root.appendingPathComponent("CASE-PROBE")
+        let descriptor = Darwin.open(second.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        if descriptor >= 0 {
+            Darwin.close(descriptor)
+            try FileManager.default.removeItem(at: second)
+            return false
+        }
+        let code = errno
+        guard code == EEXIST else {
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        return true
     }
 
     func testLexicalNormalizationMatchesStandardizedFileURLParity() throws {
@@ -125,6 +144,137 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("evil").path))
     }
 
+    #if DEBUG
+    func testParallelExtractFallsBackToOrderedWhenFilesystemNamesCollideDespiteDistinctKeys() throws {
+        // Simulate collision keys that disagree with the filesystem, so the parallel create hits EEXIST.
+        try XCTSkipUnless(
+            try volumeCollidesCaseVariantNames(),
+            "Requires a case-insensitive filesystem"
+        )
+        CapgoUpdater.parallelZipTargetKeyOverride = { $0 }
+        defer { CapgoUpdater.parallelZipTargetKeyOverride = nil }
+        let base = root.appendingPathComponent("bundles")
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
+
+        var writer = TestZipWriter()
+        writer.addFile("App.js", Data("first".utf8))
+        for index in 0..<32 {
+            writer.addFile("assets/\(index).js", Data([UInt8(index)]))
+        }
+        writer.addFile("APP.js", Data("second".utf8))
+        let zip = root.appendingPathComponent("fs-collision.zip")
+        try writer.write(to: zip)
+        try updater.saveDownloaded(sourceZip: zip, id: "fs-collision", base: base, notify: false)
+
+        let bundle = base.appendingPathComponent("fs-collision")
+        XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("APP.js")), Data("second".utf8))
+        XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("assets/31.js")), Data([31]))
+        let topLevel = try FileManager.default.contentsOfDirectory(atPath: bundle.path).filter { $0.lowercased() == "app.js" }
+        XCTAssertEqual(topLevel.count, 1)
+    }
+    #endif
+
+    func testCaseVariantFilesAndDirectoriesExtractWithoutStatByName() throws {
+        let base = root.appendingPathComponent("bundles")
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
+        let caseInsensitive = try volumeCollidesCaseVariantNames()
+
+        for extraFiles in [0, 32] {
+            // Ordered (few entries) and parallel (>= 32 entries) extraction of plain ASCII case variants.
+            var collision = TestZipWriter()
+            collision.addFile("index.html", Data("<html></html>".utf8))
+            collision.addFile("Foo.js", Data("first".utf8))
+            collision.addFile("foo.js", Data("second".utf8))
+            for index in 0..<extraFiles {
+                collision.addFile("assets/\(index).js", Data([UInt8(index)]))
+            }
+            let collisionZip = root.appendingPathComponent("collision-\(extraFiles).zip")
+            try collision.write(to: collisionZip)
+            let collisionId = "collision-\(extraFiles)"
+            try updater.saveDownloaded(sourceZip: collisionZip, id: collisionId, base: base, notify: false)
+            let collisionBundle = base.appendingPathComponent(collisionId)
+            XCTAssertEqual(try Data(contentsOf: collisionBundle.appendingPathComponent("foo.js")), Data("second".utf8))
+            let fooNames = try FileManager.default.contentsOfDirectory(atPath: collisionBundle.path).filter { $0.lowercased() == "foo.js" }
+            XCTAssertEqual(fooNames.count, caseInsensitive ? 1 : 2, "extraFiles=\(extraFiles)")
+
+            // Mixed-case roots name one directory on a case-insensitive volume.
+            var mixed = TestZipWriter()
+            mixed.addFile("Root/index.html", Data("html".utf8))
+            mixed.addFile("root/app.js", Data("script".utf8))
+            for index in 0..<extraFiles {
+                mixed.addFile("Root/assets/\(index).js", Data([UInt8(index)]))
+            }
+            let mixedZip = root.appendingPathComponent("mixed-\(extraFiles).zip")
+            try mixed.write(to: mixedZip)
+            let mixedId = "mixed-\(extraFiles)"
+            try updater.saveDownloaded(sourceZip: mixedZip, id: mixedId, base: base, notify: false)
+            let mixedBundle = base.appendingPathComponent(mixedId)
+            if caseInsensitive {
+                XCTAssertEqual(try Data(contentsOf: mixedBundle.appendingPathComponent("index.html")), Data("html".utf8))
+                XCTAssertEqual(try Data(contentsOf: mixedBundle.appendingPathComponent("app.js")), Data("script".utf8))
+            } else {
+                XCTAssertEqual(try Data(contentsOf: mixedBundle.appendingPathComponent("Root/index.html")), Data("html".utf8))
+                XCTAssertEqual(try Data(contentsOf: mixedBundle.appendingPathComponent("root/app.js")), Data("script".utf8))
+            }
+        }
+    }
+
+    func testCombiningMarkDirectoryAfterSlashExtractsOnOrderedAndParallelPaths() throws {
+        let base = root.appendingPathComponent("bundles")
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
+        for extraFiles in [0, 32] {
+            var writer = TestZipWriter()
+            writer.addFile("index.html", Data("<html></html>".utf8))
+            writer.addFile("a/\u{0301}b/f.js", Data("mark".utf8))
+            for index in 0..<extraFiles {
+                writer.addFile("assets/\(index).js", Data([UInt8(index)]))
+            }
+            let zip = root.appendingPathComponent("mark-\(extraFiles).zip")
+            try writer.write(to: zip)
+            let id = "mark-\(extraFiles)"
+            try updater.saveDownloaded(sourceZip: zip, id: id, base: base, notify: false)
+            let file = base.appendingPathComponent(id).appendingPathComponent("a").appendingPathComponent("\u{0301}b").appendingPathComponent("f.js")
+            XCTAssertEqual(try Data(contentsOf: file), Data("mark".utf8), "extraFiles=\(extraFiles)")
+        }
+    }
+
+    func testDirectoryCreationNeverFollowsSymlinksOutsideTheRoot() throws {
+        let sandbox = root.appendingPathComponent("sandbox")
+        let outside = root.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: sandbox.appendingPathComponent("escape").path, withDestinationPath: outside.path)
+        try FileManager.default.createDirectory(at: sandbox.appendingPathComponent("inner"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: sandbox.appendingPathComponent("alias").path, withDestinationPath: "inner")
+        try Data().write(to: sandbox.appendingPathComponent("file"))
+
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "escape/made"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("made").path))
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "file/made"))
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "a/../b"))
+        try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "alias/made")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent("inner/made").path))
+        try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "inner/made")
+
+        // Combining marks after `/` still split into separate components.
+        try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "mark/\u{0301}b")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent("mark").appendingPathComponent("\u{0301}b").path))
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "mark/../\u{0301}b"))
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "escape/\u{0301}made"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("\u{0301}made").path))
+
+        // A directory outside the root is never removed through a case-variant or symlinked path.
+        XCTAssertThrowsError(try CapgoUpdater.removeEntryNoFollow(at: outside, root: sandbox))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        try CapgoUpdater.removeEntryNoFollow(at: sandbox.appendingPathComponent("escape"), root: sandbox)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path), "Removing a symlink must not touch its target")
+        try CapgoUpdater.removeEntryNoFollow(at: sandbox.appendingPathComponent("inner"), root: sandbox)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent("inner").path))
+    }
+
     func testBuiltinFileMatchesFastPathParityAndPrefixCacheInvalidation() throws {
         let builtinA = root.appendingPathComponent("publicA")
         let builtinB = root.appendingPathComponent("publicB")
@@ -216,7 +366,7 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         XCTAssertEqual(builtEntries.map(\.targetPath), [
             "/capgo-manifest-root/Stra\u{df}e.js",
             "/capgo-manifest-root/assets/app.js",
-            "/capgo-manifest-root/caf\u{e9}.js"
+            URL(fileURLWithPath: "/capgo-manifest-root/caf\u{e9}.js").standardizedFileURL.path
         ])
 
         // Case-insensitive & .br collision rejected

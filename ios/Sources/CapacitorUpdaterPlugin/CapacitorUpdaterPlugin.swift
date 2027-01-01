@@ -2031,7 +2031,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private struct ValidatedManifestStructure {
-        let resolvedTargets: [String]
+        let resolvedTargetPaths: [String]
         let rawHashes: [String]
         let firstStructuralError: Error?
     }
@@ -2041,8 +2041,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         firstInvalidURLIndex: Int?
     ) -> ValidatedManifestStructure {
         var seenTargets = Set<String>()
-        var resolvedTargets: [String] = []
-        resolvedTargets.reserveCapacity(manifestEntries.count)
+        var resolvedTargetPaths: [String] = []
+        resolvedTargetPaths.reserveCapacity(manifestEntries.count)
         var rawHashes: [String] = []
         rawHashes.reserveCapacity(manifestEntries.count)
 
@@ -2054,7 +2054,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "Manifest entry is missing file_name or download_url"]
                 )
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
             // The scheme pass already parsed every URL; reuse its first malformed index.
             guard index != firstInvalidURLIndex else {
@@ -2063,7 +2063,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "Invalid manifest download URL for file \(fileName): \(downloadUrl)"]
                 )
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
             guard let entryFileHash = entry.file_hash, !entryFileHash.isEmpty else {
                 let error = NSError(
@@ -2071,7 +2071,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "Manifest entry is missing file_hash for \(fileName)"]
                 )
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
             // Append hash before path/duplicate checks so checksum validation preserves exact serial error order.
             rawHashes.append(entryFileHash)
@@ -2081,19 +2081,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             do {
                 (normalizedRelativePath, isASCII) = try CapgoUpdater.normalizeLexicalRelativePath(targetFileName)
             } catch {
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
-            guard seenTargets.insert(CapgoUpdater.fastLowercased(normalizedRelativePath, knownASCII: isASCII)).inserted else {
+            // Standardize once and reuse the path for duplicate detection and descriptor fingerprints.
+            let prefixedPath = "/capgo-manifest-root/\(normalizedRelativePath)"
+            let targetPath = isASCII
+                ? prefixedPath
+                : CapgoUpdater.standardizedPathFast(URL(fileURLWithPath: prefixedPath))
+            guard seenTargets.insert(CapgoUpdater.fastLowercased(targetPath, knownASCII: isASCII)).inserted else {
                 let error = NSError(
                     domain: "ManifestEntryError",
                     code: 3,
                     userInfo: [NSLocalizedDescriptionKey: "Duplicate manifest target path for \(fileName)"]
                 )
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
-            resolvedTargets.append("/capgo-manifest-root/\(normalizedRelativePath)")
+            resolvedTargetPaths.append(targetPath)
         }
-        return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: nil)
+        return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: nil)
     }
 
     func validateAndBuildDownloadDescriptor(
@@ -2165,7 +2170,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 let signed = decryptedChecksums[index]
                 entries.append(
                     ManifestFingerprintEntry(
-                        targetPath: structure.resolvedTargets[index],
+                        targetPath: structure.resolvedTargetPaths[index],
                         fileHash: signed.plain
                     )
                 )
