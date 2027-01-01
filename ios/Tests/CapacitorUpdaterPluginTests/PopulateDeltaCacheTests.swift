@@ -812,6 +812,65 @@ extension PopulateDeltaCacheTests {
             }
         }
     }
+
+    func testApfsFoldCollisionMissedBySwiftCaseFoldDiscardsInlineHashes() throws {
+        // APFS folds U+1C80 and U+0432 to the same file; Swift `.caseInsensitive` folding does not.
+        let firstName = "\u{1C80}.js"
+        let secondName = "\u{0432}.js"
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("inline-sha-apfs-fold-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let firstPayload = Data("first-apfs-fold-\(bundleId!)".utf8)
+        let secondPayload = Data("second-apfs-fold-\(bundleId!)".utf8)
+        let firstHash = CryptoCipher.sha256Hex(firstPayload)
+        let secondHash = CryptoCipher.sha256Hex(secondPayload)
+
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("<html>apfs-fold</html>".utf8), method: .deflate)
+        writer.addFile(firstName, firstPayload, method: .deflate)
+        writer.addFile(secondName, secondPayload, method: .deflate)
+        let zipURL = workDir.appendingPathComponent("apfs-fold.zip")
+        try writer.build().write(to: zipURL)
+        let baseDir = workDir.appendingPathComponent("versions")
+        let id = "apfs-fold-\(UUID().uuidString)"
+
+        var percents: [Int] = []
+        implementation.notifyDownloadRaw = { _, percent, _, _ in percents.append(percent) }
+
+        let precomputed = try implementation.saveDownloadedCollectingHashes(
+            sourceZip: zipURL,
+            id: id,
+            base: baseDir,
+            notify: true
+        )
+
+        let extractedRoot = baseDir.appendingPathComponent(id)
+        let firstURL = extractedRoot.appendingPathComponent(firstName)
+        let secondURL = extractedRoot.appendingPathComponent(secondName)
+        let firstExists = FileManager.default.fileExists(atPath: firstURL.path)
+        let secondExists = FileManager.default.fileExists(atPath: secondURL.path)
+        if firstExists && secondExists {
+            // Case-sensitive volume: both names survive, so inline hashes may be kept.
+            XCTAssertEqual(try Data(contentsOf: firstURL), firstPayload)
+            XCTAssertEqual(try Data(contentsOf: secondURL), secondPayload)
+        } else {
+            XCTAssertNil(precomputed, "APFS fold collision missed by Swift must discard inline hashes")
+            implementation.bundleDirectoryOverride = extractedRoot
+            defer { implementation.bundleDirectoryOverride = nil }
+            implementation.populateDeltaCache(for: id, precomputedHashes: precomputed)
+            let staleFirst = expectedCacheFile(hash: firstHash, name: firstName)
+            let staleSecond = expectedCacheFile(hash: firstHash, name: secondName)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staleFirst.path), "Must not cache overwritten digest")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staleSecond.path), "Must not cache overwritten digest")
+            let surviving = firstExists ? firstURL : secondURL
+            let diskHash = CryptoCipher.calcChecksum(filePath: surviving)
+            XCTAssertEqual(diskHash, secondHash)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: expectedCacheFile(hash: diskHash, name: surviving.lastPathComponent).path))
+        }
+
+        XCTAssertEqual(percents, percents.sorted(), "Download progress must not go backwards")
+    }
 }
 
 final class IoBufferSizeTests: XCTestCase {
