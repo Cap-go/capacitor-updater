@@ -75,6 +75,7 @@ final class RedirectPolicyDelegate: NSObject, URLSessionTaskDelegate {
 
 /// Per-task delegates need iOS 15. Before that the session delegate hands the callbacks of a streaming download to the
 /// delegate registered for its task. Tasks without one (completion handlers, or iOS 15+) are not affected.
+/// Metrics are not forwarded: implementing that callback would collect them for every task of the session.
 extension RedirectPolicyDelegate: URLSessionDataDelegate {
     /// Must be called before the task is resumed. The entry is dropped when the task completes.
     func setDataDelegate(_ delegate: URLSessionDataDelegate, for task: URLSessionTask) {
@@ -104,10 +105,6 @@ extension RedirectPolicyDelegate: URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         dataDelegate(for: dataTask)?.urlSession?(session, dataTask: dataTask, didReceive: data)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        dataDelegate(for: task)?.urlSession?(session, task: task, didFinishCollecting: metrics)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
