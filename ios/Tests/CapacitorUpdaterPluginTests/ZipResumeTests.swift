@@ -463,8 +463,11 @@ final class ZipResumeTests: XCTestCase {
             let entry = try XCTUnwrap((fixture["bundles"] as? [[String: Any]])?.first)
             let signedChecksum = try XCTUnwrap(entry["checksum"] as? String)
             let encrypted = try Data(contentsOf: directory.appendingPathComponent(try XCTUnwrap(entry["encrypted"] as? String)))
-            updater.setPublicKey(try XCTUnwrap(fixture["publicKey"] as? String))
+            let publicKey = try XCTUnwrap(fixture["publicKey"] as? String)
+            updater.setPublicKey(publicKey)
             serve(encrypted)
+            // Older checksum formats carry no ciphertext digest: a partial cannot be verified, so it is never resumed.
+            let resumable = try CryptoCipher.decryptBundleChecksum(checksum: signedChecksum, publicKey: publicKey).ciphertext != nil
             let intact = Data(encrypted.prefix(encrypted.count / 2))
             var corrupted = intact
             corrupted[0] ^= 1
@@ -476,9 +479,10 @@ final class ZipResumeTests: XCTestCase {
                     url: url, version: version, sessionKey: try XCTUnwrap(entry["ivSessionKey"] as? String), expectedChecksum: signedChecksum
                 )
                 XCTAssertEqual(bundle.getChecksum(), entry["sha256"] as? String)
-                XCTAssertEqual(Array(sentRanges().dropFirst(before)), ranges)
+                XCTAssertEqual(Array(sentRanges().dropFirst(before)), resumable ? ranges : [nil])
                 XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
-                XCTAssertTrue(partials().isEmpty)
+                XCTAssertEqual(partials().isEmpty, resumable)
+                removePartials()
             }
         }
     }
