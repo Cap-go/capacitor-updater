@@ -456,10 +456,15 @@ final class ZipResumeTests: XCTestCase {
         XCTAssertEqual(sentRanges(), [nil])
     }
 
-    func testEncryptedBundleResumes() throws {
+    /// A V4 checksum signs the encrypted bytes, so a partial can be trusted. A V3 checksum only signs the
+    /// decrypted zip: nothing vouches for a partial, so the bundle is downloaded whole.
+    func testEncryptedBundleResumesOnlyWhenItsEncryptedBytesAreSigned() throws {
         for directory in try CliCryptoFixtureTests.fixtureDirectories() {
             let json = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("cli-crypto.json")))
             let fixture = try XCTUnwrap(json as? [String: Any])
+            let format = try XCTUnwrap(fixture["checksumFormat"] as? String)
+            XCTAssertTrue(["v3-hex", "v4-hex"].contains(format), format)
+            let signsEncryptedBytes = format == "v4-hex"
             let entry = try XCTUnwrap((fixture["bundles"] as? [[String: Any]])?.first)
             let signedChecksum = try XCTUnwrap(entry["checksum"] as? String)
             let encrypted = try Data(contentsOf: directory.appendingPathComponent(try XCTUnwrap(entry["encrypted"] as? String)))
@@ -469,7 +474,10 @@ final class ZipResumeTests: XCTestCase {
             var corrupted = intact
             corrupted[0] ^= 1
             let resume: String? = "bytes=\(intact.count)-"
-            for (partial, ranges) in [(intact, [resume]), (corrupted, [resume, nil])] {
+            let cases: [(Data, [String?])] = signsEncryptedBytes
+                ? [(intact, [resume]), (corrupted, [resume, nil])]
+                : [(intact, [nil]), (corrupted, [nil])]
+            for (partial, ranges) in cases {
                 let before = server.requests.count
                 try plantPartial(partial)
                 let bundle = try updater.downloadVerified(
@@ -478,7 +486,12 @@ final class ZipResumeTests: XCTestCase {
                 XCTAssertEqual(bundle.getChecksum(), entry["sha256"] as? String)
                 XCTAssertEqual(Array(sentRanges().dropFirst(before)), ranges)
                 XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
-                XCTAssertTrue(partials().isEmpty)
+                if signsEncryptedBytes {
+                    XCTAssertTrue(partials().isEmpty)
+                } else {
+                    XCTAssertEqual(size(partials().first), partial.count, "the planted file is never used")
+                    removePartials()
+                }
             }
         }
     }
