@@ -2308,7 +2308,19 @@ import UIKit
             }
 
             // Keep the descriptor from exclusive creation through the last write, including on collision fallback.
-            try extractRegularFile(archive, entry: entry, target: destPath, bufferSize: bufferSize, scratch: scratch)
+            do {
+                try extractRegularFile(archive, entry: entry, target: destPath, bufferSize: bufferSize, scratch: scratch)
+            } catch let openFailure as ZipOpenFailure where openFailure.code == EEXIST {
+                // The volume can match names the existence check above did not (APFS folds `Straße.js` and
+                // `STRASSE.js`). Remove the earlier entry without following links and retry once: last entry wins.
+                try fileManager.removeItem(at: destPath)
+                do {
+                    try extractRegularFile(archive, entry: entry, target: destPath, bufferSize: bufferSize, scratch: scratch)
+                } catch let retryFailure as ZipOpenFailure {
+                    logger.error("Unzip failed: cannot create regular file (errno \(retryFailure.code))")
+                    throw CustomError.cannotUnzip
+                }
+            }
         case .symlink:
             let linkData = try archive.readSmallEntry(
                 entry,
@@ -2412,6 +2424,10 @@ import UIKit
         let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
         guard descriptor >= 0 else {
             let code = errno
+            if code == EEXIST {
+                // The caller removes the colliding entry and retries once.
+                throw ZipOpenFailure(code: code)
+            }
             logger.error("Unzip failed: cannot create regular file (errno \(code))")
             throw CustomError.cannotUnzip
         }
@@ -2623,6 +2639,13 @@ import UIKit
             }
         }
         if let code = openErrorCode {
+            if code == EEXIST {
+                // Distinct case-folded keys can still name one file on the volume (APFS folds `Straße.js` and
+                // `STRASSE.js`). Restart from an empty folder with ordered extraction so the last entry wins.
+                try FileManager.default.removeItem(at: root)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: nil)
+                return false
+            }
             logger.error("Unzip failed: cannot create regular file (errno \(code))")
         }
         if let failure { throw failure }
