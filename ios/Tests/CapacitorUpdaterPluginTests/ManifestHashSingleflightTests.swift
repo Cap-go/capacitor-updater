@@ -151,6 +151,11 @@ final class ManifestHashSingleflightTests: XCTestCase {
         let bundle = try updater.downloadManifest(manifest: manifest, version: "2.0.0", sessionKey: "")
         installedBundleIds.append(bundle.getId())
         wait(for: [completionExpectation], timeout: 5.0)
+        // Per-file progress is delivered with DispatchQueue.main.async while 0% and 100% are emitted
+        // synchronously on the main thread, so drain the main queue before inspecting the recorded percents.
+        let mainQueueDrained = expectation(description: "queued progress callbacks delivered")
+        DispatchQueue.main.async { mainQueueDrained.fulfill() }
+        wait(for: [mainQueueDrained], timeout: 5.0)
 
         XCTAssertEqual(recorder.recordedPaths, ["/blobs/shared-logo.png"])
         let targetRoot = try updater.getBundleDirectory(id: bundle.getId())
