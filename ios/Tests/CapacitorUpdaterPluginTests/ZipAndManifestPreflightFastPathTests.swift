@@ -158,6 +158,81 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
     }
     #endif
 
+    func testCaseVariantFilesAndDirectoriesExtractWithoutStatByName() throws {
+        let base = root.appendingPathComponent("bundles")
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
+        let probe = root.appendingPathComponent("case-probe")
+        try Data().write(to: probe)
+        let caseInsensitive = FileManager.default.fileExists(atPath: root.appendingPathComponent("CASE-PROBE").path)
+
+        for extraFiles in [0, 32] {
+            // Ordered (few entries) and parallel (>= 32 entries) extraction of plain ASCII case variants.
+            var collision = TestZipWriter()
+            collision.addFile("index.html", Data("<html></html>".utf8))
+            collision.addFile("Foo.js", Data("first".utf8))
+            collision.addFile("foo.js", Data("second".utf8))
+            for index in 0..<extraFiles {
+                collision.addFile("assets/\(index).js", Data([UInt8(index)]))
+            }
+            let collisionZip = root.appendingPathComponent("collision-\(extraFiles).zip")
+            try collision.write(to: collisionZip)
+            let collisionId = "collision-\(extraFiles)"
+            try updater.saveDownloaded(sourceZip: collisionZip, id: collisionId, base: base, notify: false)
+            let collisionBundle = base.appendingPathComponent(collisionId)
+            XCTAssertEqual(try Data(contentsOf: collisionBundle.appendingPathComponent("foo.js")), Data("second".utf8))
+            let fooNames = try FileManager.default.contentsOfDirectory(atPath: collisionBundle.path).filter { $0.lowercased() == "foo.js" }
+            XCTAssertEqual(fooNames.count, caseInsensitive ? 1 : 2, "extraFiles=\(extraFiles)")
+
+            // Mixed-case roots name one directory on a case-insensitive volume.
+            var mixed = TestZipWriter()
+            mixed.addFile("Root/index.html", Data("html".utf8))
+            mixed.addFile("root/app.js", Data("script".utf8))
+            for index in 0..<extraFiles {
+                mixed.addFile("Root/assets/\(index).js", Data([UInt8(index)]))
+            }
+            let mixedZip = root.appendingPathComponent("mixed-\(extraFiles).zip")
+            try mixed.write(to: mixedZip)
+            let mixedId = "mixed-\(extraFiles)"
+            try updater.saveDownloaded(sourceZip: mixedZip, id: mixedId, base: base, notify: false)
+            let mixedBundle = base.appendingPathComponent(mixedId)
+            if caseInsensitive {
+                XCTAssertEqual(try Data(contentsOf: mixedBundle.appendingPathComponent("index.html")), Data("html".utf8))
+                XCTAssertEqual(try Data(contentsOf: mixedBundle.appendingPathComponent("app.js")), Data("script".utf8))
+            } else {
+                XCTAssertEqual(try Data(contentsOf: mixedBundle.appendingPathComponent("Root/index.html")), Data("html".utf8))
+                XCTAssertEqual(try Data(contentsOf: mixedBundle.appendingPathComponent("root/app.js")), Data("script".utf8))
+            }
+        }
+    }
+
+    func testDirectoryCreationNeverFollowsSymlinksOutsideTheRoot() throws {
+        let sandbox = root.appendingPathComponent("sandbox")
+        let outside = root.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: sandbox.appendingPathComponent("escape").path, withDestinationPath: outside.path)
+        try FileManager.default.createDirectory(at: sandbox.appendingPathComponent("inner"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: sandbox.appendingPathComponent("alias").path, withDestinationPath: "inner")
+        try Data().write(to: sandbox.appendingPathComponent("file"))
+
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "escape/made"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("made").path))
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "file/made"))
+        XCTAssertThrowsError(try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "a/../b"))
+        try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "alias/made")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent("inner/made").path))
+        try CapgoUpdater.createDirectoriesNoFollow(root: sandbox, relativePath: "inner/made")
+
+        // A directory outside the root is never removed through a case-variant or symlinked path.
+        XCTAssertThrowsError(try CapgoUpdater.removeEntryNoFollow(at: outside, root: sandbox))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        try CapgoUpdater.removeEntryNoFollow(at: sandbox.appendingPathComponent("escape"), root: sandbox)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path), "Removing a symlink must not touch its target")
+        try CapgoUpdater.removeEntryNoFollow(at: sandbox.appendingPathComponent("inner"), root: sandbox)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent("inner").path))
+    }
+
     func testBuiltinFileMatchesFastPathParityAndPrefixCacheInvalidation() throws {
         let builtinA = root.appendingPathComponent("publicA")
         let builtinB = root.appendingPathComponent("publicB")

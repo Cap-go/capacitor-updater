@@ -2282,41 +2282,114 @@ import UIKit
         }
     }
 
-    /// `fileExists` follows symlinks, so a dangling link would be missed; this does not follow the last component.
-    private static func itemExistsWithoutFollowingLink(at url: URL) -> Bool {
-        return (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
+    private static func posixError(_ code: Int32) -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+
+    /// Returns the on-disk path of an open descriptor, which keeps the volume's own spelling of each name.
+    private static func descriptorPath(_ descriptor: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard Darwin.fcntl(descriptor, F_GETPATH, &buffer) != -1 else { return nil }
+        return String(cString: buffer)
+    }
+
+    private static func isPhysicallyInside(_ path: String, rootRealPath: String) -> Bool {
+        let prefix = rootRealPath.hasSuffix("/") ? rootRealPath : "\(rootRealPath)/"
+        return path == rootRealPath || path.hasPrefix(prefix)
+    }
+
+    /// Creates each component of `relativePath` under `root` with `mkdirat` and `openat`.
+    ///
+    /// Stat-by-name is not trusted: on some volumes (the iOS Simulator on CI) a case variant such as `root`
+    /// for an existing `Root` is missed by `stat` while `mkdir` still reports `EEXIST`. An existing entry is
+    /// accepted only when it opens as a directory without following a symlink. A symlink that an earlier
+    /// ZIP entry created is followed only when its on-disk target stays inside `root`, as before.
+    static func createDirectoriesNoFollow(root: URL, relativePath: String) throws {
+        var descriptor = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 else { throw posixError(errno) }
+        defer { Darwin.close(descriptor) }
+        var rootRealPath: String?
+        for component in relativePath.split(separator: "/", omittingEmptySubsequences: true) {
+            if component == "." { continue }
+            if component == ".." { throw SecurePathError.pathTraversal }
+            let name = String(component)
+            if Darwin.mkdirat(descriptor, name, 0o755) != 0 && errno != EEXIST {
+                throw posixError(errno)
+            }
+            var next = Darwin.openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            // With O_DIRECTORY a symlink fails as ELOOP or ENOTDIR; a regular file fails again below.
+            if next < 0 && (errno == ELOOP || errno == ENOTDIR) {
+                next = Darwin.openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                if next >= 0 {
+                    if rootRealPath == nil { rootRealPath = realPath(root.path) }
+                    guard let rootReal = rootRealPath, let actual = descriptorPath(next), isPhysicallyInside(actual, rootRealPath: rootReal) else {
+                        Darwin.close(next)
+                        throw SecurePathError.pathTraversal
+                    }
+                }
+            }
+            guard next >= 0 else { throw posixError(errno) }
+            Darwin.close(descriptor)
+            descriptor = next
+        }
+    }
+
+    /// Removes the entry the volume resolves `url` to, without following a final symlink.
+    /// A directory is removed by its on-disk name, which stat-by-name on a case variant may not find.
+    static func removeEntryNoFollow(at url: URL, root: URL) throws {
+        if Darwin.unlink(url.path) == 0 { return }
+        let code = errno
+        guard code == EPERM || code == EISDIR else { throw posixError(code) }
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw posixError(errno) }
+        let actual = descriptorPath(descriptor)
+        Darwin.close(descriptor)
+        guard let actual, let rootReal = realPath(root.path), actual != rootReal,
+              isPhysicallyInside(actual, rootRealPath: rootReal) else {
+            throw SecurePathError.pathTraversal
+        }
+        try FileManager.default.removeItem(atPath: actual)
+    }
+
+    private static func parentRelativePath(_ relativePath: String) -> String {
+        guard let lastSlash = relativePath.utf8.lastIndex(of: 0x2F) else { return "" }
+        return String(relativePath[..<lastSlash])
+    }
+
+    private func ensureZipDirectories(root: URL, relativePath: String, entryPath: String) throws {
+        do {
+            try Self.createDirectoriesNoFollow(root: root, relativePath: relativePath)
+        } catch {
+            logger.error("Unzip failed: cannot create directory")
+            logger.debug("Entry: \(entryPath), Error: \(error)")
+            self.sendStats(action: "canonical_path_fail")
+            throw CustomError.cannotUnzip
+        }
     }
 
     private func extractZipEntry(
         _ archive: ZipArchiveReader,
         entry: ZipEntry,
         to destPath: URL,
+        root: URL,
+        relativePath: String,
         bufferSize: Int = CryptoCipher.ioBufferBytes(),
         scratch: ZipArchiveReader.ExtractionScratch? = nil
     ) throws {
-        let fileManager = FileManager.default
-
         switch entry.type {
         case .directory:
-            try fileManager.createDirectory(at: destPath, withIntermediateDirectories: true, attributes: nil)
+            try ensureZipDirectories(root: root, relativePath: relativePath, entryPath: entry.path)
         case .file:
-            let parentDir = destPath.deletingLastPathComponent()
-            try fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: nil)
+            try ensureZipDirectories(root: root, relativePath: Self.parentRelativePath(relativePath), entryPath: entry.path)
 
-            if Self.itemExistsWithoutFollowingLink(at: destPath) {
-                try fileManager.removeItem(at: destPath)
-            }
-
+            // Exclusive creation is the collision check: stat-by-name can miss a case variant the volume
+            // still matches on create (APFS folds `Foo.js`/`foo.js` and `Straße.js`/`STRASSE.js`).
             // Keep the descriptor from exclusive creation through the last write, including on collision fallback.
             do {
                 try extractRegularFile(archive, entry: entry, target: destPath, bufferSize: bufferSize, scratch: scratch)
             } catch let openFailure as ZipOpenFailure where openFailure.code == EEXIST {
-                // The volume can match names the existence check above did not (APFS folds `Straße.js` and
-                // `STRASSE.js`). Remove the earlier entry without following links and retry once: last entry wins.
-                // `unlink` removes files and symlinks themselves; only a directory needs `removeItem`.
-                if Darwin.unlink(destPath.path) != 0 {
-                    try fileManager.removeItem(at: destPath)
-                }
+                // Remove the earlier entry without following links and retry once: last entry wins.
+                try Self.removeEntryNoFollow(at: destPath, root: root)
                 do {
                     try extractRegularFile(archive, entry: entry, target: destPath, bufferSize: bufferSize, scratch: scratch)
                 } catch let retryFailure as ZipOpenFailure {
@@ -2339,8 +2412,8 @@ import UIKit
                 throw CustomError.cannotUnzip
             }
 
+            try ensureZipDirectories(root: root, relativePath: Self.parentRelativePath(relativePath), entryPath: entry.path)
             let parentDir = destPath.deletingLastPathComponent()
-            try fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: nil)
 
             let isAbsolutePath = (linkPath as NSString).isAbsolutePath
             let linkURL = URL(fileURLWithPath: linkPath, relativeTo: isAbsolutePath ? nil : parentDir)
@@ -2352,11 +2425,11 @@ import UIKit
                 throw CustomError.cannotUnzip
             }
 
-            if Self.itemExistsWithoutFollowingLink(at: destPath) {
-                try fileManager.removeItem(at: destPath)
+            if Darwin.symlink(linkPath, destPath.path) != 0 {
+                guard errno == EEXIST else { throw Self.posixError(errno) }
+                try Self.removeEntryNoFollow(at: destPath, root: root)
+                guard Darwin.symlink(linkPath, destPath.path) == 0 else { throw Self.posixError(errno) }
             }
-
-            try fileManager.createSymbolicLink(atPath: destPath.path, withDestinationPath: linkPath)
         }
     }
 
@@ -2598,7 +2671,8 @@ import UIKit
         if Self.hasDirectoryCollision(directories, targets: targets) { return nil }
         for parentRel in directories {
             let parentURL = URL(fileURLWithPath: rootPrefix + parentRel, isDirectory: true)
-            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            // Case variants (`Root/` and `root/`) name one directory on a case-insensitive volume.
+            try ensureZipDirectories(root: canonicalRoot, relativePath: parentRel, entryPath: parentRel)
             try Self.assertPhysicallyInsideDirectory(parentURL, root: canonicalRoot)
         }
         return files
@@ -2706,9 +2780,11 @@ import UIKit
             }
             if !extracted {
                 let serialScratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
+                let serialRoot = PathRoot(destUnZip)
                 for entry in archive.entries {
                     try autoreleasepool {
-                        let destPath = try resolveZipEntry(path: entry.path, root: PathRoot(destUnZip))
+                        let destPath = try resolveZipEntry(path: entry.path, root: serialRoot)
+                        let (relativePath, _) = try resolveZipEntryNormalized(path: entry.path)
                         do {
                             // Symlinks extracted earlier must not move this entry out of the bundle folder.
                             try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
@@ -2719,8 +2795,16 @@ import UIKit
                             throw CustomError.cannotUnzip
                         }
 
+                        try self.extractZipEntry(
+                            archive,
+                            entry: entry,
+                            to: destPath,
+                            root: serialRoot.canonicalBase,
+                            relativePath: relativePath,
+                            bufferSize: bufferSize,
+                            scratch: serialScratch
+                        )
                         if entry.type == .directory {
-                            try FileManager.default.createDirectory(at: destPath, withIntermediateDirectories: true, attributes: nil)
                             processedEntries += 1
                             if notify && totalEntries > 0 {
                                 let newPercent = self.calcTotalPercent(percent: Int(Double(processedEntries) / Double(totalEntries) * 100), min: 75, max: 81)
@@ -2731,14 +2815,6 @@ import UIKit
                             }
                             return
                         }
-
-                        // Create parent directories if needed
-                        let parentDir = destPath.deletingLastPathComponent()
-                        if !FileManager.default.fileExists(atPath: parentDir.path) {
-                            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: nil)
-                        }
-
-                        try self.extractZipEntry(archive, entry: entry, to: destPath, bufferSize: bufferSize, scratch: serialScratch)
 
                         // Update progress
                         processedEntries += 1
