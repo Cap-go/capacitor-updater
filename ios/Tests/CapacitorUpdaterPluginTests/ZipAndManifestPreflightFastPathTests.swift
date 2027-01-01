@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import CapacitorUpdaterPlugin
@@ -29,6 +30,24 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
 
     override func tearDownWithError() throws {
         try? FileManager.default.removeItem(at: root)
+    }
+
+    /// `fileExists` can miss a case variant that exclusive create still treats as the same name.
+    private func volumeCollidesCaseVariantNames() throws -> Bool {
+        let first = root.appendingPathComponent("case-probe")
+        try Data().write(to: first)
+        let second = root.appendingPathComponent("CASE-PROBE")
+        let descriptor = Darwin.open(second.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        if descriptor >= 0 {
+            Darwin.close(descriptor)
+            try FileManager.default.removeItem(at: second)
+            return false
+        }
+        let code = errno
+        guard code == EEXIST else {
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        return true
     }
 
     func testLexicalNormalizationMatchesStandardizedFileURLParity() throws {
@@ -128,10 +147,8 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
     #if DEBUG
     func testParallelExtractFallsBackToOrderedWhenFilesystemNamesCollideDespiteDistinctKeys() throws {
         // Simulate collision keys that disagree with the filesystem, so the parallel create hits EEXIST.
-        let probe = root.appendingPathComponent("case-probe")
-        try Data().write(to: probe)
         try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: root.appendingPathComponent("CASE-PROBE").path),
+            try volumeCollidesCaseVariantNames(),
             "Requires a case-insensitive filesystem"
         )
         CapgoUpdater.parallelZipTargetKeyOverride = { $0 }
@@ -162,9 +179,7 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         let base = root.appendingPathComponent("bundles")
         let updater = CapgoUpdater()
         updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
-        let probe = root.appendingPathComponent("case-probe")
-        try Data().write(to: probe)
-        let caseInsensitive = FileManager.default.fileExists(atPath: root.appendingPathComponent("CASE-PROBE").path)
+        let caseInsensitive = try volumeCollidesCaseVariantNames()
 
         for extraFiles in [0, 32] {
             // Ordered (few entries) and parallel (>= 32 entries) extraction of plain ASCII case variants.
