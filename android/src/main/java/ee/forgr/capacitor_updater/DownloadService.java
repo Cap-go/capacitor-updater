@@ -3462,10 +3462,10 @@ public class DownloadService extends Worker {
                 builder.header("Range", "bytes=" + existing + "-");
             }
             Call call = sharedClient.newCall(builder.build());
-            long remaining = retries == null ? -1 : retries.remainingProbeMillis();
-            if (remaining == 0) throw new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR);
-            if (remaining > 0) call.timeout().deadline(remaining, TimeUnit.MILLISECONDS);
-            try (Response response = executeTrackedCall(call, shouldStop)) {
+            try (
+                ManifestRetries.ProbeTimeout watchdog = retries == null ? null : retries.watchProbe(call::cancel);
+                Response response = executeTrackedCall(call, shouldStop)
+            ) {
                 final boolean servedByEngine = Http3.servedByEngine(response);
                 int code = response.code();
                 if (code == 416 && existing > 0) {
@@ -3621,6 +3621,11 @@ public class DownloadService extends Worker {
                         throw new DownloadRetryException("corrupt_content_range", null, true);
                     }
                 }
+            } catch (IOException error) {
+                if (call.isCanceled() && retries != null && retries.remainingProbeMillis() == 0) {
+                    throw new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR, error);
+                }
+                throw error;
             }
 
             if (retries != null && !retries.succeeded()) throw new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR);

@@ -96,6 +96,16 @@ final class ManifestRetries {
         return false
     }
 
+    func requireAdmission(lastError: Error?) throws {
+        guard !beforeRequest() else { return }
+        if shouldStop() { throw URLError(.cancelled) }
+        throw lastError ?? NSError(
+            domain: Self.networkOutageErrorDomain,
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Manifest download stopped after a network outage"]
+        )
+    }
+
     private func remainingLocked() -> TimeInterval? {
         guard probe != nil, let windowOpenedAt else { return nil }
         let remaining = Self.longWaitWindow - (clock() - windowOpenedAt)
@@ -106,7 +116,7 @@ final class ManifestRetries {
     func remainingProbeTime() -> TimeInterval? {
         lock.lock()
         defer { lock.unlock() }
-        return remainingLocked()
+        return probe === Thread.current ? remainingLocked() : nil
     }
 
     /// Release siblings before local processing, unless the shared window already expired.

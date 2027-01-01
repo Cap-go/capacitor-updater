@@ -1337,6 +1337,7 @@ import UIKit
             inactivityTimeout: TimeInterval,
             overallTimeout: TimeInterval
         ) -> DownloadRequestResult? {
+            let retries = Thread.current.threadDictionary[CapgoUpdater.manifestProbeKey] as? ManifestRetries
             var completedResult: DownloadRequestResult?
             while completedResult == nil {
                 lock.lock()
@@ -1351,7 +1352,8 @@ import UIKit
                 lock.unlock()
                 let overallElapsed = now - startUptime
                 let remainingInactivity = inactivityTimeout - inactivityElapsed
-                let remainingOverall = overallTimeout - overallElapsed
+                // A sibling answer removes the outage cap without resetting the normal resource timeout.
+                let remainingOverall = min(overallTimeout - overallElapsed, retries?.remainingProbeTime() ?? .infinity)
                 if remainingInactivity <= 0 || remainingOverall <= 0 {
                     break
                 }
@@ -1381,10 +1383,7 @@ import UIKit
             return performStreamingDataRequest(request, plan: plan, label: label, onProgress: onProgress)
         }
         let inactivityTimeout = downloadInactivityTimeoutOverride ?? max(self.timeout + 5, 10)
-        let overallTimeout = min(
-            Self.maxDownloadResourceTimeout, downloadOverallTimeoutOverride ?? Self.maxDownloadResourceTimeout,
-            Thread.current.threadDictionary[Self.manifestProbeKey] as? TimeInterval ?? Self.maxDownloadResourceTimeout
-        )
+        let overallTimeout = min(Self.maxDownloadResourceTimeout, downloadOverallTimeoutOverride ?? Self.maxDownloadResourceTimeout)
         let outcome = BlockingResult<DownloadRequestResult>()
         let temporaryDownloadURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let completion: (URL?, URLResponse?, Error?) -> Void = { location, response, error in
@@ -4497,13 +4496,7 @@ import UIKit
         var usedCleanGetFallback = false
         var lastError: Error?
         while true {
-            guard retries.beforeRequest() else {
-                throw lastError ?? NSError(
-                    domain: ManifestRetries.networkOutageErrorDomain,
-                    code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "Manifest download stopped after a network outage"]
-                )
-            }
+            try retries.requireAdmission(lastError: lastError)
             do {
                 try downloadManifestFileOnce(
                     task, version: version, bundleId: bundleId, decryptionSession: decryptionSession, resume: resume, retries: retries
@@ -4610,23 +4603,14 @@ import UIKit
         let streamPlan = (resumeData == nil && !hasPartial)
             ? StreamingTransferPlan(directFileURL: partialURL, inlineMaxBytes: Self.manifestInlineMaxBytes, hashWireBytes: true)
             : nil
-        let remaining = retries.remainingProbeTime()
-        guard remaining != 0 else { throw NSError(domain: ManifestRetries.networkOutageErrorDomain, code: 1) }
-        if let remaining {
-            if let streamPlan {
-                streamPlan.overallTimeout = min(remaining, streamOverallTimeout)
-            } else {
-                Thread.current.threadDictionary[Self.manifestProbeKey] = remaining
-            }
-        }
+        guard retries.remainingProbeTime() != 0 else { throw NSError(domain: ManifestRetries.networkOutageErrorDomain, code: 1) }
+        Thread.current.threadDictionary[Self.manifestProbeKey] = retries
         if let streamPlan {
             Thread.current.threadDictionary[Self.streamingTransferPlanKey] = streamPlan
         }
         let result = resumeData.map { performDownloadRequest(request, label: label, resumeData: $0) }
             ?? performDownloadRequest(request, label: label)
-        if remaining != nil && streamPlan == nil {
-            Thread.current.threadDictionary.removeObject(forKey: Self.manifestProbeKey)
-        }
+        Thread.current.threadDictionary.removeObject(forKey: Self.manifestProbeKey)
         if streamPlan != nil {
             Thread.current.threadDictionary.removeObject(forKey: Self.streamingTransferPlanKey)
         }

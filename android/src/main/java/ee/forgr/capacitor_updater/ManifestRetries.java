@@ -8,8 +8,10 @@ package ee.forgr.capacitor_updater;
 
 import java.io.IOException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import okio.AsyncTimeout;
 
 /**
  * Retry pacing shared by all files of one manifest download.
@@ -97,6 +99,41 @@ final class ManifestRetries {
         long remaining = LONG_WAIT_WINDOW_MS - (clock.getAsLong() - windowOpenedAt);
         if (remaining <= 0) outageLost = true;
         return Math.max(0, remaining);
+    }
+
+    // OkHttp snapshots call deadlines at execute(). Use Okio's watchdog so recovery can disarm the limit.
+    final class ProbeTimeout extends AsyncTimeout implements AutoCloseable {
+
+        private final Runnable cancel;
+        private final Thread owner = Thread.currentThread();
+
+        ProbeTimeout(Runnable cancel) {
+            this.cancel = cancel;
+        }
+
+        @Override
+        protected void timedOut() {
+            synchronized (ManifestRetries.this) {
+                if (probe != owner) return;
+                outageLost = true;
+            }
+            cancel.run();
+        }
+
+        @Override
+        public void close() {
+            exit();
+        }
+    }
+
+    synchronized ProbeTimeout watchProbe(Runnable cancel) {
+        if (probe != Thread.currentThread()) return null;
+        long remaining = remainingProbeMillis();
+        if (remaining <= 0) throw new DownloadService.DownloadRetryException(NETWORK_OUTAGE_ERROR);
+        ProbeTimeout timeout = new ProbeTimeout(cancel);
+        timeout.timeout(remaining, TimeUnit.MILLISECONDS);
+        timeout.enter();
+        return timeout;
     }
 
     /** A complete transfer or retryable HTTP answer releases siblings before local processing. */

@@ -40,7 +40,7 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
-/** Manifest downloads against a server that is down for a while. Waits advance a virtual clock, so nothing sleeps. */
+/** Manifest downloads against a server that is down for a while. Single-file cases use a virtual clock. */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34)
 public class ManifestRetriesTest {
@@ -272,34 +272,45 @@ public class ManifestRetriesTest {
     @Test(timeout = 20_000)
     public void filesWaitForTheProbeWithoutRequests() throws Exception {
         ManifestRetries retries = new ManifestRetries(true, () -> false, () -> false);
-        AtomicBoolean answered = new AtomicBoolean();
-        ManifestRetries.pause = (ms) -> {
-            now.addAndGet(ms);
-            Thread.sleep(1);
-        };
         // This thread used its quick tries on a drop and becomes the probe.
         assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
         assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
         CountDownLatch holding = new CountDownLatch(1);
-        AtomicBoolean releasedEarly = new AtomicBoolean();
-        FutureTask<Void> waiting = new FutureTask<>(() -> {
-            // Another file that also used its quick tries waits for the probe.
-            assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+        CountDownLatch resume = new CountDownLatch(1);
+        ManifestRetries.pause = (ms) -> {
             holding.countDown();
-            assertTrue(retries.beforeRequest(() -> false));
-            if (!answered.get()) releasedEarly.set(true);
-            return null;
+            assertTrue(resume.await(5, TimeUnit.SECONDS));
+        };
+        FutureTask<Boolean> waiting = new FutureTask<>(() -> {
+            assertTrue(retries.await(ManifestRetries.QUICK_ATTEMPTS, true, true, () -> false));
+            return retries.beforeRequest(() -> false);
         });
-        Thread other = new Thread(waiting);
-        other.start();
-        assertTrue(holding.await(5, TimeUnit.SECONDS));
-        Thread.sleep(100);
-        assertTrue(other.isAlive());
-        assertTrue(retries.beforeRequest(() -> false));
-        answered.set(true);
-        retries.succeeded();
-        waiting.get(5, TimeUnit.SECONDS);
-        assertFalse(releasedEarly.get());
+        new Thread(waiting).start();
+        try {
+            assertTrue(holding.await(5, TimeUnit.SECONDS));
+            assertFalse(waiting.isDone());
+            assertTrue(retries.beforeRequest(() -> false));
+            retries.succeeded();
+        } finally {
+            resume.countDown();
+        }
+        assertTrue(waiting.get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void watchdogCancelsOnlyAnUnrecoveredProbe() throws Exception {
+        for (boolean recovered : new boolean[] { true, false }) {
+            ManifestRetries retries = new ManifestRetries(true, () -> false, () -> false);
+            assertTrue(retries.await(3, true, true, () -> false));
+            AtomicBoolean cancelled = new AtomicBoolean();
+            try (ManifestRetries.ProbeTimeout watchdog = retries.watchProbe(() -> cancelled.set(true))) {
+                if (recovered) assertTrue(retries.succeeded());
+                now.addAndGet(ManifestRetries.LONG_WAIT_WINDOW_MS);
+                watchdog.timedOut();
+                assertEquals(!recovered, cancelled.get());
+                assertEquals(recovered, retries.succeeded());
+            }
+        }
     }
 
     @Test

@@ -1306,35 +1306,47 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testManifestFilesWaitForTheProbeWithoutRequests() {
-        let retries = makeRetries(pause: { _ in Thread.sleep(forTimeInterval: 0.001) })
-        // This thread used its quick tries on a drop and becomes the probe.
-        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+        let owner = Thread.current
         let holding = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
         let released = DispatchSemaphore(value: 0)
-        let lock = NSLock()
-        var answered = false
-        var releasedEarly = false
-        DispatchQueue.global().async {
-            // Another file that also used its quick tries waits for the probe.
-            XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+        let retries = makeRetries(pause: { _ in
+            guard Thread.current !== owner else { return }
             holding.signal()
+            XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+        })
+        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
+        DispatchQueue.global().async {
+            XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, retryable: true, networkDrop: true))
             XCTAssertTrue(retries.beforeRequest())
-            lock.lock()
-            releasedEarly = !answered
-            lock.unlock()
             released.signal()
         }
         XCTAssertEqual(holding.wait(timeout: .now() + 5), .success)
-        XCTAssertEqual(released.wait(timeout: .now() + 0.1), .timedOut)
         XCTAssertTrue(retries.beforeRequest())
-        lock.lock()
-        answered = true
-        lock.unlock()
         retries.succeeded()
+        resume.signal()
         XCTAssertEqual(released.wait(timeout: .now() + 5), .success)
-        lock.lock()
-        XCTAssertFalse(releasedEarly)
-        lock.unlock()
+    }
+
+    func testRecoveredProbeLosesItsDeadlineWhileStreaming() {
+        var now: TimeInterval = 0
+        let retries = makeRetries(now: { now }, pause: { now += $0 })
+        XCTAssertTrue(retries.wait(afterAttempt: 3, retryable: true, networkDrop: true))
+        XCTAssertNotNil(retries.remainingProbeTime())
+        XCTAssertTrue(retries.succeeded())
+        now += ManifestRetries.longWaitWindow
+        XCTAssertNil(retries.remainingProbeTime())
+        XCTAssertTrue(retries.succeeded())
+    }
+
+    func testManifestAdmissionReportsSiblingCancellationInsteadOfPreviousFailure() {
+        let retries = ManifestRetries(clock: { 0 }, pause: { _ in XCTFail("unexpected wait") },
+                                      shouldStop: { true }, launchWaiting: { false })
+        for previous in [nil, URLError(.networkConnectionLost)] {
+            XCTAssertThrowsError(try retries.requireAdmission(lastError: previous)) { error in
+                XCTAssertEqual((error as? URLError)?.code, .cancelled)
+            }
+        }
     }
 
     func testManifestProbesAreSharedByAllFiles() {
