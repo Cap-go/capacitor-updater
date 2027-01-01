@@ -686,15 +686,19 @@ jobs:
           install-example: 'true'
       - name: Build plugin and OTA bundles
         run: bun scripts/maestro/build-bundles.mjs all
-      - name: Upload plugin dist and OTA bundles
+      # `cap sync ios` only writes files for an SPM project, so each iOS app is prepared here and the
+      # macOS jobs just compile it.
+      - name: Stage iOS apps
+        run: bun scripts/e2e/ios-stage.mjs stage always on-launch manual-zip edge-deferred edge-direct
+      - name: Upload OTA bundles and staged iOS apps
         uses: actions/upload-artifact@v7
         with:
           name: e2e-web
           include-hidden-files: true
           retention-days: 1
           path: |
-            dist
             .maestro-artifacts
+            .e2e-ios-stage
 
   e2e_ios:
     needs: [changes, e2e_web]
@@ -722,18 +726,10 @@ jobs:
       # background, with the boot, while the job sets up and builds.
       - name: Start booting a simulator
         run: nohup bash scripts/e2e/ios-boot-simulator.sh > "$RUNNER_TEMP/simulator-udid" 2> "$RUNNER_TEMP/simulator-boot.log" &
-      - name: Download plugin dist and OTA bundles
+      - name: Download OTA bundles and staged iOS apps
         uses: actions/download-artifact@v8
         with:
           name: e2e-web
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          # The runner image already has Node; downloading Node 26 costs about 4 minutes on macOS.
-          setup-node: 'false'
-          bun-version: ${{ env.BUN_VERSION }}
-          # Only the example app is installed, by build-apps, straight from the registry.
-          install-dependencies: 'false'
       # Xcode compilation caching is content addressed, so it survives a fresh checkout on a new runner,
       # unlike incremental DerivedData. Only the cache store is kept.
       - name: Restore Xcode compilation cache
@@ -743,8 +739,9 @@ jobs:
           key: ${{ runner.os }}-e2e-ios-cas-v1-${{ hashFiles('ios/Sources/**', 'Package.swift', 'example-app/bun.lock', 'example-app/ios/App/App.xcodeproj/project.pbxproj') }}
           restore-keys: |
             ${{ runner.os }}-e2e-ios-cas-v1-
+      # Node ships with the runner image; no Bun and no dependency install on macOS.
       - name: Build apps (${{ matrix.apps }})
-        run: bun scripts/e2e/build-apps.mjs ios "$RUNNER_TEMP/e2e-apps" ${{ matrix.apps }}
+        run: node scripts/e2e/ios-stage.mjs build ${{ matrix.apps }}
       - name: Save Xcode compilation cache
         if: always() && matrix.shard == 'live'
         uses: actions/cache/save@v6
@@ -760,7 +757,7 @@ jobs:
           fi
           echo "CAPGO_E2E_IOS_UDID=$udid" >> "$GITHUB_ENV"
       - name: Run E2E scenarios
-        run: node scripts/e2e/run.mjs --platform ios --apps "$RUNNER_TEMP/e2e-apps" ${{ matrix.scenarios }}
+        run: node scripts/e2e/run.mjs --platform ios --apps .e2e-ios-apps ${{ matrix.scenarios }}
       - name: Upload results
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
