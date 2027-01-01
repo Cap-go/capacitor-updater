@@ -551,59 +551,59 @@ final class ManifestConcurrencyTests: XCTestCase {
     func testRampsOnlyAfterMultiplexedResponsesDuringARun() {
         let policy = policy()
         // Outside a run nothing is learned.
-        for _ in 0..<10 { policy.observe(protocolName: "h2") }
+        for _ in 0..<10 { policy.observe(protocolName: "h2", runID: "first") }
         XCTAssertEqual(policy.limit, 32)
-        policy.beginRun()
+        policy.beginRun("first")
         for _ in 1..<ManifestConcurrencyPolicy.multiplexedProbeResponses {
-            policy.observe(protocolName: "h2")
+            policy.observe(protocolName: "h2", runID: "first")
             XCTAssertEqual(policy.limit, 32)
         }
-        policy.observe(protocolName: "h3")
+        policy.observe(protocolName: "h3", runID: "first")
         XCTAssertEqual(policy.limit, 64)
         XCTAssertEqual(policy.queue.maxConcurrentOperationCount, 64)
-        policy.endRun()
+        policy.endRun("first")
         XCTAssertEqual(policy.limit, 32)
         XCTAssertEqual(policy.queue.maxConcurrentOperationCount, 32)
     }
 
     func testHttp1HostStaysAt32ForTheRun() {
         let policy = policy()
-        policy.beginRun()
-        policy.observe(protocolName: "http/1.1")
-        for _ in 0..<10 { policy.observe(protocolName: "h2") }
+        policy.beginRun("first")
+        policy.observe(protocolName: "http/1.1", runID: "first")
+        for _ in 0..<10 { policy.observe(protocolName: "h2", runID: "first") }
         XCTAssertEqual(policy.limit, 32)
-        policy.endRun()
+        policy.endRun("first")
         // A new run probes again.
-        policy.beginRun()
-        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2") }
+        policy.beginRun("first")
+        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2", runID: "first") }
         XCTAssertEqual(policy.limit, 64)
-        policy.endRun()
+        policy.endRun("first")
     }
 
     func testHttp1AfterRampReturnsTo32AndNilProtocolIsIgnored() {
         let policy = policy()
-        policy.beginRun()
-        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2") }
+        policy.beginRun("first")
+        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2", runID: "first") }
         XCTAssertEqual(policy.limit, 64)
-        policy.observe(protocolName: nil)
-        policy.observe(protocolName: "")
+        policy.observe(protocolName: nil, runID: "first")
+        policy.observe(protocolName: "", runID: "first")
         XCTAssertEqual(policy.limit, 64)
-        policy.observe(protocolName: "http/1.0")
+        policy.observe(protocolName: "http/1.0", runID: "first")
         XCTAssertEqual(policy.limit, 32)
-        policy.observe(protocolName: "h2")
+        policy.observe(protocolName: "h2", runID: "first")
         XCTAssertEqual(policy.limit, 32)
-        policy.endRun()
+        policy.endRun("first")
     }
 
     func testOverlappingRunsShareOneProbe() {
         let policy = policy()
-        policy.beginRun()
-        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2") }
-        policy.beginRun()
+        policy.beginRun("first")
+        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2", runID: "first") }
+        policy.beginRun("second")
         XCTAssertEqual(policy.limit, 64)
-        policy.endRun()
+        policy.endRun("second")
         XCTAssertEqual(policy.limit, 64)
-        policy.endRun()
+        policy.endRun("first")
         XCTAssertEqual(policy.limit, 32)
     }
 
@@ -615,6 +615,32 @@ final class ManifestConcurrencyTests: XCTestCase {
         XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("http/1.1"))
         XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("http/1.0"))
         XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("spdy/3.1"))
+    }
+
+    func testZipAndLateMetricsCannotChangeAnActiveRun() {
+        let policy = policy()
+        policy.beginRun("old")
+        policy.beginRun("current")
+        policy.endRun("old")
+        for _ in 0..<4 {
+            policy.observe(protocolName: "h2", runID: nil)
+            policy.observe(protocolName: "h2", runID: "old")
+        }
+        XCTAssertEqual(policy.limit, 32)
+        for _ in 0..<4 { policy.observe(protocolName: "h2", runID: "current") }
+        policy.observe(protocolName: "http/1.1", runID: nil)
+        policy.observe(protocolName: "http/1.1", runID: "old")
+        XCTAssertEqual(policy.limit, 64)
+        policy.endRun("current")
+    }
+
+    func testDecodedBodySpillsAtItsReservation() {
+        let plan = CapgoUpdater.StreamingTransferPlan(directFileURL: FileManager.default.temporaryDirectory,
+                                                     inlineMaxBytes: 512 * 1024, hashWireBytes: true)
+        plan.memoryBudget = ManifestMemoryBudget(capacity: 512 * 1024)
+        XCTAssertTrue(plan.reserveMemory(1024))
+        XCTAssertEqual(plan.inlineMaxBytes, 1024)
+        plan.releaseMemory()
     }
 
     func testMemoryBudgetMatchesTheBaseCapWorstCase() {

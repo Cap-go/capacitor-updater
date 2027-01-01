@@ -86,12 +86,13 @@ final class DownloadMetricsDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 extension CapgoUpdater {
-    /// ALPN name of the last transaction that hit the network ("h3", "h2", "http/1.1"), nil when none did.
+    /// Prefer any serial hop over the final negotiated protocol. Ignore cache-only transactions.
     static func networkProtocol(of metrics: URLSessionTaskMetrics) -> String? {
         return networkProtocol(of: metrics.transactionMetrics.map { $0.networkProtocolName })
     }
 
     static func networkProtocol(of names: [String?]) -> String? {
-        return names.last(where: { !($0 ?? "").isEmpty }) ?? nil
+        let protocols = names.compactMap { $0 }.filter { !$0.isEmpty }
+        return protocols.first { !ManifestConcurrencyPolicy.isMultiplexed($0) } ?? protocols.last
     }
 }

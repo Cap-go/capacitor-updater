@@ -446,11 +446,13 @@ import UIKit
 
     /// Tracks active URLSessionTasks for a manifest download so sibling tasks are cancelled on error.
     final class ActiveDownloadTaskTracker {
+        let runID = UUID().uuidString
         private let lock = NSLock()
         private var tasks: [ObjectIdentifier: URLSessionTask] = [:]
         private var cancelled = false
 
         func register(_ task: URLSessionTask) {
+            task.taskDescription = runID
             lock.lock()
             let alreadyCancelled = cancelled
             if !alreadyCancelled {
@@ -598,7 +600,7 @@ import UIKit
             }
             let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
             let negotiated = Self.networkProtocol(of: metrics)
-            self?.manifestConcurrency.observe(protocolName: negotiated)
+            self?.manifestConcurrency.observe(protocolName: negotiated, runID: task.taskDescription)
             self?.logger?.debug(
                 "Download protocol \(negotiated ?? "unknown") (HTTP \(status)) \(url.host ?? "")\(url.path)"
             )
@@ -1015,7 +1017,7 @@ import UIKit
 
     final class StreamingTransferPlan {
         let directFileURL: URL
-        let inlineMaxBytes: Int
+        private(set) var inlineMaxBytes: Int
         let hashWireBytes: Bool
         var inlineData: Data?
         var wroteDirectFile = false
@@ -1047,6 +1049,8 @@ import UIKit
             guard budget.tryReserve(bytes) else { return false }
             reservationLock.lock()
             reservedBytes += bytes
+            // URLSession can deliver more decoded bytes than Content-Length. Spill before exceeding the reservation.
+            inlineMaxBytes = min(inlineMaxBytes, reservedBytes)
             reservationLock.unlock()
             return true
         }
@@ -1143,7 +1147,8 @@ import UIKit
                 var canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
                 if plan.memoryBudget != nil {
                     let fullBuffer = CapgoUpdater.manifestTransferBufferBytes
-                    let cost = canInline && expected >= 0 ? max(1, Int(expected)) : fullBuffer
+                    let encoding = http?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
+                    let cost = canInline && expected >= 0 && encoding == "identity" ? max(1, Int(expected)) : fullBuffer
                     if !plan.reserveMemory(cost) {
                         // Budget spent: stream this body to disk through small blocks instead of holding it.
                         canInline = false
@@ -4580,9 +4585,9 @@ import UIKit
         }
 
         // Execute all operations concurrently and wait for completion
-        manifestConcurrency.beginRun()
+        manifestConcurrency.beginRun(taskTracker.runID)
         manifestDownloadQueue.addOperations(operations, waitUntilFinished: true)
-        manifestConcurrency.endRun()
+        manifestConcurrency.endRun(taskTracker.runID)
 
         if hasError.value {
             let resolvedError = downloadError ?? NSError(

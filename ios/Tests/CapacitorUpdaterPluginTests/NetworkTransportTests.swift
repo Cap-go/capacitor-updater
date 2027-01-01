@@ -1843,7 +1843,9 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertTrue(CapgoUpdater().http3Enabled)
     }
 
-    func testNetworkProtocolUsesLastTransactionThatHitTheNetwork() {
+    func testNetworkProtocolPrefersSerialRedirectHops() {
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["http/1.1", "h2"]), "http/1.1")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", "http/1.0", "h2"]), "http/1.0")
         XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h2", "h3"]), "h3")
         // A redirect hop over h3 followed by a local-cache transaction with no protocol keeps "h3".
         XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", nil]), "h3")

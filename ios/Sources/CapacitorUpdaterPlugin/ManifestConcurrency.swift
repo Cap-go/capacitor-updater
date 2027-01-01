@@ -22,7 +22,7 @@ final class ManifestConcurrencyPolicy {
     /// Runs one operation per manifest file. Only this policy changes its width.
     let queue: OperationQueue
     private let lock = NSLock()
-    private var activeRuns = 0
+    private var activeRuns = Set<String>()
     private var multiplexedResponses = 0
     private var serialSeen = false
     private var currentLimit: Int
@@ -50,32 +50,32 @@ final class ManifestConcurrencyPolicy {
         return name == "h2" || name.hasPrefix("h3") || name.hasPrefix("quic")
     }
 
-    func beginRun() {
+    func beginRun(_ id: String) {
         lock.lock()
         defer { lock.unlock() }
-        activeRuns += 1
-        if activeRuns == 1 {
+        activeRuns.insert(id)
+        if activeRuns.count == 1 {
             multiplexedResponses = 0
             serialSeen = false
             setLimit(baseLimit)
         }
     }
 
-    func endRun() {
+    func endRun(_ id: String) {
         lock.lock()
         defer { lock.unlock() }
-        activeRuns = max(0, activeRuns - 1)
-        if activeRuns == 0 {
+        activeRuns.remove(id)
+        if activeRuns.isEmpty {
             setLimit(baseLimit)
         }
     }
 
     /// `protocolName` is nil when the task never reached the network; that says nothing about the host.
-    func observe(protocolName: String?) {
+    func observe(protocolName: String?, runID: String?) {
         guard let protocolName, !protocolName.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
-        guard activeRuns > 0, !serialSeen else { return }
+        guard let runID, activeRuns.contains(runID), !serialSeen else { return }
         if !Self.isMultiplexed(protocolName) {
             serialSeen = true
             setLimit(baseLimit)
