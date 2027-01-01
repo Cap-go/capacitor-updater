@@ -89,6 +89,42 @@ final class AsyncBundleDeletionTests: XCTestCase {
         }
     }
 
+    private final class BackgroundTaskProbe {
+        let lock = NSLock()
+        var beginCount = 0
+        var endedTaskIds: [Int] = []
+        var expirationHandler: (() -> Void)?
+        private let fixedTaskId: Int?
+
+        init(fixedTaskId: Int? = nil) {
+            self.fixedTaskId = fixedTaskId
+        }
+
+        func install() {
+            CapgoUpdater.asyncDeleteBackgroundTaskBegin = { [weak self] _, onExpire in
+                guard let self else { return .invalid }
+                self.lock.lock()
+                self.beginCount += 1
+                let assigned = self.fixedTaskId ?? self.beginCount
+                self.expirationHandler = onExpire
+                self.lock.unlock()
+                return UIBackgroundTaskIdentifier(rawValue: assigned)
+            }
+            CapgoUpdater.asyncDeleteBackgroundTaskEnd = { [weak self] taskID in
+                guard let self else { return }
+                self.lock.lock()
+                self.endedTaskIds.append(taskID.rawValue)
+                self.lock.unlock()
+            }
+        }
+
+        func snapshot() -> (begins: Int, ends: [Int], expire: (() -> Void)?) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (beginCount, endedTaskIds, expirationHandler)
+        }
+    }
+
     func testDeleteReturnsImmediatelyAfterRenameWhileBackgroundUnlinks() throws {
         let updater = makeUpdater()
         defer { updater.shutdown() }
@@ -322,21 +358,8 @@ extension AsyncBundleDeletionTests {
         let updater = makeUpdater()
         defer { updater.shutdown() }
 
-        let lock = NSLock()
-        var beginCount = 0
-        var endedTaskIds: [Int] = []
-        CapgoUpdater.asyncDeleteBackgroundTaskBegin = { _, _ in
-            lock.lock()
-            beginCount += 1
-            let assigned = beginCount
-            lock.unlock()
-            return UIBackgroundTaskIdentifier(rawValue: assigned)
-        }
-        CapgoUpdater.asyncDeleteBackgroundTaskEnd = { taskID in
-            lock.lock()
-            endedTaskIds.append(taskID.rawValue)
-            lock.unlock()
-        }
+        let probe = BackgroundTaskProbe()
+        probe.install()
 
         let id1 = uniqueBundleId()
         let id2 = uniqueBundleId()
@@ -351,40 +374,21 @@ extension AsyncBundleDeletionTests {
         XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
         XCTAssertTrue(updater.delete(id: id2))
 
-        lock.lock()
-        let beginsDuringBatch = beginCount
-        let endsDuringBatch = endedTaskIds
-        lock.unlock()
-        XCTAssertEqual(beginsDuringBatch, 1)
-        XCTAssertTrue(endsDuringBatch.isEmpty)
+        let duringBatch = probe.snapshot()
+        XCTAssertEqual(duringBatch.begins, 1)
+        XCTAssertTrue(duringBatch.ends.isEmpty)
 
         gate.release(times: 2)
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
-
-        lock.lock()
-        let endsAfterDrain = endedTaskIds
-        lock.unlock()
-        XCTAssertEqual(endsAfterDrain, [1])
+        XCTAssertEqual(probe.snapshot().ends, [1])
     }
 
     func testBackgroundTaskAssertionHandlesExpirationWithoutDoubleEnd() throws {
         let updater = makeUpdater()
         defer { updater.shutdown() }
 
-        let lock = NSLock()
-        var endedTaskIds: [Int] = []
-        var expirationHandler: (() -> Void)?
-        CapgoUpdater.asyncDeleteBackgroundTaskBegin = { _, onExpire in
-            lock.lock()
-            expirationHandler = onExpire
-            lock.unlock()
-            return UIBackgroundTaskIdentifier(rawValue: 7)
-        }
-        CapgoUpdater.asyncDeleteBackgroundTaskEnd = { taskID in
-            lock.lock()
-            endedTaskIds.append(taskID.rawValue)
-            lock.unlock()
-        }
+        let probe = BackgroundTaskProbe(fixedTaskId: 7)
+        probe.install()
 
         let id = uniqueBundleId()
         _ = try createBundle(updater, id: id, fileCount: 5)
@@ -395,47 +399,22 @@ extension AsyncBundleDeletionTests {
         XCTAssertTrue(updater.delete(id: id))
         XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
 
-        lock.lock()
-        let expire = expirationHandler
-        lock.unlock()
-        try XCTUnwrap(expire)()
+        try XCTUnwrap(probe.snapshot().expire)()
 
         // The expiration callback itself must end the assertion while the unlink is still blocked.
-        lock.lock()
-        let endsAfterExpiration = endedTaskIds
-        lock.unlock()
-        XCTAssertEqual(endsAfterExpiration, [7])
+        XCTAssertEqual(probe.snapshot().ends, [7])
 
         gate.release()
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
-
-        lock.lock()
-        let finalEnds = endedTaskIds
-        lock.unlock()
-        XCTAssertEqual(finalEnds, [7])
+        XCTAssertEqual(probe.snapshot().ends, [7])
     }
 
     func testForegroundReturnReacquiresAssertionWhilePendingUnlinkRemainsBlocked() throws {
         let updater = makeUpdater()
         defer { updater.shutdown() }
 
-        let lock = NSLock()
-        var beginCount = 0
-        var endedTaskIds: [Int] = []
-        var expirationHandler: (() -> Void)?
-        CapgoUpdater.asyncDeleteBackgroundTaskBegin = { _, onExpire in
-            lock.lock()
-            beginCount += 1
-            let assigned = beginCount
-            expirationHandler = onExpire
-            lock.unlock()
-            return UIBackgroundTaskIdentifier(rawValue: assigned)
-        }
-        CapgoUpdater.asyncDeleteBackgroundTaskEnd = { taskID in
-            lock.lock()
-            endedTaskIds.append(taskID.rawValue)
-            lock.unlock()
-        }
+        let probe = BackgroundTaskProbe()
+        probe.install()
 
         let id1 = uniqueBundleId()
         let id2 = uniqueBundleId()
@@ -448,27 +427,18 @@ extension AsyncBundleDeletionTests {
         XCTAssertTrue(updater.delete(id: id1))
         XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
 
-        lock.lock()
-        let expire = expirationHandler
-        lock.unlock()
-        try XCTUnwrap(expire)()
+        try XCTUnwrap(probe.snapshot().expire)()
 
         CapgoUpdater.reacquireAsyncDeleteBackgroundTaskForPendingWork()
         XCTAssertTrue(updater.delete(id: id2))
 
-        lock.lock()
-        let beginsAfterForeground = beginCount
-        let endsAfterForeground = endedTaskIds
-        lock.unlock()
-        XCTAssertEqual(beginsAfterForeground, 2)
-        XCTAssertEqual(endsAfterForeground, [1])
+        let afterForeground = probe.snapshot()
+        XCTAssertEqual(afterForeground.begins, 2)
+        XCTAssertEqual(afterForeground.ends, [1])
 
         gate.release(times: 2)
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
-        lock.lock()
-        let finalEnds = endedTaskIds
-        lock.unlock()
-        XCTAssertEqual(finalEnds, [1, 2])
+        XCTAssertEqual(probe.snapshot().ends, [1, 2])
     }
 
     func testMissingFileErrorClassificationHandlesCocoaAndPosixEnoent() {
