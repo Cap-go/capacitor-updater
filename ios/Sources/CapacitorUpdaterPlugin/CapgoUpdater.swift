@@ -1867,6 +1867,37 @@ import UIKit
         Int64(max(fileCount * 100 * 1024, 50 * 1024 * 1024))
     }
 
+    /// Longest time spent looking for local files. Files not checked by then count as downloads.
+    static let missingFilesCountLimit: TimeInterval = 5
+
+    /// `manifestDiskEstimate` for the files that must be downloaded, plus the size of the builtin files, which are
+    /// copied (their names are in `copied`). Cached and installed files are hard links. Reads local files: call it off
+    /// the main thread, without a lock.
+    func missingFilesDiskEstimate(
+        manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval = missingFilesCountLimit
+    ) -> (missing: Int, bytes: Int64, copied: Set<String>) {
+        let deadline = ProcessInfo.processInfo.systemUptime + limit
+        let currentBundle = currentBundleRoot()
+        let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
+        var missing = 0
+        var copiedBytes: Int64 = 0
+        var copied: Set<String> = []
+        for (index, entry) in manifest.enumerated() {
+            autoreleasepool {
+                guard ProcessInfo.processInfo.systemUptime < deadline,
+                      isManifestEntryAvailableLocally(entry: entry, fileHash: resolvedHashes[index], currentBundle: currentBundle, onBuiltinMatch: {
+                        copiedBytes += Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                        if let fileName = entry.file_name { copied.insert(fileName) }
+                      }) else {
+                    missing += 1
+                    return
+                }
+            }
+        }
+        logger.info("Low disk space: \(missing) of \(manifest.count) files need a download")
+        return (missing, Self.manifestDiskEstimate(fileCount: missing) + copiedBytes, copied)
+    }
+
     internal func availableDiskSpaceBytes(for path: String) throws -> Int64? {
         let attributes = try FileManager.default.attributesOfFileSystem(forPath: path)
         return attributes[.systemFreeSize] as? Int64
@@ -3875,7 +3906,9 @@ import UIKit
         return installed
     }
 
-    private func isManifestEntryAvailableLocally(entry: ManifestEntry, fileHash: String?, currentBundle: URL?) -> Bool {
+    private func isManifestEntryAvailableLocally(
+        entry: ManifestEntry, fileHash: String?, currentBundle: URL?, onBuiltinMatch: ((URL) -> Void)? = nil
+    ) -> Bool {
         guard let fileName = entry.file_name,
               let fileHash, !fileHash.isEmpty else {
             return false
@@ -3907,6 +3940,7 @@ import UIKit
         }
 
         if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
+            onBuiltinMatch?(builtinFilePath)
             return true
         }
 
@@ -4091,6 +4125,38 @@ import UIKit
             )
         }
         let errorLock = NSLock()
+        // Downloads the low-space check admitted; nil when there is nothing to enforce.
+        var countedDownloads: Int?
+        // Builtin files the low-space check counted as copies.
+        var countedCopies: Set<String> = []
+        // Set when the low-space recount refused, whichever worker error was recorded first.
+        var refusedForSpace = false
+        let countedDownloadsLock = NSLock()
+        /// Local files can disappear after they were counted, and a builtin file found in the cache when counted can
+        /// become a copy. The first extra download or uncounted copy counts again, once, while the others wait.
+        func admitDownload(builtinCopy fileName: String? = nil) throws {
+            countedDownloadsLock.lock()
+            defer { countedDownloadsLock.unlock() }
+            guard let left = countedDownloads else { return }
+            guard left >= 0 else {
+                refusedForSpace = true
+                throw CustomError.insufficientDiskSpace
+            }
+            if let fileName {
+                guard !countedCopies.contains(fileName) else { return }
+                countedDownloads = -1
+            } else {
+                countedDownloads = left - 1
+                guard left == 0 else { return }
+            }
+            do {
+                try checkDiskSpace(estimatedSize: missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey).bytes)
+            } catch CustomError.insufficientDiskSpace {
+                refusedForSpace = true
+                throw CustomError.insufficientDiskSpace
+            }
+            countedDownloads = nil
+        }
 
         func recordInvalidEntry(_ error: Error, _ fileName: String?) {
             failedFiles += 1
@@ -4131,7 +4197,17 @@ import UIKit
             destFolder = try self.getBundleDirectory(id: id)
 
             // Check disk space before starting manifest download (estimate 100KB per file, minimum 50MB)
-            try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
+            do {
+                try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
+            } catch CustomError.insufficientDiskSpace {
+                // Every file was counted as a download. Refuse only if the files this device really lacks do not fit.
+                // Below the fixed minimum counting cannot help: refuse without reading any file.
+                try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: 0))
+                let estimate = missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey)
+                try checkDiskSpace(estimatedSize: estimate.bytes)
+                countedDownloads = estimate.missing
+                countedCopies = estimate.copied
+            }
 
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
             Self.cleanupOldManifestPartials(in: cacheFolder)
@@ -4340,7 +4416,18 @@ import UIKit
 
         // Every entry is valid and the destination is prepared: admit the transfer (an automatic retry is charged
         // here), right before the first file operation. A refusal leaves no record behind and starts no operation.
+        let retryChargeReceipt = RetryChargeReceipt()
         do {
+            // A nested download in the hook must not erase the receipt of an enclosing one.
+            let previousReceipt = Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey]
+            Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] = retryChargeReceipt
+            defer {
+                if let previousReceipt {
+                    Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] = previousReceipt
+                } else {
+                    Thread.current.threadDictionary.removeObject(forKey: Self.retryChargeReceiptThreadKey)
+                }
+            }
             try beforeTransfer?()
         } catch {
             self.saveBundleInfo(id: id, bundle: nil)
@@ -4380,6 +4467,7 @@ import UIKit
                     }
                     // Try builtin
                     else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
+                        try admitDownload(builtinCopy: task.fileName)
                         try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
                         self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
                     }
@@ -4396,6 +4484,7 @@ import UIKit
                     }
                     // Download
                     else {
+                        try admitDownload()
                         try self.downloadManifestFile(
                             task, version: version, bundleId: id, decryptionSession: decryptionSession, retries: retries
                         )
@@ -4455,6 +4544,22 @@ import UIKit
             let checksumFailure = hasChecksumError.value
                 || (resolvedError as NSError).domain == "ChecksumError"
                 || decryptFailed
+            countedDownloadsLock.lock()
+            var spaceRefused = refusedForSpace
+            countedDownloadsLock.unlock()
+            if case CustomError.insufficientDiskSpace = resolvedError {
+                spaceRefused = true
+            }
+            if !checksumFailure, spaceRefused {
+                // Same outcome as a refusal before the transfer: no record, no partial bundle, no retry charged.
+                if let chargedVersion = retryChargeReceipt.chargedVersion {
+                    self.refundIncompleteDownloadRetry(version: chargedVersion)
+                    self.reserveIncompleteDownloadRetry(version: chargedVersion)
+                }
+                self.removeManifestPartials(ownedBy: id)
+                self.removeDeferredDownloadingRecord(id: id)
+                throw CustomError.insufficientDiskSpace
+            }
             if checksumFailure {
                 self.markIntegrityBlockedVersion(version: version)
             } else {
@@ -6564,14 +6669,29 @@ import UIKit
         UserDefaults.standard.synchronize()
     }
 
-    func resetIncompleteDownloadRetryCount(version: String) {
+    private func clearIncompleteDownloadRetryKeys(version: String) -> Bool {
         guard !version.isEmpty else {
-            return
+            return false
         }
-        UserDefaults.standard.removeObject(forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
-        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
-        UserDefaults.standard.removeObject(forKey: self.integrityBlockedVersionKey(version: version))
-        UserDefaults.standard.synchronize()
+        let defaults = UserDefaults.standard
+        let scoped = self.retryScopedVersion(version)
+        let keys = [
+            incompleteRetryCountPrefix + scoped,
+            incompleteRetryReservationPrefix + scoped,
+            self.integrityBlockedVersionKey(version: version)
+        ]
+        var dirty = false
+        for key in keys where defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
+            dirty = true
+        }
+        return dirty
+    }
+
+    func resetIncompleteDownloadRetryCount(version: String) {
+        if self.clearIncompleteDownloadRetryKeys(version: version) {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     /// Persist that the next download of `version` replaces a failed or interrupted attempt, before the old
@@ -6767,12 +6887,23 @@ import UIKit
         !bundleId.isEmpty && UserDefaults.standard.bool(forKey: interruptedDownloadBundlePrefix + bundleId)
     }
 
-    func clearInterruptedDownloadBundle(bundleId: String) {
+    private func clearInterruptedDownloadBundleKey(bundleId: String) -> Bool {
         guard !bundleId.isEmpty else {
-            return
+            return false
         }
-        UserDefaults.standard.removeObject(forKey: interruptedDownloadBundlePrefix + bundleId)
-        UserDefaults.standard.synchronize()
+        let key = interruptedDownloadBundlePrefix + bundleId
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: key) != nil else {
+            return false
+        }
+        defaults.removeObject(forKey: key)
+        return true
+    }
+
+    func clearInterruptedDownloadBundle(bundleId: String) {
+        if self.clearInterruptedDownloadBundleKey(bundleId: bundleId) {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     static func shouldRetryDownloadForExistingBundle(
@@ -7060,14 +7191,37 @@ import UIKit
         self.finalizeResetTransition(previousBundleName: currentBundleName, isInternal: isInternal)
     }
 
+    /// Flushes `UserDefaults` for `setSuccess`; overridable so tests can count and order flushes.
+    func synchronizeDefaults() {
+        UserDefaults.standard.synchronize()
+    }
+
     public func setSuccess(bundle: BundleInfo, autoDeletePrevious: Bool) {
-        self.setBundleStatus(id: bundle.getId(), status: BundleStatus.SUCCESS)
-        let versionName = bundle.getVersionName()
-        if !versionName.isEmpty {
-            self.resetIncompleteDownloadRetryCount(version: versionName)
-        }
-        self.clearInterruptedDownloadBundle(bundleId: bundle.getId())
+        let bundleId = bundle.getId()
         let fallback: BundleInfo = self.getFallbackBundle()
+        var defaultsDirty = false
+        if bundleId != BundleInfo.ID_BUILTIN && bundleId != BundleInfo.VERSION_UNKNOWN {
+            let hasStoredInfo = UserDefaults.standard.data(forKey: "\(bundleId)\(self.INFO_SUFFIX)") != nil
+            let alreadyPersistedSuccess = hasStoredInfo &&
+                fallback.getId() == bundleId &&
+                fallback.getStatus() == BundleStatus.SUCCESS.storedValue
+            if !alreadyPersistedSuccess {
+                let info = self.getBundleInfo(id: bundleId)
+                if !hasStoredInfo || info.getId() != bundleId || info.getStatus() != BundleStatus.SUCCESS.storedValue {
+                    logger.info("Setting status for bundle [\(bundleId)] to \(BundleStatus.SUCCESS)")
+                    if self.saveBundleInfo(id: bundleId, bundle: info.setStatus(status: BundleStatus.SUCCESS.storedValue)) {
+                        defaultsDirty = true
+                    }
+                }
+            }
+        }
+        let versionName = bundle.getVersionName()
+        if !versionName.isEmpty && self.clearIncompleteDownloadRetryKeys(version: versionName) {
+            defaultsDirty = true
+        }
+        if self.clearInterruptedDownloadBundleKey(bundleId: bundleId) {
+            defaultsDirty = true
+        }
         #if CAPGO_UPDATER_PREVIEW
         let previewFallback = self.getPreviewFallbackBundle()
         let fallbackIsPreviewFallback = previewFallback?.getId() == fallback.getId()
@@ -7084,7 +7238,7 @@ import UIKit
             !(nextBundle?.isDeleting() ?? true)
         let shouldDeletePrevious = autoDeletePrevious &&
             !fallback.isBuiltin() &&
-            previousFallbackId != bundle.getId() &&
+            previousFallbackId != bundleId &&
             !fallbackIsPreviewFallback &&
             !previousIsNext
         if shouldDeletePrevious {
@@ -7094,9 +7248,14 @@ import UIKit
                 self.logger.debug("Bundle ID: \(previousFallbackId)")
                 self.pendingDeletes.insert(previousFallbackId)
             }
-            UserDefaults.standard.synchronize()
+            self.synchronizeDefaults()
         }
-        self.setFallbackBundle(fallback: bundle)
+        if self.updateFallbackBundleKey(fallback: bundle) {
+            defaultsDirty = true
+        }
+        if defaultsDirty {
+            self.synchronizeDefaults()
+        }
         if shouldDeletePrevious {
             DispatchQueue.global(qos: .utility).async {
                 let res = self.delete(id: previousFallbackId)
@@ -8072,9 +8231,20 @@ import UIKit
         return self.getBundleInfo(id: id)
     }
 
+    private func updateFallbackBundleKey(fallback: BundleInfo?) -> Bool {
+        let targetId = fallback == nil ? BundleInfo.ID_BUILTIN : fallback!.getId()
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: self.FALLBACK_VERSION) == targetId {
+            return false
+        }
+        defaults.set(targetId, forKey: self.FALLBACK_VERSION)
+        return true
+    }
+
     private func setFallbackBundle(fallback: BundleInfo?) {
-        UserDefaults.standard.set(fallback == nil ? BundleInfo.ID_BUILTIN : fallback!.getId(), forKey: self.FALLBACK_VERSION)
-        UserDefaults.standard.synchronize()
+        if self.updateFallbackBundleKey(fallback: fallback) {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     public func getNextBundle() -> BundleInfo? {
