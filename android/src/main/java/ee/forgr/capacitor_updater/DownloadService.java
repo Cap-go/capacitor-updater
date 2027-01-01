@@ -155,6 +155,16 @@ public class DownloadService extends Worker {
         return logger;
     }
 
+    private static void debugManifestFile(String prefix, String value) {
+        final Logger log = logger;
+        if (log == null) return;
+        final Logger.LogLevel level = log.level;
+        // Custom loggers can override debug() independently of the built-in level filter.
+        if (level == null || level == Logger.LogLevel.debug || log.getClass() != Logger.class) {
+            log.debug(prefix + value);
+        }
+    }
+
     public static void setLogger(Logger loggerInstance) {
         synchronized (LOGGER_LOCK) {
             logger = loggerInstance;
@@ -2038,22 +2048,22 @@ public class DownloadService extends Worker {
                         }
                         try {
                             if (isVerifiedManifestTarget(task.targetFile, task.finalFileHash, shouldStop)) {
-                                if (logger != null) logger.debug("already staged " + task.fileName);
+                                debugManifestFile("already staged ", task.fileName);
                             } else if (
                                 tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop) ||
                                 (!shouldStopTransfer(shouldStop) &&
                                     task.legacyCacheFile != null &&
                                     tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop))
                             ) {
-                                if (logger != null) logger.debug("already cached " + task.fileName);
+                                debugManifestFile("already cached ", task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash, shouldStop)) {
-                                if (logger != null) logger.debug("using builtin asset " + task.fileName);
+                                debugManifestFile("using builtin asset ", task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
-                                if (logger != null) logger.debug("using builtin file " + task.fileName);
+                                debugManifestFile("using builtin file ", task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else if (
@@ -2066,7 +2076,7 @@ public class DownloadService extends Worker {
                                     shouldStop
                                 )
                             ) {
-                                if (logger != null) logger.debug("using current bundle file " + task.fileName);
+                                debugManifestFile("using current bundle file ", task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else {
@@ -3384,7 +3394,7 @@ public class DownloadService extends Worker {
         boolean allowEngine,
         boolean[] engineBodyFailed
     ) throws Exception {
-        if (logger != null) logger.debug("downloadAndVerify " + downloadUrl);
+        debugManifestFile("downloadAndVerify ", downloadUrl);
 
         File finalTargetFile = targetFile;
         File cacheFolder = new File(getApplicationContext().getCacheDir(), "capgo_downloads");

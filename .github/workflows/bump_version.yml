@@ -75,10 +75,10 @@ jobs:
           git commit --m "docs: update doc" || true
       - name: Create version bump main
         if: github.ref == 'refs/heads/main'
-        run: bunx capacitor-plugin-standard-version@2.0.19 --skip.changelog
+        run: bunx @capgo/capacitor-plugin-standard-version@latest --skip.changelog
       - name: Create version bump development
         if: github.ref == 'refs/heads/development'
-        run: bunx capacitor-plugin-standard-version@2.0.19 --prerelease alpha --skip.changelog
+        run: bunx @capgo/capacitor-plugin-standard-version@latest --prerelease alpha --skip.changelog
       - name: Block a plugin major that does not follow Capacitor
         # Our plugin major always equals the @capacitor/core major. Never remove this step.
         run: |
