@@ -634,13 +634,33 @@ final class ManifestConcurrencyTests: XCTestCase {
         policy.endRun("current")
     }
 
-    func testDecodedBodySpillsAtItsReservation() {
-        let plan = CapgoUpdater.StreamingTransferPlan(directFileURL: FileManager.default.temporaryDirectory,
-                                                     inlineMaxBytes: 512 * 1024, hashWireBytes: true)
+    func testDecodedBodySpillsAtItsReservation() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("manifest-spill-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let plan = CapgoUpdater.StreamingTransferPlan(directFileURL: file, inlineMaxBytes: 512 * 1024, hashWireBytes: true)
         plan.memoryBudget = ManifestMemoryBudget(capacity: 512 * 1024)
-        XCTAssertTrue(plan.reserveMemory(1024))
+        defer { plan.releaseMemory() }
+        let delegate = CapgoUpdater.StreamingDataTransferDelegate(
+            plan: plan, outcome: CapgoUpdater.BlockingResult<CapgoUpdater.DownloadRequestResult>(),
+            resumedBytes: 0, onActivity: {}, onProgress: nil, onMetrics: nil
+        )
+        let url = try XCTUnwrap(URL(string: "https://cdn.example.test/file"))
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                    headerFields: ["Content-Length": "1024"]))
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: url)
+        delegate.urlSession(session, dataTask: task, didReceive: response) { XCTAssertEqual($0, .allow) }
         XCTAssertEqual(plan.inlineMaxBytes, 1024)
-        plan.releaseMemory()
+        let prefix = Data(repeating: 0x41, count: 1024)
+        let tail = Data(repeating: 0x42, count: 4096)
+        delegate.urlSession(session, dataTask: task, didReceive: prefix)
+        XCTAssertFalse(plan.startedWritingFile)
+        delegate.urlSession(session, dataTask: task, didReceive: tail)
+        delegate.urlSession(session, task: task, didCompleteWithError: nil)
+        XCTAssertTrue(plan.wroteDirectFile)
+        XCTAssertNil(plan.inlineData)
+        XCTAssertEqual(try Data(contentsOf: file), prefix + tail)
     }
 
     func testMemoryBudgetMatchesTheBaseCapWorstCase() {

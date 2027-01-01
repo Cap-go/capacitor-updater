@@ -3477,7 +3477,7 @@ public class DownloadService extends Worker {
             ) {
                 final boolean servedByEngine = Http3.servedByEngine(response);
                 int code = response.code();
-                if (concurrency != null) concurrency.observe(response.protocol());
+                if (concurrency != null) concurrency.observeResponse(response);
                 if (code == 416 && existing > 0) {
                     if (logger != null) logger.debug("Range not satisfiable, using existing partial " + partial.getName());
                     keepPartial = true;

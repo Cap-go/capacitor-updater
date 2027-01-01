@@ -9,6 +9,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.Protocol;
+import okhttp3.Request;
+import okhttp3.Response;
 import org.junit.Test;
 
 public class ManifestConcurrencyTest {
@@ -26,6 +28,29 @@ public class ManifestConcurrencyTest {
             assertEquals(256, policy.limit());
             assertEquals(256, policy.executor().getCorePoolSize());
             assertEquals(256, policy.executor().getMaximumPoolSize());
+        } finally {
+            policy.executor().shutdownNow();
+        }
+    }
+
+    @Test
+    public void serialRedirectBeforeMultiplexedStoragePinsTheBaseCap() {
+        ManifestConcurrency policy = new ManifestConcurrency(false, 5000);
+        try {
+            Request request = new Request.Builder().url("https://cdn.example.test/file").build();
+            Response redirect = new Response.Builder().request(request).protocol(Protocol.HTTP_2).code(302).message("Found").build();
+            Response storage = redirect.newBuilder().code(200).message("OK").priorResponse(redirect).build();
+            for (int i = 1; i < ManifestConcurrency.MULTIPLEXED_PROBE_RESPONSES; i++) policy.observeResponse(storage);
+            assertEquals(32, policy.limit());
+            policy.observeResponse(storage);
+            assertEquals(256, policy.limit());
+
+            Response origin = redirect.newBuilder().protocol(Protocol.HTTP_1_1).build();
+            Response middle = redirect.newBuilder().priorResponse(origin).build();
+            policy.observeResponse(storage.newBuilder().priorResponse(middle).build());
+            assertEquals(32, policy.limit());
+            for (int i = 0; i < ManifestConcurrency.MULTIPLEXED_PROBE_RESPONSES; i++) policy.observeResponse(storage);
+            assertEquals(32, policy.limit());
         } finally {
             policy.executor().shutdownNow();
         }

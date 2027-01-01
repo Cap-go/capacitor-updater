@@ -732,7 +732,7 @@ import UIKit
     /// through a low-QoS queue first is a priority inversion: a semaphore does not donate the blocked caller's
     /// priority, so under CPU pressure the hop could be starved for seconds after the bytes arrived and trip
     /// the request timeout even though the server already answered.
-    private final class BlockingResult<Value> {
+    final class BlockingResult<Value> {
         private let lock = NSLock()
         private let semaphore = DispatchSemaphore(value: 0)
         private var stored: Value?
@@ -1070,7 +1070,7 @@ import UIKit
         }
     }
 
-    private final class StreamingDataTransferDelegate: NSObject, URLSessionDataDelegate {
+    final class StreamingDataTransferDelegate: NSObject, URLSessionDataDelegate {
         private let plan: StreamingTransferPlan
         private let outcome: BlockingResult<DownloadRequestResult>
         private let onActivity: () -> Void

@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import okhttp3.Protocol;
+import okhttp3.Response;
 
 /**
  * Per-run concurrency for manifest file downloads.
@@ -93,6 +94,17 @@ final class ManifestConcurrency {
 
     synchronized int limit() {
         return limit;
+    }
+
+    // Count one probe per download, but let any serial redirect hop veto the ramp.
+    void observeResponse(Response response) {
+        for (Response hop = response; hop != null; hop = hop.priorResponse()) {
+            if (!isMultiplexed(hop.protocol())) {
+                observe(hop.protocol());
+                return;
+            }
+        }
+        observe(response.protocol());
     }
 
     synchronized void observe(Protocol protocol) {
