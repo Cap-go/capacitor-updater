@@ -457,7 +457,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ManifestCacheCleanupTests
               -only-testing:CapacitorUpdaterPluginTests/PendingDeleteStoreTests
               -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
-          - shard: rest-c-d
+          - shard: rest-c
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/NativeContractTests
@@ -465,6 +465,9 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
               -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
               -only-testing:CapacitorUpdaterPluginTests/ZipAndManifestPreflightFastPathTests
+          - shard: rest-d
+            parallel_testing: '0'
+            select: >-
               -only-testing:CapacitorUpdaterPluginTests/SessionKeyRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/StatsRetryBackoffTests
               -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
