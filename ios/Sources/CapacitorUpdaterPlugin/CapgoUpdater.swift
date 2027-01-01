@@ -2715,7 +2715,7 @@ import UIKit
                             processedEntries += 1
                             if notify && totalEntries > 0 {
                                 let newPercent = self.calcTotalPercent(percent: Int(Double(processedEntries) / Double(totalEntries) * 100), min: 75, max: 81)
-                                if newPercent != unzipPercent {
+                                if newPercent > unzipPercent {
                                     unzipPercent = newPercent
                                     self.notifyDownload(id: id, percent: newPercent)
                                 }
@@ -2735,7 +2735,7 @@ import UIKit
                         processedEntries += 1
                         if notify && totalEntries > 0 {
                             let newPercent = self.calcTotalPercent(percent: Int(Double(processedEntries) / Double(totalEntries) * 100), min: 75, max: 81)
-                            if newPercent != unzipPercent {
+                            if newPercent > unzipPercent {
                                 unzipPercent = newPercent
                                 self.notifyDownload(id: id, percent: newPercent)
                             }
