@@ -1220,8 +1220,32 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         try self.persistDefaultChannelStateWithoutLock(channel: channel, file: file)
     }
 
+    func matchesDefaultChannelState(file: URL, data: Data) -> Bool {
+        // Only probe small channel files. Larger values still use the normal writer.
+        guard data.count <= 4096 else { return false }
+        let descriptor = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        defer { Darwin.close(descriptor) }
+
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1, info.st_size == data.count else { return false }
+
+        var bytes = Data(count: data.count + 1)
+        let count = bytes.withUnsafeMutableBytes { buffer in
+            Darwin.read(descriptor, buffer.baseAddress, buffer.count)
+        }
+        guard count == data.count, bytes.prefix(count) == data else { return false }
+
+        // A reused URL can cache resource values from a previous file.
+        let current = URL(fileURLWithPath: file.path, isDirectory: false)
+        return (try? current.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true
+    }
+
     func persistDefaultChannelStateWithoutLock(channel: String?, file: URL) throws {
         let data = channel.map { Data($0.utf8) } ?? Data()
+        if matchesDefaultChannelState(file: file, data: data) { return }
         try self.persistBackupExcludedFile(file: file, data: data, overwrite: true)
     }
 

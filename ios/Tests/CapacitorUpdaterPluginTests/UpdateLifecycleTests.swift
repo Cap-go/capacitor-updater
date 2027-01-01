@@ -1566,6 +1566,61 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.nextBundleValue?.getId(), queuedDuringReload.getId())
     }
 
+    func testChannelPersistenceSkipsOnlyIdenticalBackupExcludedBytes() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("state")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        func inode() throws -> UInt64 {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            return try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber).uint64Value
+        }
+
+        for channel: String? in ["beta", "prod", nil] {
+            try plugin.persistDefaultChannelState(channel: channel, file: file)
+            let expected = Data((channel ?? "").utf8)
+            XCTAssertEqual(try Data(contentsOf: file), expected)
+            let original = try inode()
+            try plugin.persistDefaultChannelState(channel: channel, file: file)
+            XCTAssertEqual(try inode(), original)
+        }
+
+        try Data(repeating: 0xff, count: 4).write(to: file)
+        try plugin.persistDefaultChannelState(channel: "beta", file: file)
+        XCTAssertEqual(try Data(contentsOf: file), Data("beta".utf8))
+
+        var included = URL(fileURLWithPath: file.path)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = false
+        try included.setResourceValues(values)
+        XCTAssertFalse(plugin.matchesDefaultChannelState(file: file, data: Data("beta".utf8)))
+        try plugin.persistDefaultChannelState(channel: "beta", file: file)
+        let repaired = try URL(fileURLWithPath: file.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(repaired.isExcludedFromBackup, true)
+    }
+
+    func testChannelComparisonRejectsUnsafeOrOversizedFiles() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("state")
+        let link = directory.appendingPathComponent("link")
+        let data = Data("beta".utf8)
+        defer { try? manager.removeItem(at: directory) }
+
+        XCTAssertFalse(plugin.matchesDefaultChannelState(file: file, data: Data()))
+        try plugin.persistDefaultChannelState(channel: "beta", file: file)
+        XCTAssertFalse(plugin.matchesDefaultChannelState(file: directory, data: Data()))
+        try manager.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertFalse(plugin.matchesDefaultChannelState(file: link, data: data))
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        XCTAssertFalse(plugin.matchesDefaultChannelState(file: file, data: data))
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        let large = String(repeating: "a", count: 4097)
+        try plugin.persistDefaultChannelState(channel: large, file: file)
+        XCTAssertEqual(try Data(contentsOf: file), Data(large.utf8))
+        XCTAssertFalse(plugin.matchesDefaultChannelState(file: file, data: Data(large.utf8)))
+    }
+
     func testStaleChannelRollbackDoesNotOverwriteNewerCommittedChannel() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("UpdateLifecycleTests.\(UUID().uuidString)", isDirectory: true)
@@ -2141,11 +2196,13 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.simulateChannelCommit = true
         plugin.defaultChannelStateFileOverrideForTesting = stateFile
 
+        try plugin.persistDefaultChannelState(channel: "beta", file: stateFile)
+        let before = plugin.captureDefaultChannelStateSnapshot()
         let allDone = expectation(description: "all concurrent JS and shake-menu channel updates finish")
-        allDone.expectedFulfillmentCount = 40
+        allDone.expectedFulfillmentCount = 60
         let queue = DispatchQueue.global(qos: .userInitiated)
-        for index in 0..<20 {
-            let jsChannel = "gamma-\(index)"
+        for index in 0..<30 {
+            let jsChannel = index < 10 ? "beta" : "gamma-\(index)"
             let jsCall = try XCTUnwrap(CAPPluginCall(
                 callbackId: "js-channel-\(index)",
                 options: ["channel": jsChannel],
@@ -2159,7 +2216,7 @@ final class UpdateLifecycleTests: XCTestCase {
 
             queue.async {
                 let (result, persisted) = UIWindow.commitShakeMenuChannelSelection(
-                    name: "beta-\(index)",
+                    name: index < 10 ? "beta" : "beta-\(index)",
                     plugin: self.plugin
                 )
                 XCTAssertTrue(result.error.isEmpty)
@@ -2169,6 +2226,8 @@ final class UpdateLifecycleTests: XCTestCase {
         }
         wait(for: [allDone], timeout: 10.0)
 
+        XCTAssertEqual(plugin.defaultChannelStateGeneration, before.generation + 60)
+        XCTAssertFalse(plugin.restoreDefaultChannelStateSnapshot(before))
         let finalMemory = updater.defaultChannel
         let finalDefaults = UserDefaults.standard.string(forKey: defaultChannelKey)
         let finalState = plugin.defaultChannelState(file: stateFile).channel
