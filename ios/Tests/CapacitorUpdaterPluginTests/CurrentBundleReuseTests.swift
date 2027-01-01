@@ -30,6 +30,8 @@ final class CurrentBundleReuseTests: XCTestCase {
         var builtinFolder: URL?
         var estimateCount = 0
         var afterEstimate: () -> Void = {}
+        /// Replaces the count's time limit, for tests whose result must not depend on runner speed.
+        var countLimit: TimeInterval?
 
         override func builtinFolderURL() -> URL {
             builtinFolder ?? super.builtinFolderURL()
@@ -44,7 +46,7 @@ final class CurrentBundleReuseTests: XCTestCase {
         ) -> (missing: Int, bytes: Int64, copied: Set<String>) {
             estimateCount += 1
             defer { afterEstimate() }
-            return super.missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey, limit: limit)
+            return super.missingFilesDiskEstimate(manifest: manifest, sessionKey: sessionKey, limit: countLimit ?? limit)
         }
 
         deinit {
@@ -458,6 +460,8 @@ extension CurrentBundleReuseTests {
         defer { try? manager.removeItem(at: builtin) }
         updater.builtinFolder = builtin
         updater.freeSpace = lowSpace
+        // Hashing 600 files and 6 MiB can pass the 5 s limit on a busy runner: the builtin copy must be counted.
+        updater.countLimit = 120
         let large = String(repeating: "x", count: 6 * 1024 * 1024)
         try write(large, to: builtin.appendingPathComponent("large.js"))
         var manifest = try largeManifest(installed: true)
@@ -486,6 +490,7 @@ extension CurrentBundleReuseTests {
         defer { try? manager.removeItem(at: builtin) }
         updater.builtinFolder = builtin
         updater.freeSpace = lowSpace
+        updater.countLimit = 120
         let large = String(repeating: "x", count: 6 * 1024 * 1024)
         try write(large, to: builtin.appendingPathComponent("large.js"))
         let cached = cache.appendingPathComponent("\(hash(large))_large.js")
