@@ -2439,6 +2439,10 @@ import UIKit
         defer { Darwin.closedir(directory) }
         Darwin.rewinddir(directory)
         let wanted = fastCaseFolded(name)
+        // Foundation's case folding misses some pairs APFS folds (e.g. U+1C80 and U+0432), so keep a
+        // fallback that compares scalar case mappings; accept it only when it identifies one entry.
+        let wantedMapped = caseMappingFolded(name)
+        var mappedMatches: [String] = []
         while let entry = Darwin.readdir(directory) {
             let length = Int(entry.pointee.d_namlen)
             let entryName = withUnsafeBytes(of: &entry.pointee.d_name) {
@@ -2448,8 +2452,15 @@ import UIKit
             if fastCaseFolded(entryName) == wanted {
                 return entryName
             }
+            if mappedMatches.count < 2, caseMappingFolded(entryName) == wantedMapped {
+                mappedMatches.append(entryName)
+            }
         }
-        return nil
+        return mappedMatches.count == 1 ? mappedMatches[0] : nil
+    }
+
+    private static func caseMappingFolded(_ value: String) -> String {
+        value.decomposedStringWithCanonicalMapping.uppercased().lowercased()
     }
 
     /// Opens `name` as a directory under `descriptor`, falling back to the on-disk spelling after `ENOENT`.
