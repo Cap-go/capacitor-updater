@@ -7293,6 +7293,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             backgroundWork!.cancel()
             logger.info("Background Timer Task canceled, Activity resumed before timer completes")
         }
+        CapgoUpdater.reacquireAsyncDeleteBackgroundTaskForPendingWork()
         self.installQueuedBundleOnForegroundIfNeeded()
         if self._isAutoUpdateEnabled() {
             self.scheduleLaunchSplashscreenTimeoutIfNeeded()

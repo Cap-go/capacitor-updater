@@ -48,6 +48,7 @@ import UIKit
     internal static var asyncDeleteBackgroundTaskEnd: ((UIBackgroundTaskIdentifier) -> Void)?
     internal static var asyncDeleteRenameOverrideForTesting: ((URL, URL) -> Int32)?
     internal static var asyncDeleteBeforeUnlinkHookForTesting: ((URL) -> Void)?
+    internal static var asyncDeleteReserveHookForTesting: (() -> Void)?
     /// 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
     /// capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
     static let manifestMaxConcurrentFiles = 32
@@ -6587,6 +6588,20 @@ import UIKit
         }
     }
 
+    /// After a background assertion expires, pending unlinks can outlive the assertion. Foreground return must
+    /// acquire a replacement when work is still pending, even if the pending count never reached zero.
+    internal static func reacquireAsyncDeleteBackgroundTaskForPendingWork() {
+        asyncDeleteAssertionGate.lock()
+        defer { asyncDeleteAssertionGate.unlock() }
+        asyncDeleteLock.lock()
+        let pending = pendingAsyncDeleteCount > 0
+        let epoch = asyncDeleteActiveEpoch
+        asyncDeleteLock.unlock()
+        if pending {
+            beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: epoch)
+        }
+    }
+
     private static func endAsyncDeleteBackgroundTaskIfNeeded() {
         asyncDeleteBgTaskLock.lock()
         asyncDeleteBgTaskGeneration &+= 1
@@ -6601,6 +6616,7 @@ import UIKit
 
     /// Counts a pending async delete (and enters the drain group) before the rename that moves blocks into trash.
     private static func reserveAsyncDelete() {
+        asyncDeleteReserveHookForTesting?()
         asyncDeleteAssertionGate.lock()
         defer { asyncDeleteAssertionGate.unlock() }
         asyncDeleteLock.lock()

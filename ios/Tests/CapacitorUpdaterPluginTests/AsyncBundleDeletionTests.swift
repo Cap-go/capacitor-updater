@@ -11,6 +11,7 @@ final class AsyncBundleDeletionTests: XCTestCase {
     override func setUpWithError() throws {
         CapgoUpdater.asyncDeleteRenameOverrideForTesting = nil
         CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = nil
+        CapgoUpdater.asyncDeleteReserveHookForTesting = nil
         CapgoUpdater.asyncDeleteBackgroundTaskBegin = nil
         CapgoUpdater.asyncDeleteBackgroundTaskEnd = nil
         _ = CapgoUpdater.drainPendingBundleDeletions(timeout: 10)
@@ -22,6 +23,7 @@ final class AsyncBundleDeletionTests: XCTestCase {
     override func tearDownWithError() throws {
         CapgoUpdater.asyncDeleteRenameOverrideForTesting = nil
         CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = nil
+        CapgoUpdater.asyncDeleteReserveHookForTesting = nil
         CapgoUpdater.asyncDeleteBackgroundTaskBegin = nil
         CapgoUpdater.asyncDeleteBackgroundTaskEnd = nil
         _ = CapgoUpdater.drainPendingBundleDeletions(timeout: 10)
@@ -239,12 +241,16 @@ final class AsyncBundleDeletionTests: XCTestCase {
 extension AsyncBundleDeletionTests {
     private final class LowDiskCapgoUpdater: CapgoUpdater {
         let lock = NSLock()
+        let lowCapacityObserved = DispatchSemaphore(value: 0)
         var freed = false
 
         override func availableDiskSpaceBytes(for _: String) throws -> Int64? {
             lock.lock()
             let isFreed = freed
             lock.unlock()
+            if !isFreed {
+                lowCapacityObserved.signal()
+            }
             return isFreed ? 500 * 1024 * 1024 : 1 * 1024 * 1024
         }
     }
@@ -269,11 +275,22 @@ extension AsyncBundleDeletionTests {
         XCTAssertTrue(CapgoUpdater.hasPendingBundleDeletions())
         XCTAssertFalse(CapgoUpdater.drainPendingBundleDeletions(timeout: 0.02))
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.06) {
-            gate.release()
+        let checkFinished = DispatchSemaphore(value: 0)
+        var checkError: Error?
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try updater.checkDiskSpace(estimatedSize: 50 * 1024 * 1024)
+            } catch {
+                checkError = error
+            }
+            checkFinished.signal()
         }
-
-        XCTAssertNoThrow(try updater.checkDiskSpace(estimatedSize: 50 * 1024 * 1024))
+        XCTAssertEqual(updater.lowCapacityObserved.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(CapgoUpdater.hasPendingBundleDeletions())
+        XCTAssertEqual(checkFinished.wait(timeout: .now() + 0.05), .timedOut)
+        gate.release()
+        XCTAssertEqual(checkFinished.wait(timeout: .now() + 10), .success)
+        XCTAssertNil(checkError)
         XCTAssertFalse(CapgoUpdater.hasPendingBundleDeletions())
     }
 
@@ -398,6 +415,62 @@ extension AsyncBundleDeletionTests {
         XCTAssertEqual(finalEnds, [7])
     }
 
+    func testForegroundReturnReacquiresAssertionWhilePendingUnlinkRemainsBlocked() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+
+        let lock = NSLock()
+        var beginCount = 0
+        var endedTaskIds: [Int] = []
+        var expirationHandler: (() -> Void)?
+        CapgoUpdater.asyncDeleteBackgroundTaskBegin = { _, onExpire in
+            lock.lock()
+            beginCount += 1
+            let assigned = beginCount
+            expirationHandler = onExpire
+            lock.unlock()
+            return UIBackgroundTaskIdentifier(rawValue: assigned)
+        }
+        CapgoUpdater.asyncDeleteBackgroundTaskEnd = { taskID in
+            lock.lock()
+            endedTaskIds.append(taskID.rawValue)
+            lock.unlock()
+        }
+
+        let id1 = uniqueBundleId()
+        let id2 = uniqueBundleId()
+        _ = try createBundle(updater, id: id1, fileCount: 5)
+        _ = try createBundle(updater, id: id2, fileCount: 5)
+        let gate = UnlinkGate()
+        gate.install()
+        defer { gate.release(times: 2) }
+
+        XCTAssertTrue(updater.delete(id: id1))
+        XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
+
+        lock.lock()
+        let expire = expirationHandler
+        lock.unlock()
+        try XCTUnwrap(expire)()
+
+        CapgoUpdater.reacquireAsyncDeleteBackgroundTaskForPendingWork()
+        XCTAssertTrue(updater.delete(id: id2))
+
+        lock.lock()
+        let beginsAfterForeground = beginCount
+        let endsAfterForeground = endedTaskIds
+        lock.unlock()
+        XCTAssertEqual(beginsAfterForeground, 2)
+        XCTAssertEqual(endsAfterForeground, [1])
+
+        gate.release(times: 2)
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        lock.lock()
+        let finalEnds = endedTaskIds
+        lock.unlock()
+        XCTAssertEqual(finalEnds, [1, 2])
+    }
+
     func testMissingFileErrorClassificationHandlesCocoaAndPosixEnoent() {
         let cocoaNoSuchFile = NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError, userInfo: nil)
         let posixEnoent = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT), userInfo: nil)
@@ -515,8 +588,19 @@ extension AsyncBundleDeletionTests {
         let beginEntered = DispatchSemaphore(value: 0)
         let allowBegin = DispatchSemaphore(value: 0)
         let unlinkStarted = DispatchSemaphore(value: 0)
+        let secondReserved = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var beginCount = 0
+        var reserveCount = 0
+        CapgoUpdater.asyncDeleteReserveHookForTesting = {
+            lock.lock()
+            reserveCount += 1
+            let current = reserveCount
+            lock.unlock()
+            if current >= 2 {
+                secondReserved.signal()
+            }
+        }
         CapgoUpdater.asyncDeleteBackgroundTaskBegin = { _, _ in
             lock.lock()
             beginCount += 1
@@ -561,6 +645,7 @@ extension AsyncBundleDeletionTests {
             }
             done.leave()
         }
+        XCTAssertEqual(secondReserved.wait(timeout: .now() + 5), .success)
         // While the first assertion is still being acquired, no unlink worker may start.
         XCTAssertEqual(unlinkStarted.wait(timeout: .now() + 0.5), .timedOut)
         allowBegin.signal()

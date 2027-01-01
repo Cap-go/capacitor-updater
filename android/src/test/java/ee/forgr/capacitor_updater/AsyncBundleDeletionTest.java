@@ -552,15 +552,11 @@ public class AsyncBundleDeletionTest {
         final AtomicInteger usableChecks = new AtomicInteger(0);
         final File spyDocs = spy(docs);
         final CountDownLatch allowUnlink = new CountDownLatch(1);
+        final CountDownLatch firstSpaceRead = new CountDownLatch(1);
         doAnswer((inv) -> {
             if (usableChecks.incrementAndGet() == 1) {
-                // Release the blocked unlink only after the first (stale) reading, so timing cannot skip the drain.
-                new Thread(() -> {
-                    try {
-                        Thread.sleep(60L);
-                    } catch (InterruptedException ignored) {}
-                    allowUnlink.countDown();
-                }).start();
+                firstSpaceRead.countDown();
+                return 0L;
             }
             return freed.get() ? DownloadService.MIN_ZIP_FREE_BYTES * 8L : 0L;
         })
@@ -590,11 +586,22 @@ public class AsyncBundleDeletionTest {
 
             final File dummyZip = new File(docs, "dummy-zero.zip");
             Files.write(dummyZip.toPath(), new byte[] { 1, 2, 3, 4 });
+            final Thread releaser = new Thread(() -> {
+                try {
+                    firstSpaceRead.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                allowUnlink.countDown();
+            });
+            releaser.start();
             try {
                 updater.unzip("u-zero", dummyZip, "capgo_unzip_zero", 4096, () -> false);
             } catch (Exception ignored) {
                 // The dummy archive is invalid; only the drain/recheck ordering matters here.
             }
+            releaser.join(5_000L);
+            assertEquals(0L, firstSpaceRead.getCount());
             assertTrue("Zero usable bytes must wait for pending trash to be freed", freed.get());
             assertTrue("Free space must be re-checked after the drain", usableChecks.get() >= 2);
             assertFalse(CapgoUpdater.hasPendingBundleDeletions());
@@ -611,15 +618,11 @@ public class AsyncBundleDeletionTest {
         // Not "low" by the compressed-size heuristic (>= MIN_ZIP_FREE_BYTES), yet below the expanded size.
         final AtomicInteger reads = new AtomicInteger(0);
         final CountDownLatch allowUnlink = new CountDownLatch(1);
+        final CountDownLatch firstSpaceRead = new CountDownLatch(1);
         doAnswer((inv) -> {
             if (reads.incrementAndGet() == 1) {
-                // Release the blocked unlink only after the first (stale) reading has been taken.
-                new Thread(() -> {
-                    try {
-                        Thread.sleep(60L);
-                    } catch (InterruptedException ignored) {}
-                    allowUnlink.countDown();
-                }).start();
+                firstSpaceRead.countDown();
+                return DownloadService.MIN_ZIP_FREE_BYTES;
             }
             return freed.get() ? DownloadService.MIN_ZIP_FREE_BYTES * 3L : DownloadService.MIN_ZIP_FREE_BYTES;
         })
@@ -648,7 +651,18 @@ public class AsyncBundleDeletionTest {
         try {
             assertTrue(updater.delete(id, true, false));
             assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
+            final Thread releaser = new Thread(() -> {
+                try {
+                    firstSpaceRead.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                allowUnlink.countDown();
+            });
+            releaser.start();
             final File extracted = updater.unzip("u-retry", zip, "capgo_unzip_retry", 64 * 1024, () -> false);
+            releaser.join(5_000L);
+            assertEquals(0L, firstSpaceRead.getCount());
             assertTrue("The stale free-space cap must be retried after draining pending trash", freed.get());
             assertEquals(entries, new File(extracted, "dist").list().length);
             assertFalse(CapgoUpdater.hasPendingBundleDeletions());
