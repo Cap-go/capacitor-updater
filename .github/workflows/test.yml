@@ -443,6 +443,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/BundleInfoCacheTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
+              -only-testing:CapacitorUpdaterPluginTests/ManifestChecksumTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
               -only-testing:CapacitorUpdaterPluginTests/DeviceIdHelperFastPathTests
           - shard: rest-b

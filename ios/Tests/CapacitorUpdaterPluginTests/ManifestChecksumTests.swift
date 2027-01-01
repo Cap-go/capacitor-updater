@@ -2,6 +2,16 @@ import XCTest
 @testable import CapacitorUpdaterPlugin
 
 final class ManifestChecksumTests: XCTestCase {
+    func testUpdateResponseKeys() throws {
+        let data = Data(#"{"session_key":"session","manifest_checksum":"global","checksum":"zip"}"#.utf8)
+        let response = try JSONDecoder().decode(AppVersionDec.self, from: data)
+        XCTAssertEqual(response.sessionKey, "session")
+        XCTAssertEqual(response.manifestChecksum, "global")
+        XCTAssertEqual(response.checksum, "zip")
+        let legacy = try JSONDecoder().decode(AppVersionDec.self, from: Data("{}".utf8))
+        XCTAssertNil(legacy.manifestChecksum)
+    }
+
     func testCliVectorsAndLegacyPolicy() throws {
         let updater = CapgoUpdater()
         let entries = [

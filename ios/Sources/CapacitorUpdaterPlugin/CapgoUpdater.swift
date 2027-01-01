@@ -3134,7 +3134,7 @@ import UIKit
             if let message = value?.message {
                 latest.message = message
             }
-            if let sessionKey = value?.session_key {
+            if let sessionKey = value?.sessionKey {
                 latest.sessionKey = sessionKey
             }
             if let data = value?.data {
@@ -3210,14 +3210,14 @@ import UIKit
         }
 
         do {
-            try verifyManifest(responseValue.manifest, version: responseValue.version, checksum: responseValue.manifest_checksum)
+            try verifyManifest(responseValue.manifest, version: responseValue.version, checksum: responseValue.manifestChecksum)
         } catch {
             latest.message = "Manifest checksum verification failed"
             latest.error = "manifest_checksum_error"
             latest.kind = "failed"
             return latest
         }
-        latest.manifestChecksum = responseValue.manifest_checksum
+        latest.manifestChecksum = responseValue.manifestChecksum
         applyLatestResponse(responseValue)
 
         if latest.statusCode < 200 || latest.statusCode >= 300 {
