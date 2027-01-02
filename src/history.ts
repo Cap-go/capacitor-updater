@@ -1484,6 +1484,11 @@ if (isBrowser) {
         return false;
       }
       if (hasRestored) {
+        // After an unreadable rewind, preUrl is the rewind destination, not a user
+        // traversal. Let record() drain the buffer against the original cursor first.
+        if (unreadableRewindNavigations.length > 0) {
+          return false;
+        }
         const stored = readStored();
         if (!stored) {
           return false;
@@ -1625,6 +1630,11 @@ if (isBrowser) {
       const stored = readStored();
       if (!stored) {
         markCursorStale();
+        return;
+      }
+      if (unreadableRewindNavigations.length > 0) {
+        const updated = applyPopstateToStack(drainUnreadableNavigations(stored), normalized);
+        writeStored(updated.stack, updated.index);
         return;
       }
       if (stored.stack.length <= MAX_STACK_ENTRIES) {

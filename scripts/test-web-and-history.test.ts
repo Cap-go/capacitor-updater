@@ -857,7 +857,7 @@ describe('src/history.ts', () => {
     });
   });
 
-  const startRewindWithFailedPush = async () => {
+  const startRewindWithFailedNavigation = async (replace = false) => {
     const env = installMockBrowser({
       initialPath: '/b',
       readyState: 'complete',
@@ -873,12 +873,12 @@ describe('src/history.ts', () => {
       env.sessionStorage.getItem = get;
       throw new Error('SecurityError');
     };
-    env.history.pushState({}, '', '/d');
+    env.history[replace ? 'replaceState' : 'pushState']({}, '', '/d');
     return { env, get, listener };
   };
 
   it('keeps a newer readable navigation after a buffered unreadable one during a rewind', async () => {
-    const { env, get } = await startRewindWithFailedPush();
+    const { env, get } = await startRewindWithFailedNavigation();
     env.history.pushState({}, '', '/e');
     for (let i = 0; i < 6; i += 1) {
       await env.flushPendingGoPopstates();
@@ -918,7 +918,7 @@ describe('src/history.ts', () => {
   });
 
   it('keeps buffered navigations when the restore read also fails and applies them on recovery', async () => {
-    const { env, get } = await startRewindWithFailedPush();
+    const { env, get } = await startRewindWithFailedNavigation();
     env.sessionStorage.getItem = () => {
       throw new Error('SecurityError');
     };
@@ -933,8 +933,23 @@ describe('src/history.ts', () => {
     expect(after.stack.slice(-2)).toEqual(['/d', '/e']);
   });
 
+  it('applies a buffered replacement before the rewind destination can move the saved cursor', async () => {
+    const { env, get } = await startRewindWithFailedNavigation(true);
+    env.sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    await env.flushPendingGoPopstates();
+    env.sessionStorage.getItem = get;
+    env.history.pushState({}, '', '/e');
+
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/d', '/e'],
+      index: 3,
+    });
+  });
+
   it('drops buffered unreadable navigations when tracking is disabled', async () => {
-    const { env, get, listener } = await startRewindWithFailedPush();
+    const { env, get, listener } = await startRewindWithFailedNavigation();
     listener.getCallback()!({ enabled: false });
     for (let i = 0; i < 6; i += 1) {
       await env.flushPendingGoPopstates();
