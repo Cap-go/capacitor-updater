@@ -5680,6 +5680,46 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testBuiltinWatchdogRegistrationAcrossBundleTransitions() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(updater, new ArrayList<>());
+            final BundleInfo builtin = new BundleInfo(BundleInfo.ID_BUILTIN, "builtin", BundleStatus.SUCCESS, "", "");
+            final BundleInfo pending = new BundleInfo("bundleA001", "1.0", BundleStatus.PENDING, new Date(), "abc");
+            final Method register = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "checkAppReadyForPage",
+                long.class,
+                String.class,
+                int.class
+            );
+            register.setAccessible(true);
+            final Thread previous = mock(Thread.class);
+            setPrivateField(plugin, "appReadyCheck", previous);
+            setPrivateField(plugin, "readyGeneration", 7);
+            when(updater.getCurrentBundle()).thenReturn(builtin);
+
+            register.invoke(plugin, 5000L, builtin.getId(), 6);
+            register.invoke(plugin, 5000L, pending.getId(), 7);
+            verify(previous, never()).interrupt();
+            assertSame(previous, getPrivateField(plugin, "appReadyCheck"));
+
+            register.invoke(plugin, 5000L, builtin.getId(), 7);
+            verify(previous).interrupt();
+            register.invoke(plugin, 5000L, builtin.getId(), 7);
+            assertNull(getPrivateField(plugin, "appReadyCheck"));
+            assertTrue(plugin.readinessWatchdogs.isEmpty());
+
+            when(updater.getCurrentBundle()).thenReturn(pending);
+            setPrivateField(plugin, "readyGeneration", 8);
+            register.invoke(plugin, 5000L, pending.getId(), 8);
+            plugin.clearAppReadyCheckIfCurrent(previous);
+            assertNotNull(getPrivateField(plugin, "appReadyCheck"));
+            assertEquals(1, plugin.readinessWatchdogs.size());
+        }
+    }
+
+    @Test
     public void testWatchdogDoesNotRollBackABundleWhosePageNeverLoaded() throws Exception {
         assertWatchdogRollsBackOnlyALoadedBundle(false);
     }
