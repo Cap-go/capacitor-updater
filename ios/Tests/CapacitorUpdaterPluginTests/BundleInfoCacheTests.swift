@@ -164,7 +164,8 @@ final class BundleInfoCacheTests: XCTestCase {
     }
 
     func testRawListReusesDecodedCacheForUnchangedSnapshotRows() throws {
-        let id = makeId("rawlist")
+        let id = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10))
+        createdIds.append(id)
         let bundle = makeBundle(id: id, version: "3.1.4", status: .SUCCESS)
         XCTAssertTrue(updater.saveBundleInfo(id: id, bundle: bundle))
 

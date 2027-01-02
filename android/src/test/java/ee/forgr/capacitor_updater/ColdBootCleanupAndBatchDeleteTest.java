@@ -36,6 +36,7 @@ public class ColdBootCleanupAndBatchDeleteTest {
 
         final CapgoUpdater updater;
         final Map<String, Object> store = new ConcurrentHashMap<>();
+        final Map<String, Object> durable = new ConcurrentHashMap<>();
         final AtomicInteger getAllCalls = new AtomicInteger();
         final AtomicInteger commitCalls = new AtomicInteger();
         final AtomicBoolean failNextCommit = new AtomicBoolean(false);
@@ -47,6 +48,7 @@ public class ColdBootCleanupAndBatchDeleteTest {
             this.updater.CAP_SERVER_PATH = "server-path";
             this.updater.statsUrl = "";
             this.store.put("server-path", "public");
+            this.durable.put("server-path", "public");
 
             final SharedPreferences prefs = mock(SharedPreferences.class);
             final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
@@ -101,10 +103,7 @@ public class ColdBootCleanupAndBatchDeleteTest {
             });
             when(editor.commit()).thenAnswer((inv) -> {
                 this.commitCalls.incrementAndGet();
-                if (this.failNextCommit.getAndSet(false)) {
-                    pendingWrites.clear();
-                    return false;
-                }
+                // Mirror AOSP SharedPreferencesImpl: apply writes to memory before reporting disk commit result.
                 for (final Map.Entry<String, Object> e : pendingWrites.entrySet()) {
                     if (e.getValue() == removedSentinel) {
                         this.store.remove(e.getKey());
@@ -113,10 +112,15 @@ public class ColdBootCleanupAndBatchDeleteTest {
                     }
                 }
                 pendingWrites.clear();
+                if (this.failNextCommit.getAndSet(false)) {
+                    return false;
+                }
                 // Android SharedPreferences.commit() clears a pending interrupt and returns false.
                 if (this.swallowInterruptOnCommit.get() && Thread.interrupted()) {
                     return false;
                 }
+                this.durable.clear();
+                this.durable.putAll(this.store);
                 return true;
             });
 
@@ -129,6 +133,7 @@ public class ColdBootCleanupAndBatchDeleteTest {
             Files.write(new File(dir, "index.html").toPath(), "<html>ok</html>".getBytes(StandardCharsets.UTF_8));
             final BundleInfo info = new BundleInfo(id, version, status, new Date(), "chk-" + id);
             this.store.put(id + "_info", info.toString());
+            this.durable.put(id + "_info", info.toString());
             return dir;
         }
     }
@@ -375,6 +380,10 @@ public class ColdBootCleanupAndBatchDeleteTest {
         verify(h.updater, never()).deleteDirectory(any(File.class));
         assertTrue(dirA.exists());
         assertTrue(dirB.exists());
+        assertEquals(BundleStatus.DELETING, h.updater.getBundleInfo("adm0000001").getStatus());
+        assertEquals("adm0000001,adm0000002", h.store.get("pendingDeleteIds"));
+        assertFalse("Failed admission commit must leave durable prefs unchanged", h.durable.containsKey("pendingDeleteIds"));
+        assertEquals(BundleStatus.SUCCESS, BundleInfo.fromJSON((String) h.durable.get("adm0000001_info")).getStatus());
 
         // The failed admission commit must be tracked so a later identical save retries the disk write.
         h.commitCalls.set(0);
