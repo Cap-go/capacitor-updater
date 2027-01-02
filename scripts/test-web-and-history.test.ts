@@ -812,6 +812,82 @@ describe('src/history.ts', () => {
     });
   });
 
+  const startRewindWithFailedPush = async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    listener.getCallback()!({ enabled: true });
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    env.history.pushState({}, '', '/d');
+    return { env, get, listener };
+  };
+
+  it('keeps a newer readable navigation after a buffered unreadable one during a rewind', async () => {
+    const { env, get } = await startRewindWithFailedPush();
+    env.history.pushState({}, '', '/e');
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+
+    expect(env.browserStack[env.browserIndex]).toBe('/e');
+    const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number };
+    expect(after.stack[after.index]).toBe('/e');
+    expect(after.stack.indexOf('/d')).toBeLessThan(after.index);
+  });
+
+  it('drops buffered unreadable navigations when tracking is disabled', async () => {
+    const { env, get, listener } = await startRewindWithFailedPush();
+    listener.getCallback()!({ enabled: false });
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+    env.history.replaceState({}, '', '/e');
+    listener.getCallback()!({ enabled: true });
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+
+    expect(env.browserStack[env.browserIndex]).toBe('/e');
+    expect(get('__capgo_history_stack__') ?? '').not.toContain('/d');
+  });
+
+  it('skips untracked replay when the iOS authorization retry is still unreadable', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'loading',
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    let failures = 2;
+    env.sessionStorage.getItem = (key: string) => {
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error('SecurityError');
+      }
+      return get(key);
+    };
+    await loadHistoryFresh();
+    getCallback()!({ enabled: true });
+    expect(failures).toBe(0);
+    env.history.pushState({}, '', '/c');
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+    expect(env.browserStack).toEqual(['/b', '/c']);
+    expect(env.browserStack[env.browserIndex]).toBe('/c');
+  });
+
   it('seeds stored history when sessionStorage is empty', async () => {
     const env = installMockBrowser({
       initialPath: '/start?tab=1#hero',

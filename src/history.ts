@@ -458,6 +458,9 @@ if (isBrowser) {
     let logicalEntryIds: number[] = [];
     let startupStates: StartupStateSnapshot[] = [];
     let isRewinding = false;
+    // Navigations accepted during a rewind while storage was unreadable. They are folded into the
+    // saved stack once restoreHistory() can read it, as a successful record() would have done.
+    let unreadableRewindNavigations: { url: string; replace: boolean; state: unknown }[] = [];
     let cancelPendingRewind: (() => void) | null = null;
     let compensateRewindPush: (() => void) | null = null;
     let activeRewindTargetUrl: string | null = null;
@@ -823,6 +826,7 @@ if (isBrowser) {
       activeRewindTargetNavIndex = null;
       activeRewindTargetStateFingerprint = null;
       activeRewindPendingPushes = 0;
+      unreadableRewindNavigations = [];
       clearPendingRewindMatchMarker();
       clearLateRewind();
     };
@@ -871,10 +875,6 @@ if (isBrowser) {
 
     // A startup navigation that could not be recorded makes the saved cursor stale. Keep the
     // saved data untouched, but never replay it over the live route once storage recovers.
-    // Navigations accepted during a rewind while storage was unreadable. They are folded into the
-    // saved stack once restoreHistory() can read it, as a successful record() would have done.
-    let unreadableRewindNavigations: { url: string; replace: boolean; state: unknown }[] = [];
-
     const abandonPendingRestore = () => {
       if (isRewinding || lateRewindActive) {
         // A queued traversal is still running; its completion path owns the restore state.
@@ -918,7 +918,15 @@ if (isBrowser) {
           abandonPendingRestore();
           return;
         }
-        const result = applyNavigationWithMeta(stored, normalized, replace, acceptedState);
+        let base = stored;
+        if (unreadableRewindNavigations.length > 0) {
+          // Keep accepted navigations in order: older buffered ones before this newer one.
+          for (const nav of unreadableRewindNavigations) {
+            base = applyNavigationWithMeta(base, nav.url, nav.replace, nav.state).history;
+          }
+          unreadableRewindNavigations = [];
+        }
+        const result = applyNavigationWithMeta(base, normalized, replace, acceptedState);
         writeStored(result.history.stack, result.history.index);
         if (trackPhysicalUntilRestore) {
           updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
@@ -1757,8 +1765,9 @@ if (isBrowser) {
             } else if (bufferedHistory.stack.length > 0 && (hadSaved === false || retried?.stack.length === 0)) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
               hasRestored = true;
-            } else if (touched) {
-              // No physical metadata was captured to rewind these startup navigations safely.
+            } else if (touched || (hadSaved === null && retried === null)) {
+              // Untracked startup navigation, or still unreadable: no physical metadata exists to
+              // replay saved history safely. Keep saved data untouched and skip the replay.
               hasRestored = true;
             }
           } else if (touched && bufferedHistory.stack.length > 0) {
