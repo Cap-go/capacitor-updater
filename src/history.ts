@@ -451,7 +451,18 @@ if (isBrowser) {
     const clearRepairs = () => {
       const last = repairSlot ?? nextRepairSlot();
       for (let slot = last; slot >= 0; slot--) {
-        window.sessionStorage.removeItem(repairKey(slot));
+        const key = repairKey(slot);
+        try {
+          window.sessionStorage.removeItem(key);
+        } catch {
+          // A storage adapter can reject removal even when writes work. Retire
+          // this batch in place so the next document cannot apply it twice.
+          try {
+            window.sessionStorage.setItem(key, '[]');
+          } catch {
+            // Keep retiring the other batches even if this slot is inaccessible.
+          }
+        }
       }
       inheritedRepairs = [];
       cursorRepairs = [];

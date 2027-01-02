@@ -752,6 +752,38 @@ describe('src/history.ts', () => {
     expect(fresh.browserStack[fresh.browserIndex]).toBe(stack[index - 1]);
   });
 
+  it.each([0, 1])('does not replay committed history when removing repair batch %s fails', async (failedSlot) => {
+    const env = installMockBrowser({
+      initialPath: '/',
+      keepFlag: true,
+      readyState: 'complete',
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const { sessionStorage } = env;
+    const remove = sessionStorage.removeItem.bind(sessionStorage);
+    for (const [slot, url] of ['/c', '/d'].entries()) {
+      sessionStorage.setItem(
+        '__capgo_history_stale_cursor__' + slot,
+        JSON.stringify([{ url, index: null, replace: false }]),
+      );
+    }
+    sessionStorage.removeItem = (key) => {
+      if (key === '__capgo_history_stale_cursor__' + failedSlot) {
+        throw new Error('SecurityError');
+      }
+      remove(key);
+    };
+    await loadHistoryFresh();
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    sessionStorage.removeItem = remove;
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/', keepFlag: true, readyState: 'complete', sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe('/c');
+  });
+
   it.each([true, false])(
     'keeps earlier repairs through consecutive unreadable startups (reload: %s)',
     async (reload) => {
