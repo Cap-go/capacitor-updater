@@ -686,48 +686,87 @@ describe('src/history.ts', () => {
     });
   });
 
-  for (const action of ['push', 'replace', 'back'] as const) {
-    it(`keeps the live route across a fresh reload after an unreadable ${action}`, async () => {
-      const stored = { stack: ['/a', '/b'], index: 1 };
-      const env = installMockBrowser({ initialPath: '/b', readyState: 'complete', keepFlag: true, stored });
-      const { sessionStorage } = env;
-      const get = sessionStorage.getItem.bind(sessionStorage);
-      const failOnce = () => {
-        sessionStorage.getItem = () => {
-          sessionStorage.getItem = get;
-          throw new Error('SecurityError');
-        };
-      };
-      if (action === 'back') {
-        await loadHistoryFresh();
-        env.history.pushState({}, '', '/c');
-        failOnce();
-        env.history.go(-1);
-      } else {
-        const { getCallback } = captureKeepUrlPathListener(env);
-        failOnce();
-        await loadHistoryFresh();
-        env.history[action === 'push' ? 'pushState' : 'replaceState']({}, '', '/c');
-        getCallback()!({ enabled: true });
-      }
-      const initialPath = action === 'back' ? '/b' : '/c';
-      expect(env.browserStack[env.browserIndex]).toBe(initialPath);
-      restoreGlobals();
-      const fresh = installMockBrowser({ initialPath, readyState: 'complete', keepFlag: true, sessionStorage });
-      const listener = action === 'back' ? null : captureKeepUrlPathListener(fresh);
-      await loadHistoryFresh();
-      listener?.getCallback()!({ enabled: true });
-      expect(fresh.browserStack[fresh.browserIndex]).toBe(initialPath);
-      const saved = JSON.parse(get('__capgo_history_stack__') ?? '{}');
-      expect(saved.stack[saved.index]).toBe(initialPath);
-      expect(saved.stack[0]).toBe('/a');
-
-      fresh.history.pushState({}, '', '/later');
-      restoreGlobals();
-      const next = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
-      await loadHistoryFresh();
-      expect(next.browserStack[next.browserIndex]).toBe('/later');
+  it('keeps the validated duplicate entry across a failed Back read and reload', async () => {
+    const stack = ['/a', '/dup', '/middle', '/dup', '/end'];
+    const env = installMockBrowser({
+      initialPath: '/end',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack, index: 4 },
     });
+    await loadHistoryFresh();
+    const entries = stack.map((path, index) => ({ index, sameDocument: true, url: 'https://app.local' + path }));
+    env.window.navigation = {
+      get currentEntry() {
+        return entries[env.browserIndex];
+      },
+      entries: () => entries,
+    };
+    const { sessionStorage } = env;
+    const get = sessionStorage.getItem.bind(sessionStorage);
+    sessionStorage.getItem = () => {
+      sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    env.history.go(-3);
+    expect(env.browserIndex).toBe(1);
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/dup', readyState: 'complete', keepFlag: true, sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserIndex).toBe(1);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe('/a');
+  });
+
+  for (const basePath of [true, false]) {
+    for (const action of ['push', 'replace', 'back'] as const) {
+      it(`keeps the live route across a fresh reload after an unreadable ${action} (base path: ${basePath})`, async () => {
+        const stored = { stack: ['/a', '/b'], index: 1 };
+        const env = installMockBrowser({ initialPath: '/b', readyState: 'complete', keepFlag: true, stored });
+        const { sessionStorage } = env;
+        const get = sessionStorage.getItem.bind(sessionStorage);
+        const failOnce = () => {
+          sessionStorage.getItem = () => {
+            sessionStorage.getItem = get;
+            throw new Error('SecurityError');
+          };
+        };
+        if (action === 'back') {
+          await loadHistoryFresh();
+          env.history.pushState({}, '', '/c');
+          failOnce();
+          env.history.go(-1);
+        } else {
+          const { getCallback } = captureKeepUrlPathListener(env);
+          failOnce();
+          await loadHistoryFresh();
+          env.history[action === 'push' ? 'pushState' : 'replaceState']({}, '', '/c');
+          getCallback()!({ enabled: true });
+        }
+        const initialPath = action === 'back' ? '/b' : '/c';
+        expect(env.browserStack[env.browserIndex]).toBe(initialPath);
+        restoreGlobals();
+        const fresh = installMockBrowser({
+          initialPath: basePath ? '/' : initialPath,
+          readyState: 'complete',
+          keepFlag: true,
+          sessionStorage,
+        });
+        const listener = action === 'back' ? null : captureKeepUrlPathListener(fresh);
+        await loadHistoryFresh();
+        listener?.getCallback()!({ enabled: true });
+        expect(fresh.browserStack[fresh.browserIndex]).toBe(initialPath);
+        const saved = JSON.parse(get('__capgo_history_stack__') ?? '{}');
+        expect(saved.stack[saved.index]).toBe(initialPath);
+        expect(saved.stack).toEqual(action === 'replace' ? ['/a', '/c'] : ['/a', '/b', '/c']);
+
+        fresh.history.pushState({}, '', '/later');
+        restoreGlobals();
+        const next = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+        await loadHistoryFresh();
+        expect(next.browserStack[next.browserIndex]).toBe('/later');
+      });
+    }
   }
 
   it('rechecks unreadable iOS history before committing buffered startup navigation', async () => {

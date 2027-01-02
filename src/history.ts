@@ -289,16 +289,38 @@ if (isBrowser) {
       pushJsonCache = null;
     };
 
-    // A skipped write must not let a future document replay an older route. Keep the
-    // stack intact and let the next document reconcile it with its actual landing URL.
-    let cursorStatus: 'clean' | 'stale' | 'repair' | undefined;
-    const markCursorStale = () => {
+    // A native reload may land at /, so remember the accepted route independently
+    // of the unreadable stack. Only trust a duplicate's index after matching every entry.
+    type CursorRepair = { url: string; index: number | null; replace?: boolean };
+    let cursorStatus: 'clean' | 'stale' | CursorRepair | undefined;
+    const markCursorStale = (url: string, replace?: boolean, previous?: StoredHistory | null) => {
       cursorStatus = 'stale';
+      const current = previous ? getNavigationEntryIndex(win) : null;
+      const index =
+        previous && current !== null && matchesNavigationStack(win, previous.stack, current) ? current : null;
       try {
-        window.sessionStorage.setItem(STALE_CURSOR_KEY, '1');
+        window.sessionStorage.setItem(STALE_CURSOR_KEY, JSON.stringify({ url, index, replace }));
       } catch {
         // Storage may reject writes as well as reads.
       }
+    };
+
+    const parseCursor = (raw: string | null): CursorRepair | 'clean' => {
+      if (raw) {
+        try {
+          const marker = JSON.parse(raw);
+          if (typeof marker?.url === 'string' && /^\/(?![/\\])/.test(marker.url)) {
+            return {
+              url: marker.url,
+              index: Number.isInteger(marker.index) ? marker.index : null,
+              replace: typeof marker.replace === 'boolean' ? marker.replace : undefined,
+            };
+          }
+        } catch {
+          // A malformed marker must not prevent restoring a valid stack.
+        }
+      }
+      return 'clean';
     };
 
     // null means the read failed. Only a successful read can establish an empty stack.
@@ -307,7 +329,7 @@ if (isBrowser) {
       try {
         raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
         if (cursorStatus === undefined) {
-          cursorStatus = window.sessionStorage.getItem(STALE_CURSOR_KEY) === '1' ? 'repair' : 'clean';
+          cursorStatus = parseCursor(window.sessionStorage.getItem(STALE_CURSOR_KEY));
         }
       } catch {
         invalidateStoredCache();
@@ -329,10 +351,15 @@ if (isBrowser) {
           // Malformed JSON falls back to empty stack.
         }
       }
-      if (cursorStatus === 'repair' && next.stack.length > 0) {
-        const current = currentRelativeUrl();
-        if (current) {
-          next = applyPopstateToStack(next, current);
+      if (typeof cursorStatus === 'object' && next.stack.length > 0) {
+        const { url, index, replace } = cursorStatus;
+        if (replace !== undefined) {
+          next = applyNavigationToStack(next, url, replace);
+        } else {
+          next =
+            index !== null && next.stack[index] === url
+              ? { stack: next.stack, index }
+              : applyPopstateToStack(next, url);
         }
       }
       cachedRaw = raw;
@@ -368,7 +395,7 @@ if (isBrowser) {
         window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
         cachedStored = { stack, index };
         cachedRaw = payload;
-        if (cursorStatus === 'stale' || cursorStatus === 'repair') {
+        if (cursorStatus === 'stale' || typeof cursorStatus === 'object') {
           window.sessionStorage.removeItem(STALE_CURSOR_KEY);
           cursorStatus = 'clean';
         }
@@ -896,7 +923,7 @@ if (isBrowser) {
       if (!current) {
         return;
       }
-      if (stored && cursorStatus === 'repair' && stored.stack.length > 0) {
+      if (stored && typeof cursorStatus === 'object' && stored.stack.length > 0) {
         writeStored(stored.stack, stored.index);
       } else if (stored?.stack.length === 0) {
         writeStored([current], 0);
@@ -954,7 +981,7 @@ if (isBrowser) {
         const acceptedState = cloneHistoryState(history.state);
         const stored = readStored();
         if (!stored) {
-          markCursorStale();
+          markCursorStale(normalized, replace);
           if (isRewinding || lateRewindActive) {
             unreadableRewindNavigations.push({ url: normalized, replace, state: acceptedState });
             return;
@@ -972,7 +999,7 @@ if (isBrowser) {
       }
       let stored = readStored();
       if (!stored) {
-        markCursorStale();
+        markCursorStale(normalized, replace);
         return;
       }
       if (unreadableRewindNavigations.length > 0) {
@@ -1042,7 +1069,7 @@ if (isBrowser) {
           invalidateStoredCache();
           const snapshot = readStored();
           if (!snapshot) {
-            markCursorStale();
+            markCursorStale(normalized, replace);
             return;
           }
           const fresh = applyNavigationToStack(snapshot, normalized, replace);
@@ -1380,9 +1407,10 @@ if (isBrowser) {
       } else {
         restoredEntryCount = 0;
       }
+      const previous = cachedStored;
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
       if (!targetHistory) {
-        markCursorStale();
+        markCursorStale(normalized, undefined, previous);
         if (!hasRestored) {
           abandonPendingRestore();
         }
@@ -1627,9 +1655,10 @@ if (isBrowser) {
         return;
       }
       restoredEntryCount = 0;
+      const previous = cachedStored;
       const stored = readStored();
       if (!stored) {
-        markCursorStale();
+        markCursorStale(normalized, undefined, previous);
         return;
       }
       if (unreadableRewindNavigations.length > 0) {
@@ -1818,8 +1847,8 @@ if (isBrowser) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
               hasRestored = true;
             } else if (touched || (hadSaved === null && retried === null)) {
-              if (touched) {
-                markCursorStale();
+              if (touched && bufferedHistory.index >= 0) {
+                markCursorStale(bufferedHistory.stack[bufferedHistory.index], bufferedHistory.index === 0);
               }
               // Untracked startup navigation, or still unreadable: no physical metadata exists to
               // replay saved history safely. Keep saved data untouched and skip the replay.
