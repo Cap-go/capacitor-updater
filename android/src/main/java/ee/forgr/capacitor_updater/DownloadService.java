@@ -217,6 +217,57 @@ public class DownloadService extends Worker {
 
     /** Minimum free space before a ZIP request: twice the 50MB default size estimate. */
     static final long MIN_ZIP_FREE_BYTES = 2L * 50 * 1024 * 1024;
+    private static final long MANIFEST_FILE_DISK_ESTIMATE_BYTES = 100L * 1024L;
+    private static final long MIN_MANIFEST_DISK_ESTIMATE_BYTES = 50L * 1024L * 1024L;
+
+    /**
+     * Conservative free-space threshold for a manifest update (100 KB per file, 50 MB floor, doubled),
+     * matching iOS {@code manifestDiskEstimate(fileCount:) * 2}.
+     */
+    static long manifestMinFreeBytes(int fileCount) {
+        long clampedCount = Math.max(0L, fileCount);
+        long estimate = Math.max(clampedCount * MANIFEST_FILE_DISK_ESTIMATE_BYTES, MIN_MANIFEST_DISK_ESTIMATE_BYTES);
+        return estimate > Long.MAX_VALUE / 2L ? Long.MAX_VALUE : estimate * 2L;
+    }
+
+    /**
+     * Flushes pending async bundle/cache deletions before manifest file writes when free space on
+     * {@code targetDir} is below the conservative manifest threshold, observing cancellation via {@code stopped}.
+     */
+    static boolean drainPendingDeletionsIfLowSpaceForManifest(File targetDir, int fileCount, java.util.function.BooleanSupplier stopped) {
+        if (targetDir == null || !targetDir.exists() || !CapgoUpdater.hasPendingBundleDeletions()) {
+            return false;
+        }
+        if (targetDir.getUsableSpace() >= manifestMinFreeBytes(fileCount)) {
+            return false;
+        }
+        CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+        if (stopped != null && stopped.getAsBoolean()) {
+            throw new DownloadRetryException(DOWNLOAD_STOPPED_ERROR);
+        }
+        return true;
+    }
+
+    /**
+     * Checks usable space on {@code directory} for a ZIP download, draining pending async deletions when below
+     * {@code requiredBytes}. Throws {@link DownloadRetryException} if stopped during the drain so callers keep
+     * any resumable partial files intact instead of deleting them as an insufficient-space failure.
+     */
+    static long checkZipSpaceWithDrain(File directory, long requiredBytes, java.util.function.BooleanSupplier stopped) {
+        long availableSpace = directory.getUsableSpace();
+        if (requiredBytes > 0 && availableSpace < requiredBytes) {
+            if (CapgoUpdater.hasPendingBundleDeletions()) {
+                CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+                if (stopped != null && stopped.getAsBoolean()) {
+                    throw new DownloadRetryException("download_stopped");
+                }
+            }
+            // Always re-sample on the low-space path: an unlink may have finished after the first reading.
+            availableSpace = directory.getUsableSpace();
+        }
+        return availableSpace;
+    }
+
     public static final String ERROR = "error";
     public static final String VERSION = "version";
     public static final String SESSIONKEY = "sessionkey";
@@ -1858,8 +1909,17 @@ public class DownloadService extends Worker {
                 sendStatsAsync("download_manifest_start", version, java.util.Collections.singletonMap("attempt_id", id));
             }
 
+            File documentsRoot = new File(documentsDir);
+            File cacheDir = getApplicationContext().getCacheDir();
+            // Flush pending async bundle/cache deletions on low-storage devices before writing manifest files.
+            drainPendingDeletionsIfLowSpaceForManifest(documentsRoot, manifest.length(), this::isStopped);
+            drainPendingDeletionsIfLowSpaceForManifest(cacheDir, manifest.length(), this::isStopped);
+            if (this.isStopped()) {
+                throw new DownloadRetryException(DOWNLOAD_STOPPED_ERROR);
+            }
+
             File destFolder = new File(documentsDir, dest);
-            File cacheFolder = new File(getApplicationContext().getCacheDir(), "capgo_downloads");
+            File cacheFolder = new File(cacheDir, "capgo_downloads");
             File builtinFolder = new File(getApplicationContext().getFilesDir(), "public");
             final File currentBundle = currentBundleRoot(getApplicationContext(), new File(documentsDir));
             AssetManager assets = getApplicationContext().getAssets();
@@ -2385,7 +2445,7 @@ public class DownloadService extends Worker {
         File tempFile = new File(documentsDir, "temp_" + id + ".tmp");
 
         // Check available disk space before starting
-        long availableSpace = target.getParentFile().getUsableSpace();
+        long availableSpace = checkZipSpaceWithDrain(target.getParentFile(), MIN_ZIP_FREE_BYTES, this::isStopped);
         if (availableSpace < MIN_ZIP_FREE_BYTES) {
             deleteZipTempFiles(tempFile, infoFile);
             throw new PreRequestRefusalException("insufficient_disk_space");
@@ -2483,7 +2543,8 @@ public class DownloadService extends Worker {
                         : responseBodyLength;
 
                     // Recheck usable space now so space reclaimed by deleting a stale 416 partial is reflected.
-                    availableSpace = new File(documentsDir).getUsableSpace();
+                    long requiredBytes = contentLength > 0 ? contentLength * 2 : 0;
+                    availableSpace = checkZipSpaceWithDrain(new File(documentsDir), requiredBytes, this::isStopped);
                     // Check if we have enough space for the actual file
                     if (contentLength > 0 && availableSpace < contentLength * 2) {
                         throw new RuntimeException("insufficient_disk_space");

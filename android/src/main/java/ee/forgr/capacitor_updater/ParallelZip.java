@@ -97,7 +97,7 @@ final class ParallelZip {
                 }
                 File target = updater.resolveZipEntry(canonicalRoot, entry.getName(), true, freshRoot);
                 if (entry.getSize() < 0 || entry.getSize() > Long.MAX_VALUE - total || (limit > 0 && entry.getSize() > limit - total)) {
-                    throw new IOException("Zip archive exceeds maximum uncompressed size (" + limit + " bytes)");
+                    throw new CapgoUpdater.ZipSizeLimitException(limit);
                 }
                 total += entry.getSize();
                 // Even an apparently empty directory has a local record and CRC to validate.

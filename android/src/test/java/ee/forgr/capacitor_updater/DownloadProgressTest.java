@@ -302,6 +302,8 @@ public class DownloadProgressTest {
                 responder.join(2000);
             } finally {
                 DownloadService.setHttpsOnly(true);
+                // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+                CapgoUpdater.drainPendingBundleDeletions(10_000L);
                 try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                     files.sorted(Comparator.reverseOrder()).forEach((path) -> path.toFile().delete());
                 }
@@ -398,6 +400,8 @@ public class DownloadProgressTest {
             DownloadService.setHttpsOnly(true);
             server.close();
             responder.join(2000);
+            // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+            CapgoUpdater.drainPendingBundleDeletions(10_000L);
             try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                 files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
             }
@@ -473,6 +477,8 @@ public class DownloadProgressTest {
             }
             assertTrue("Must not write past maxBytes", cappedDest.length() <= 16 * 1024L);
         } finally {
+            // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+            CapgoUpdater.drainPendingBundleDeletions(10_000L);
             try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                 files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
             }
@@ -503,6 +509,8 @@ public class DownloadProgressTest {
             }
             assertArrayEquals(payload, Files.readAllBytes(spilledFile.toPath()));
         } finally {
+            // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+            CapgoUpdater.drainPendingBundleDeletions(10_000L);
             try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                 files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
             }
@@ -696,6 +704,8 @@ public class DownloadProgressTest {
             assertArrayEquals(wireBytes, Files.readAllBytes(partial.toPath()));
             assertFalse("Target file must not exist after cancellation", target.exists());
         } finally {
+            // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+            CapgoUpdater.drainPendingBundleDeletions(10_000L);
             try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                 files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
             }
