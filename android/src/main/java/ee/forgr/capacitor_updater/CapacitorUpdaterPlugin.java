@@ -4632,7 +4632,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     @PluginMethod
     public void download(final PluginCall call) {
         final String url = trimmedOrNull(call.getString("url"));
-        final String version = trimmedOrNull(call.getString("version"));
+        // Match getLatest's exact checksum input while retaining legacy install normalization.
+        final String rawVersion = call.getString("version");
+        final String version = trimmedOrNull(rawVersion);
         final String sessionKey = trimmedOrEmpty(call.getString("sessionKey", ""));
         final String checksum = trimmedOrEmpty(call.getString("checksum", ""));
         final JSONArray manifest = call.getData().optJSONArray("manifest");
@@ -4651,7 +4653,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             startNewThread(() -> {
                 try {
                     ManifestChecksum.verify(
-                        version,
+                        rawVersion,
                         manifest,
                         call.getData().opt("manifestChecksum"),
                         implementation.publicKey,

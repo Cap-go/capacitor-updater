@@ -15131,6 +15131,57 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void getLatestManifestChecksumRoundTripsExactVersionToManualDownload() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        try (
+            MockWebServer server = new MockWebServer();
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            server.enqueue(
+                new MockResponse().setBody(
+                    "{\"version\":\" 1.0.0 \",\"manifest_checksum\":\"46eb2f49d58126f66302e3e28c275df9c599558451743cf367900eab61b28aee\"," +
+                        "\"manifest\":[{\"file_name\":\"a\",\"file_hash\":\"b\"}]}"
+                )
+            );
+            server.start();
+            final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+            updater.CAP_SERVER_PATH = "server-path";
+            updater.prefs = mock(SharedPreferences.class);
+            when(updater.prefs.getString(eq("server-path"), anyString())).thenReturn("public");
+            when(updater.prefs.getString(eq("pastVersion"), anyString())).thenReturn(BundleInfo.ID_BUILTIN);
+            final CountDownLatch done = new CountDownLatch(1);
+            final AtomicReference<Map<String, Object>> response = new AtomicReference<>();
+            updater.getLatest(server.url("/updates").toString(), null, (ret) -> {
+                response.set(ret);
+                done.countDown();
+            });
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            final JSObject data = InternalUtils.mapToJSObject(response.get());
+            assertEquals(" 1.0.0 ", data.getString("version"));
+            assertTrue(data.has("manifestChecksum"));
+            final PluginCall call = mock(PluginCall.class);
+            final String url = "https://example.com/update.zip";
+            when(call.getData()).thenReturn(data);
+            when(call.getString("url")).thenReturn(url);
+            when(call.getString("version")).thenReturn(data.getString("version"));
+            final ImmediateThreadCapacitorUpdaterPlugin plugin = new ImmediateThreadCapacitorUpdaterPlugin();
+            plugin.setLoggerForTesting(mock(Logger.class));
+            final CapgoUpdater transfer = mock(CapgoUpdater.class);
+            transfer.publicKey = "";
+            transfer.requireManifestChecksum = true;
+            plugin.implementation = transfer;
+            final JSONArray manifest = data.getJSONArray("manifest");
+            when(transfer.downloadManifest(url, "1.0.0", "", "", manifest, false)).thenReturn(
+                new BundleInfo("bundle", "1.0.0", BundleStatus.PENDING, new Date(), "")
+            );
+            plugin.download(call);
+            verify(call).resolve(any(JSObject.class));
+        }
+    }
+
+    @Test
     public void getLatestPreservesStatusOnManifestChecksumFailure() throws Exception {
         DownloadService.setHttpsOnly(false);
         try (MockWebServer server = new MockWebServer()) {
