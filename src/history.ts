@@ -869,6 +869,15 @@ if (isBrowser) {
       }
     };
 
+    // A startup navigation that could not be recorded makes the saved cursor stale. Keep the
+    // saved data untouched, but never replay it over the live route once storage recovers.
+    const abandonPendingRestore = () => {
+      clearPhysicalTracking();
+      clearStartupMetadata();
+      hasRestored = true;
+      restoredEntryCount = 0;
+    };
+
     const record = (replace: boolean) => {
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
@@ -894,6 +903,7 @@ if (isBrowser) {
         const acceptedState = cloneHistoryState(history.state);
         const stored = readStored();
         if (!stored) {
+          abandonPendingRestore();
           return;
         }
         const result = applyNavigationWithMeta(stored, normalized, replace, acceptedState);
@@ -1304,6 +1314,9 @@ if (isBrowser) {
       }
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
       if (!targetHistory) {
+        if (!hasRestored) {
+          abandonPendingRestore();
+        }
         return;
       }
       const saveHistory = (next: StoredHistory) => {
@@ -1459,8 +1472,13 @@ if (isBrowser) {
         return false;
       }
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
-      const currentTracked =
-        targetHistory && targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
+      if (!targetHistory) {
+        if (!hasRestored) {
+          abandonPendingRestore();
+        }
+        return false;
+      }
+      const currentTracked = targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
       if (currentTracked && preUrl !== currentTracked) {
         const preState = readStartupState();
         reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);

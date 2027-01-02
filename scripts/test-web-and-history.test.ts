@@ -701,6 +701,46 @@ describe('src/history.ts', () => {
     expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
   });
 
+  for (const action of ['push', 'replace', 'back'] as const) {
+    it(`keeps the live route when a startup ${action} read fails and storage recovers before restore`, async () => {
+      const stored = { stack: ['/start', '/saved'], index: 1 };
+      const env = installMockBrowser({ initialPath: '/saved', readyState: 'loading', keepFlag: true, stored });
+      await loadHistoryFresh();
+      const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+      const failNextRead = () => {
+        env.sessionStorage.getItem = () => {
+          env.sessionStorage.getItem = get;
+          throw new Error('SecurityError');
+        };
+      };
+      let expectedHref = 'https://app.local/next';
+      if (action === 'push') {
+        failNextRead();
+        env.history.pushState({}, '', '/next');
+      } else if (action === 'replace') {
+        failNextRead();
+        env.history.replaceState({}, '', '/next');
+      } else {
+        env.history.pushState({}, '', '/next');
+        failNextRead();
+        env.history.go(-1);
+        expectedHref = 'https://app.local/saved';
+      }
+      env.sessionStorage.getItem = get;
+
+      env.document.readyState = 'interactive';
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+      expect((env.window.location as { href: string }).href).toBe(expectedHref);
+      // The saved entries survive and the cursor follows the live route instead of replaying the stale one.
+      const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as typeof stored;
+      expect(after.stack.slice(0, 2)).toEqual(action === 'replace' ? ['/start', '/next'] : stored.stack);
+      if (action !== 'back') {
+        expect(after.stack[after.index]).toBe('/next');
+      }
+    });
+  }
+
   it('seeds stored history when sessionStorage is empty', async () => {
     const env = installMockBrowser({
       initialPath: '/start?tab=1#hero',
