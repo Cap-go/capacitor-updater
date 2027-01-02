@@ -105,6 +105,15 @@ if [[ "$ACTION" == "test" ]]; then
   CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG="$config" node scripts/configure-dependencies.mjs
 fi
 
+# A shard that selects a listed class also runs its companion classes.
+for arg in "$@"; do
+  while read -r listed companion; do
+    if [[ "$arg" == "-only-testing:CapacitorUpdaterPluginTests/$listed" ]]; then
+      EXTRA_ARGS+=("-only-testing:CapacitorUpdaterPluginTests/$companion")
+    fi
+  done < <(grep -v '^#' scripts/ci/ios-companion-test-classes.txt)
+done
+
 xcodebuild "$ACTION" \
   "${BUILD_SELECTION[@]}" \
   -destination "id=${SIMULATOR_ID}" \

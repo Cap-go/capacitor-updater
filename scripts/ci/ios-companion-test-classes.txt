@@ -1,0 +1,10 @@
+# <class selected by a CI shard> <class that runs with it>
+# scripts/test-ios.sh adds the companion whenever the first class is selected.
+BuiltinHashesTests BundleInfoCacheTests
+BuiltinHashesTests CurrentBundleReuseTests
+ListChannelsTests DeviceIdHelperFastPathTests
+ListChannelsTests ManifestCacheCleanupTests
+ListChannelsTests PendingDeleteStoreTests
+RedirectPolicyTests StatsRetryBackoffTests
+ImmutableCacheLinkTests ZipResumeFaultTests
+ZipBundleExtractionTests ZipResumeTests

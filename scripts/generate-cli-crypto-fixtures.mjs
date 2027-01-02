@@ -10,7 +10,7 @@
  *
  * Usage: bun scripts/generate-cli-crypto-fixtures.mjs [outputDir]
  */
-import { createHash } from 'node:crypto';
+import { constants, createHash, publicDecrypt } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -205,6 +205,7 @@ try {
     }
   }
   const bundles = [];
+  const checksumFormats = new Set();
   for (const testCase of cases) {
     const { zip, checksum, zipPath, files } = await testCase.build();
     const encrypted = unwrap(
@@ -213,8 +214,17 @@ try {
     );
     const ciphertext = fs.readFileSync(encrypted.filename);
     if (!/^[0-9a-f]{512}$/.test(encrypted.checksum)) {
-      throw new Error(`${testCase.id}: expected a V3 (hex) checksum, got ${encrypted.checksum}`);
+      throw new Error(`${testCase.id}: expected a hex RSA checksum, got ${encrypted.checksum}`);
     }
+    // V3 signs the SHA-256 of the zip. V4 appends the SHA-256 of the encrypted bytes. This line accepts both.
+    const signed = publicDecrypt(
+      { key: publicKey, padding: constants.RSA_PKCS1_PADDING },
+      Buffer.from(encrypted.checksum, 'hex'),
+    ).toString('hex');
+    if (signed !== checksum && signed !== `${checksum}${sha256(ciphertext)}`) {
+      throw new Error(`${testCase.id}: the signed checksum does not match the zip and encrypted bytes`);
+    }
+    checksumFormats.add(signed === checksum ? 'v3-hex' : 'v4-hex');
     // Round trip through the CLI's own decrypt (public key from the project) as a sanity check.
     const decrypted = unwrap(
       await sdk.decryptBundle({
@@ -250,7 +260,7 @@ try {
       'Bundles zipped and encrypted by the Capgo CLI SDK (zipBundle + encryptBundle). The CLI is the source of truth; regenerate with `bun run generate:cli-crypto`.',
     cli: { package: '@capgo/cli', version: cliPackage.version },
     updaterVersion,
-    checksumFormat: 'v3-hex',
+    checksumFormat: [...checksumFormats].join(','),
     publicKey,
     bundles,
   };

@@ -29,6 +29,16 @@ const activeTestIosLines = testIosBlock
 const listed = new Set(
   [...activeTestIosLines.matchAll(/-only-testing:CapacitorUpdaterPluginTests\/(\w+)/g)].map((m) => m[1])
 );
+const companions = fs
+  .readFileSync(path.join(root, "scripts/ci/ios-companion-test-classes.txt"), "utf8")
+  .split("\n")
+  .filter((line) => line && !line.startsWith("#"))
+  .map((line) => line.split(" "));
+for (const [selected, companion] of companions) {
+  if (listed.has(selected)) {
+    listed.add(companion);
+  }
+}
 const coreShards = [...activeTestIosLines.matchAll(
   /select_cmd:\s*scripts\/ci\/ios-capacitor-updater-core-shard-args\.sh (\S+)/g
 )].map((match) => match[1]);

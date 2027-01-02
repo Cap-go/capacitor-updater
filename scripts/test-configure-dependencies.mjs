@@ -304,7 +304,8 @@ function testConfigureRoundTrip() {
     assert.deepEqual(wroteAll, ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties']);
 
     const pkgAll = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
-    assert.match(pkgAll, /exclude: \[\],/);
+    assert.match(pkgAll, /exclude: \[\s*"Info\.plist",?\s*\],/);
+    assert.match(pkgAll, /\.copy\("PrivacyInfo\.xcprivacy"\)/);
     assert.doesNotMatch(pkgAll, /"AES\.swift"/);
     assert.doesNotMatch(pkgAll, /"CapgoRawRsa\.swift"/);
     assert.doesNotMatch(pkgAll, /"PreviewSession\.swift"/);

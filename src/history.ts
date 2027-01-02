@@ -17,15 +17,16 @@ type KeepUrlPathState = {
   resubscribe: () => void;
 };
 
+type HistoryEntry = { index?: unknown; url?: string | null; sameDocument?: boolean };
+
 type CapHistoryWindow = Window & {
   __capgoHistoryPatched?: boolean;
   __capgoKeepUrlPathAfterReload?: boolean;
   __capgoKeepUrlPathNativeSubscribed?: boolean;
   __capgoKeepUrlPathState?: KeepUrlPathState;
   navigation?: {
-    currentEntry?: {
-      index?: unknown;
-    };
+    currentEntry?: HistoryEntry;
+    entries?: () => HistoryEntry[];
   };
   Capacitor?: {
     isNativePlatform?: () => boolean;
@@ -72,6 +73,61 @@ function getNavigationEntryIndex(win: CapHistoryWindow): number | null {
   }
 }
 
+// Revalidate every entry before trusting an index. Browser eviction and hash navigation can shift the stack.
+function matchesNavigationStack(win: CapHistoryWindow, stack: string[], index: number): boolean {
+  if (
+    stack.length < 2 ||
+    stack.length > MAX_STACK_ENTRIES ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= stack.length
+  ) {
+    return false;
+  }
+  try {
+    const nav = win.navigation;
+    if (nav?.currentEntry?.index !== index || !nav.entries) {
+      return false;
+    }
+    const { origin, href } = win.location;
+    if (!origin || origin === 'null' || href !== origin + stack[index]) {
+      return false;
+    }
+    const entries = nav.entries();
+    if (entries.length !== stack.length || entries[index] !== nav.currentEntry) {
+      return false;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (
+        entry.index !== i ||
+        entry.sameDocument !== true ||
+        typeof stack[i] !== 'string' ||
+        !stack[i].startsWith('/') ||
+        entry.url !== origin + stack[i]
+      ) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A reload can retain the entire SPA stack, including state that our URL-only snapshot cannot reproduce.
+function hasIntactReloadStack(win: CapHistoryWindow, stack: string[], index: number): boolean {
+  if (index !== stack.length - 1 || !matchesNavigationStack(win, stack, index)) {
+    return false;
+  }
+  try {
+    const timing = win.performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    return timing?.type === 'reload';
+  } catch {
+    return false;
+  }
+}
+
 function fingerprintHistoryState(state: unknown): string | null {
   if (state === null || state === undefined) {
     return null;
@@ -92,106 +148,12 @@ function fingerprintRewindState(state: unknown): string | null {
   return serialized === null ? null : `j:${serialized}`;
 }
 
-function cloneArrayBufferView(value: ArrayBufferView, seen: WeakMap<object, unknown>): ArrayBufferView {
-  const bufferCopy = cloneHistoryStateFallback(value.buffer, seen) as ArrayBufferLike;
-  if (value instanceof DataView) {
-    const copy = new DataView(bufferCopy, value.byteOffset, value.byteLength);
-    seen.set(value, copy);
-    return copy;
-  }
-  const ViewCtor = value.constructor as new (
-    buffer: ArrayBufferLike,
-    byteOffset: number,
-    length: number,
-  ) => ArrayBufferView;
-  const elementSize = (value as Uint8Array).BYTES_PER_ELEMENT || 1;
-  const copy = new ViewCtor(bufferCopy, value.byteOffset, value.byteLength / elementSize);
-  seen.set(value, copy);
-  return copy;
-}
-
-function copyOwnEnumerableProperties(source: object, target: object, seen: WeakMap<object, unknown>): void {
-  for (const key of Object.keys(source)) {
-    Object.defineProperty(target, key, {
-      value: cloneHistoryStateFallback((source as Record<string, unknown>)[key], seen),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-}
-
-function clonePlainObject(value: object, seen: WeakMap<object, unknown>): unknown {
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    return value;
-  }
-  const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
-  seen.set(value, copy);
-  copyOwnEnumerableProperties(value, copy, seen);
-  return copy;
-}
-
-function cloneHistoryStateFallback(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  if (seen.has(value)) {
-    return seen.get(value);
-  }
-  if (value instanceof Date) {
-    const copy = new Date(value);
-    seen.set(value, copy);
-    return copy;
-  }
-  if (value instanceof RegExp) {
-    const copy = new RegExp(value.source, value.flags);
-    copy.lastIndex = value.lastIndex;
-    seen.set(value, copy);
-    return copy;
-  }
-  if (Array.isArray(value)) {
-    const copy = new Array<unknown>(value.length);
-    seen.set(value, copy);
-    copyOwnEnumerableProperties(value, copy, seen);
-    return copy;
-  }
-  if (value instanceof Map) {
-    const copy = new Map<unknown, unknown>();
-    seen.set(value, copy);
-    value.forEach((v, k) => {
-      copy.set(cloneHistoryStateFallback(k, seen), cloneHistoryStateFallback(v, seen));
-    });
-    return copy;
-  }
-  if (value instanceof Set) {
-    const copy = new Set<unknown>();
-    seen.set(value, copy);
-    value.forEach((v) => {
-      copy.add(cloneHistoryStateFallback(v, seen));
-    });
-    return copy;
-  }
-  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
-    return value;
-  }
-  if (value instanceof ArrayBuffer) {
-    const copy = value.slice(0);
-    seen.set(value, copy);
-    return copy;
-  }
-  if (ArrayBuffer.isView(value)) {
-    return cloneArrayBufferView(value, seen);
-  }
-  return clonePlainObject(value, seen);
-}
-
 function cloneHistoryState(state: unknown): unknown {
   if (state === null || typeof state !== 'object') {
     return state;
   }
   try {
-    return typeof structuredClone === 'function' ? structuredClone(state) : cloneHistoryStateFallback(state);
+    return typeof structuredClone === 'function' ? structuredClone(state) : JSON.parse(JSON.stringify(state));
   } catch {
     return state;
   }
@@ -318,16 +280,10 @@ if (isBrowser) {
     let lateRewindDeferredPushes = 0;
     let isRestoring = false;
     let hasRestored = false;
+    let reusedReloadStack = false;
     let restoreScheduled = false;
     let restoredEntryCount = 0;
-    let pendingRestorePhysicalIndex: number | null = null;
-    let pendingRestoreOffset = 0;
-    let pendingRestoreNavIndex: number | null = null;
-    let pendingRestoreMutated = false;
-    let pendingRestorePhysicalStateFingerprint: string | null = null;
-    let pendingRestoreLandedStateFingerprint: string | null = null;
-    let pendingRestoreSyncTurn = false;
-    let pendingRestoreTurnToken = 0;
+    let ignoreNextRestorePopstate = false;
     let reconciledPopstateToken = 0;
     let pendingReconciledToken = 0;
     let pendingReconciledTimer: ReturnType<typeof setTimeout> | null = null;
@@ -355,9 +311,25 @@ if (isBrowser) {
       return trimStack(stack, index);
     };
 
+    // An earlier router listener can mutate history before our popstate handler runs.
+    // Check the cursor first so ordinary pushes never need to enumerate navigation entries.
+    const validatedCursorChange = (stack: string[], expected: number, url: string): number | null => {
+      if (!reusedReloadStack) {
+        return null;
+      }
+      const current = getNavigationEntryIndex(win);
+      return current !== null &&
+        current !== expected &&
+        stack[current] === url &&
+        matchesNavigationStack(win, stack, current)
+        ? current
+        : null;
+    };
+
     const applyPopstateToStack = (stored: StoredHistory, normalized: string): StoredHistory => {
       const stack = [...stored.stack];
-      const idx = stack.lastIndexOf(normalized);
+      const last = stack.lastIndexOf(normalized);
+      const idx = validatedCursorChange(stack, last, normalized) ?? last;
       let nextIndex: number;
       if (idx >= 0) {
         nextIndex = idx;
@@ -686,9 +658,13 @@ if (isBrowser) {
       if (!normalized) {
         return;
       }
-      const acceptedState = cloneHistoryState(history.state);
       if (!featureActive && pendingNativeFlag) {
         pendingTouched = true;
+        if (!pendingHadSavedHistory) {
+          pendingHistory = applyNavigationToStack(pendingHistory, normalized, replace);
+          return;
+        }
+        const acceptedState = cloneHistoryState(history.state);
         const result = applyNavigationWithMeta(pendingHistory, normalized, replace, acceptedState);
         pendingHistory = result.history;
         updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
@@ -696,6 +672,7 @@ if (isBrowser) {
       }
       restoredEntryCount = 0;
       if (!hasRestored) {
+        const acceptedState = cloneHistoryState(history.state);
         const result = applyNavigationWithMeta(readStored(), normalized, replace, acceptedState);
         writeStored(result.history.stack, result.history.index);
         if (trackPhysicalUntilRestore) {
@@ -707,47 +684,17 @@ if (isBrowser) {
       writeStored(updated.stack, updated.index);
     };
 
-    const clearPendingRestore = () => {
-      pendingRestoreTurnToken += 1;
-      pendingRestorePhysicalIndex = null;
-      pendingRestoreOffset = 0;
-      pendingRestoreNavIndex = null;
-      pendingRestoreMutated = false;
-      pendingRestorePhysicalStateFingerprint = null;
-      pendingRestoreLandedStateFingerprint = null;
-      pendingRestoreSyncTurn = false;
-    };
-
-    const finalizeRestoreNavigation = (
-      shouldDispatchPopstate: boolean,
-      pendingOffset: number,
-      physicalIndex: number,
-      physicalStateFingerprint: string | null,
-      landedStateFingerprint: string | null,
-    ) => {
-      clearPendingRestore();
+    const finalizeRestoreNavigation = (shouldDispatchPopstate: boolean, pendingOffset: number) => {
       if (shouldDispatchPopstate) {
         window.dispatchEvent(new PopStateEvent('popstate'));
         return;
       }
       if (pendingOffset !== 0) {
-        pendingRestorePhysicalIndex = physicalIndex;
-        pendingRestoreOffset = pendingOffset;
-        pendingRestoreNavIndex = getNavigationEntryIndex(win);
-        pendingRestoreMutated = false;
-        pendingRestorePhysicalStateFingerprint = physicalStateFingerprint;
-        pendingRestoreLandedStateFingerprint = landedStateFingerprint;
-        pendingRestoreSyncTurn = true;
-        const turnToken = ++pendingRestoreTurnToken;
-        void Promise.resolve().then(() => {
-          if (pendingRestoreTurnToken === turnToken) {
-            pendingRestoreSyncTurn = false;
-          }
-        });
+        ignoreNextRestorePopstate = true;
         try {
           history.go(pendingOffset);
         } catch {
-          clearPendingRestore();
+          ignoreNextRestorePopstate = false;
         }
       }
     };
@@ -960,21 +907,28 @@ if (isBrowser) {
         restoredEntryCount = 0;
         return;
       }
+      if (
+        restoredEntryCount === 0 &&
+        startupStates.length === 0 &&
+        logicalEntryIds.length === 0 &&
+        hasIntactReloadStack(win, stored.stack, stored.index)
+      ) {
+        reusedReloadStack = true;
+        hasRestored = true;
+        finalizeRestoreNavigation(true, 0);
+        return;
+      }
       syncStartupMetadataLength(stored.stack.length);
       const replaceState = originalReplaceState ?? history.replaceState;
       const pushState = originalPushState ?? history.pushState;
       let pendingOffset = 0;
       let shouldDispatchPopstate = false;
       const originState = history.state;
-      const tailIdx = stored.stack.length - 1;
-      const tailState = startupStates[tailIdx]?.hasState ? startupStates[tailIdx].state : originState;
       const targetState = startupStates[targetIndex]?.hasState ? startupStates[targetIndex].state : originState;
-      const tailStateFingerprint = fingerprintRewindState(tailState);
-      const targetStateFingerprint = fingerprintRewindState(targetState);
       isRestoring = true;
       try {
         rebuildHistoryEntries(stored.stack, normalizedCurrent, replaceState, pushState, originState);
-        const offset = targetIndex - tailIdx;
+        const offset = targetIndex - (stored.stack.length - 1);
         if (offset === 0) {
           replaceState.call(history, targetState, document.title, stored.stack[targetIndex]);
           shouldDispatchPopstate = true;
@@ -989,13 +943,7 @@ if (isBrowser) {
       } finally {
         isRestoring = false;
       }
-      finalizeRestoreNavigation(
-        shouldDispatchPopstate,
-        pendingOffset,
-        tailIdx,
-        tailStateFingerprint,
-        targetStateFingerprint,
-      );
+      finalizeRestoreNavigation(shouldDispatchPopstate, pendingOffset);
     };
 
     const scheduleRestore = () => {
@@ -1035,6 +983,9 @@ if (isBrowser) {
       }, 0);
     };
 
+    // Fresh startup commits only URLs when authorized. Only saved history needs state for replay.
+    const readStartupState = () => (pendingNativeFlag && !pendingHadSavedHistory ? undefined : history.state);
+
     const reconcileStartupPopstate = (
       normalized: string,
       hasEventState: boolean,
@@ -1042,6 +993,11 @@ if (isBrowser) {
       currentState: unknown,
       isPendingStartup: boolean,
     ): void => {
+      if (isPendingStartup && !pendingHadSavedHistory) {
+        pendingTouched = true;
+        pendingHistory = applyPopstateToStack(pendingHistory, normalized);
+        return;
+      }
       const acceptedPopState = cloneHistoryState(currentState);
       if (isPendingStartup) {
         pendingTouched = true;
@@ -1092,122 +1048,95 @@ if (isBrowser) {
       saveHistory(updated);
     };
 
-    const reconcileRewindBeforeWrappedNavigation = (replace: boolean): boolean => {
-      const rewindStepsRemaining = isRewinding
-        ? activeRewindPendingPushes
-        : lateRewindPendingPushes + lateRewindDeferredPushes;
-      if (rewindStepsRemaining > 0) {
+    const reconcileBeforeWrappedNavigation = (replace: boolean): boolean => {
+      if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return false;
       }
-      const rewindTargetUrl = isRewinding ? activeRewindTargetUrl : lateRewindTargetUrl;
-      const rewindTargetNavIndex = isRewinding ? activeRewindTargetNavIndex : lateRewindTargetNavIndex;
-      const rewindTargetStateFingerprint = isRewinding
-        ? activeRewindTargetStateFingerprint
-        : lateRewindTargetStateFingerprint;
-      const destinationMatches =
-        pendingRewindMatchToken !== 0 ||
-        matchesRewindDestination(
-          rewindTargetUrl,
-          rewindTargetNavIndex,
-          rewindTargetStateFingerprint,
-          true,
-          history.state,
-        );
-      if (replace) {
-        if (pendingRewindMatchToken === 0 && destinationMatches) {
-          markRewindDestinationMatched();
+      if (isRewinding || lateRewindActive) {
+        const rewindStepsRemaining = isRewinding
+          ? activeRewindPendingPushes
+          : lateRewindPendingPushes + lateRewindDeferredPushes;
+        if (rewindStepsRemaining > 0) {
+          return false;
         }
-        return false;
-      }
-      // Defer cancellation until nativePushState.call succeeds so a throwing push leaves restoration active.
-      return destinationMatches;
-    };
-
-    const hasPendingRestoreAlreadyLanded = (
-      stored: StoredHistory,
-      preUrl: string | null,
-      landedIndex: number,
-    ): boolean => {
-      if (pendingRestoreNavIndex !== null) {
-        const navIdx = getNavigationEntryIndex(win);
-        if (navIdx !== null) {
-          return navIdx !== pendingRestoreNavIndex;
-        }
-      }
-      const expectedPhysicalUrl = stored.stack[pendingRestorePhysicalIndex ?? -1];
-      if (preUrl && expectedPhysicalUrl && preUrl !== expectedPhysicalUrl) {
-        return true;
-      }
-      const expectedLandedUrl =
-        landedIndex >= 0 && landedIndex < stored.stack.length ? stored.stack[landedIndex] : undefined;
-      if (!expectedPhysicalUrl || !expectedLandedUrl || expectedPhysicalUrl !== expectedLandedUrl) {
-        return false;
-      }
-      const curFp = fingerprintRewindState(history.state);
-      if (pendingRestorePhysicalStateFingerprint !== pendingRestoreLandedStateFingerprint && curFp !== null) {
-        return curFp === pendingRestoreLandedStateFingerprint;
-      }
-      return !pendingRestoreSyncTurn;
-    };
-
-    const reconcilePendingRestoreBeforeWrappedNavigation = (): boolean => {
-      const stored = readStored();
-      const preUrl = normalize();
-      const landedIndex = (pendingRestorePhysicalIndex ?? 0) + pendingRestoreOffset;
-      if (!hasPendingRestoreAlreadyLanded(stored, preUrl, landedIndex)) {
-        return true;
-      }
-      clearPendingRestore();
-      if (preUrl) {
-        if (landedIndex >= 0 && landedIndex < stored.stack.length && stored.stack[landedIndex] === preUrl) {
-          if (stored.index !== landedIndex) {
-            writeStored(stored.stack, landedIndex);
+        const rewindTargetUrl = isRewinding ? activeRewindTargetUrl : lateRewindTargetUrl;
+        const rewindTargetNavIndex = isRewinding ? activeRewindTargetNavIndex : lateRewindTargetNavIndex;
+        const rewindTargetStateFingerprint = isRewinding
+          ? activeRewindTargetStateFingerprint
+          : lateRewindTargetStateFingerprint;
+        if (replace) {
+          if (
+            pendingRewindMatchToken === 0 &&
+            matchesRewindDestination(
+              rewindTargetUrl,
+              rewindTargetNavIndex,
+              rewindTargetStateFingerprint,
+              true,
+              history.state,
+            )
+          ) {
+            markRewindDestinationMatched();
           }
-        } else {
-          const updated = applyPopstateToStack(stored, preUrl);
-          writeStored(updated.stack, updated.index);
+          return false;
         }
+        // Defer cancellation until nativePushState.call succeeds so a throwing push leaves restoration active.
+        return (
+          pendingRewindMatchToken !== 0 ||
+          matchesRewindDestination(
+            rewindTargetUrl,
+            rewindTargetNavIndex,
+            rewindTargetStateFingerprint,
+            true,
+            history.state,
+          )
+        );
       }
-      markPopstateReconciled();
-      return false;
-    };
-
-    const hasPhysicalStartupTraversed = (preUrl: string, preState: unknown): boolean => {
-      const navIdx = physicalNavStartIndex !== null ? getNavigationEntryIndex(win) : null;
-      if (navIdx !== null && physicalNavStartIndex !== null) {
-        return navIdx !== physicalNavStartIndex + physicalBaseOffset + physicalIndex;
-      }
-      if (physicalStack.length === 0) {
+      if (pendingReconciledToken !== 0) {
         return false;
       }
-      if (preUrl !== physicalStack[physicalIndex]) {
-        return true;
+      const preUrl = normalize();
+      if (!preUrl) {
+        return false;
       }
-      const preFingerprint = fingerprintHistoryState(preState);
-      const hasOtherSameUrl = physicalStack.some((u, i) => i !== physicalIndex && u === preUrl);
-      return hasOtherSameUrl && preFingerprint !== physicalStateFingerprints[physicalIndex];
-    };
-
-    const reconcileStartupBeforeWrappedNavigation = (preUrl: string): void => {
       if (hasRestored) {
         const stored = readStored();
         const currentTracked = stored.index >= 0 ? stored.stack[stored.index] : undefined;
-        if (currentTracked && preUrl !== currentTracked) {
+        if (currentTracked === preUrl) {
+          const cursor = validatedCursorChange(stored.stack, stored.index, preUrl);
+          if (cursor !== null) {
+            writeStored(stored.stack, cursor);
+            markPopstateReconciled();
+          }
+        } else if (currentTracked) {
           restoredEntryCount = 0;
           const updated = applyPopstateToStack(stored, preUrl);
           writeStored(updated.stack, updated.index);
           markPopstateReconciled();
         }
-        return;
+        return false;
       }
-      const preState = history.state;
+      const preState = readStartupState();
       const isPendingStartup = !featureActive && pendingNativeFlag;
       if (trackPhysicalUntilRestore) {
-        if (hasPhysicalStartupTraversed(preUrl, preState)) {
+        let traversed = false;
+        const navIdx = physicalNavStartIndex !== null ? getNavigationEntryIndex(win) : null;
+        if (navIdx !== null && physicalNavStartIndex !== null) {
+          traversed = navIdx !== physicalNavStartIndex + physicalBaseOffset + physicalIndex;
+        } else if (physicalStack.length > 0) {
+          const currentPhysicalUrl = physicalStack[physicalIndex];
+          if (preUrl !== currentPhysicalUrl) {
+            traversed = true;
+          } else {
+            const preFingerprint = fingerprintHistoryState(preState);
+            const hasOtherSameUrl = physicalStack.some((u, i) => i !== physicalIndex && u === preUrl);
+            traversed = hasOtherSameUrl && preFingerprint !== physicalStateFingerprints[physicalIndex];
+          }
+        }
+        if (traversed) {
           reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);
           markPopstateReconciled();
         }
-        return;
+        return false;
       }
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
       const currentTracked = targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
@@ -1215,53 +1144,15 @@ if (isBrowser) {
         reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);
         markPopstateReconciled();
       }
-    };
-
-    const reconcileBeforeWrappedNavigation = (
-      replace: boolean,
-    ): { cancelRewind: boolean; alignPendingRestore: boolean } => {
-      if (isRestoring || (!featureActive && !pendingNativeFlag)) {
-        return { cancelRewind: false, alignPendingRestore: false };
-      }
-      if (isRewinding || lateRewindActive) {
-        return { cancelRewind: reconcileRewindBeforeWrappedNavigation(replace), alignPendingRestore: false };
-      }
-      if (pendingRestorePhysicalIndex !== null) {
-        return { cancelRewind: false, alignPendingRestore: reconcilePendingRestoreBeforeWrappedNavigation() };
-      }
-      if (pendingReconciledToken !== 0) {
-        return { cancelRewind: false, alignPendingRestore: false };
-      }
-      const preUrl = normalize();
-      if (preUrl) {
-        reconcileStartupBeforeWrappedNavigation(preUrl);
-      }
-      return { cancelRewind: false, alignPendingRestore: false };
+      return false;
     };
 
     const popstateHandler = (event?: Event) => {
       if (isRestoring || isRewinding || (!featureActive && !pendingNativeFlag)) {
         return;
       }
-      if (pendingRestorePhysicalIndex !== null) {
-        const landedIndex = pendingRestorePhysicalIndex + pendingRestoreOffset;
-        const wasMutated = pendingRestoreMutated;
-        clearPendingRestore();
-        if (!wasMutated) {
-          return;
-        }
-        const normalized = normalize();
-        if (!normalized) {
-          return;
-        }
-        restoredEntryCount = 0;
-        const stored = readStored();
-        if (landedIndex >= 0 && landedIndex < stored.stack.length && stored.stack[landedIndex] === normalized) {
-          writeStored(stored.stack, landedIndex);
-        } else {
-          const updated = applyPopstateToStack(stored, normalized);
-          writeStored(updated.stack, updated.index);
-        }
+      if (ignoreNextRestorePopstate) {
+        ignoreNextRestorePopstate = false;
         return;
       }
       if (lateRewindActive) {
@@ -1320,7 +1211,7 @@ if (isBrowser) {
       const isPendingStartup = !featureActive && pendingNativeFlag;
       const shouldTrackStartupPopstate = isPendingStartup || !hasRestored;
       if (shouldTrackStartupPopstate) {
-        reconcileStartupPopstate(normalized, hasEventState, eventState, history.state, isPendingStartup);
+        reconcileStartupPopstate(normalized, hasEventState, eventState, readStartupState(), isPendingStartup);
         return;
       }
       restoredEntryCount = 0;
@@ -1338,58 +1229,32 @@ if (isBrowser) {
       originalPushState = nativePushState;
       originalReplaceState = nativeReplaceState;
 
-      const commitPendingRestoreMutation = (url: string | URL | null | undefined, replace: boolean) => {
-        const stored = readStored();
-        const alignedIdx = Math.min(pendingRestorePhysicalIndex ?? 0, Math.max(0, stored.stack.length - 1));
-        if (stored.stack.length > 0 && stored.index !== alignedIdx) {
-          writeStored(stored.stack, alignedIdx);
-        }
-        record(url, replace);
-        if (!replace) {
-          pendingRestorePhysicalIndex = (pendingRestorePhysicalIndex ?? 0) + 1;
-        }
-        pendingRestorePhysicalStateFingerprint = fingerprintRewindState(history.state);
-        if (pendingRestoreNavIndex !== null) {
-          pendingRestoreNavIndex = getNavigationEntryIndex(win);
-        }
-        pendingRestoreMutated = true;
-      };
-
-      const commitPostPushRewind = (url: string | URL | null | undefined, cancelRewind: boolean) => {
-        if (cancelRewind) {
-          // A pushState at the rewind destination advances past physical index 0; abort replay to avoid duplicating entries.
-          clearPendingRewind();
-          clearStartupMetadata();
-          hasRestored = true;
-          restoredEntryCount = 0;
-          record(url, false);
-          return;
-        }
-        record(url, false);
-        if (isRewinding) {
-          compensateRewindPush?.();
-        } else if (lateRewindActive) {
-          lateRewindDeferredPushes += 1;
-        }
-      };
-
       const pushWrapper: typeof history.pushState = function pushStatePatched(
         state: any,
         title: string,
         url?: string | URL | null,
       ) {
-        const preNav =
-          generation === patchGeneration
-            ? reconcileBeforeWrappedNavigation(false)
-            : { cancelRewind: false, alignPendingRestore: false };
-        const result = nativePushState.call(history, state, title, url as any);
-        if (generation !== patchGeneration) {
-          return result;
+        let shouldCancelRewind = false;
+        if (generation === patchGeneration) {
+          shouldCancelRewind = reconcileBeforeWrappedNavigation(false);
         }
-        if (preNav.alignPendingRestore && pendingRestorePhysicalIndex !== null) {
-          commitPendingRestoreMutation(url, false);
-        } else {
-          commitPostPushRewind(url, preNav.cancelRewind);
+        const result = nativePushState.call(history, state, title, url as any);
+        if (generation === patchGeneration) {
+          if (shouldCancelRewind) {
+            // A pushState at the rewind destination advances past physical index 0; abort replay to avoid duplicating entries.
+            clearPendingRewind();
+            clearStartupMetadata();
+            hasRestored = true;
+            restoredEntryCount = 0;
+          }
+          record(url, false);
+          if (!shouldCancelRewind) {
+            if (isRewinding) {
+              compensateRewindPush?.();
+            } else if (lateRewindActive) {
+              lateRewindDeferredPushes += 1;
+            }
+          }
         }
         return result;
       };
@@ -1399,17 +1264,11 @@ if (isBrowser) {
         title: string,
         url?: string | URL | null,
       ) {
-        const preNav =
-          generation === patchGeneration
-            ? reconcileBeforeWrappedNavigation(true)
-            : { cancelRewind: false, alignPendingRestore: false };
-        const result = nativeReplaceState.call(history, state, title, url as any);
-        if (generation !== patchGeneration) {
-          return result;
+        if (generation === patchGeneration) {
+          reconcileBeforeWrappedNavigation(true);
         }
-        if (preNav.alignPendingRestore && pendingRestorePhysicalIndex !== null) {
-          commitPendingRestoreMutation(url, true);
-        } else {
+        const result = nativeReplaceState.call(history, state, title, url as any);
+        if (generation === patchGeneration) {
           record(url, true);
         }
         return result;
@@ -1425,7 +1284,6 @@ if (isBrowser) {
 
     const unpatchHistory = () => {
       patchGeneration += 1;
-      clearPendingRestore();
       if (originalPushState && history.pushState === patchedPushState) {
         history.pushState = originalPushState;
       }
@@ -1458,8 +1316,9 @@ if (isBrowser) {
         clearPendingReconciledMarker();
         clearPendingRewindMatchMarker();
         hasRestored = false;
+        reusedReloadStack = false;
         restoredEntryCount = 0;
-        clearPendingRestore();
+        ignoreNextRestorePopstate = false;
         unpatchHistory();
         clearStored();
       }
@@ -1496,7 +1355,6 @@ if (isBrowser) {
         if (wasPending) {
           if (!hadSaved) {
             clearPhysicalTracking();
-            clearStartupMetadata();
             if (bufferedHistory.stack.length > 0) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
               hasRestored = true;
@@ -1512,9 +1370,9 @@ if (isBrowser) {
       delete win.__capgoKeepUrlPathAfterReload;
       clearPhysicalTracking();
       clearPendingRewind();
-      clearStartupMetadata();
       setFeatureActive(false);
       if (wasPending) {
+        clearStartupMetadata();
         unpatchHistory();
         clearStored();
       }
