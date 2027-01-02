@@ -6,6 +6,12 @@ type Listener = (event: unknown) => void;
 
 class MockStorage {
   private map = new Map<string, string>();
+  get length(): number {
+    return this.map.size;
+  }
+  key(index: number): string | null {
+    return [...this.map.keys()][index] ?? null;
+  }
   getItem(key: string): string | null {
     return this.map.has(key) ? (this.map.get(key) ?? null) : null;
   }
@@ -745,6 +751,42 @@ describe('src/history.ts', () => {
     fresh.history.go(-1);
     expect(fresh.browserStack[fresh.browserIndex]).toBe(stack[index - 1]);
   });
+
+  it.each([true, false])(
+    'keeps earlier repairs through consecutive unreadable startups (reload: %s)',
+    async (reload) => {
+      const first = installMockBrowser({
+        initialPath: '/b',
+        readyState: 'complete',
+        keepFlag: true,
+        stored: { stack: ['/a', '/b'], index: 1 },
+      });
+      await loadHistoryFresh();
+      const { sessionStorage } = first;
+      const get = sessionStorage.getItem.bind(sessionStorage);
+      sessionStorage.getItem = () => {
+        throw new Error('SecurityError');
+      };
+      first.history.pushState({}, '', '/c');
+      restoreGlobals();
+      const second = installMockBrowser({ initialPath: '/c', readyState: 'complete', sessionStorage });
+      const listener = captureKeepUrlPathListener(second);
+      await loadHistoryFresh();
+      second.history.pushState({}, '', '/d');
+      listener.getCallback()!({ enabled: true });
+      sessionStorage.getItem = get;
+      if (!reload) {
+        second.history.pushState({}, '', '/e');
+      }
+      restoreGlobals();
+      const fresh = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+      await loadHistoryFresh();
+      expect(fresh.browserStack).toEqual(reload ? ['/a', '/b', '/c', '/d'] : ['/a', '/b', '/c', '/d', '/e']);
+      fresh.history.go(-1);
+      expect(fresh.browserStack[fresh.browserIndex]).toBe(reload ? '/c' : '/d');
+      expect(sessionStorage.length).toBe(1);
+    },
+  );
 
   it('keeps a buffered replace when a listener pushes at the rewind destination', async () => {
     const env = installMockBrowser({

@@ -292,7 +292,26 @@ if (isBrowser) {
     // A native reload may land at /, so remember the accepted route independently
     // of the unreadable stack. Only trust a duplicate's index after matching every entry.
     type CursorRepair = { url: string; index: number | null; replace?: boolean };
-    let cursorRepairs: CursorRepair[] | undefined;
+    // A second document may be able to write before it can read the previous
+    // document's repairs. Give each document its own ordered batch until commit.
+    let inheritedRepairs: CursorRepair[] | undefined;
+    let cursorRepairs: CursorRepair[] = [];
+    let repairSlot: number | undefined;
+    const repairKey = (slot: number) => STALE_CURSOR_KEY + slot;
+    const nextRepairSlot = () => {
+      const storage = window.sessionStorage;
+      let next = 0;
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (key?.startsWith(STALE_CURSOR_KEY)) {
+          const slot = Number(key.slice(STALE_CURSOR_KEY.length));
+          if (Number.isSafeInteger(slot) && slot >= next && slot < storage.length) {
+            next = slot + 1;
+          }
+        }
+      }
+      return next;
+    };
     let replayRepairs = false;
     const appendRepair = (repairs: CursorRepair[], { url, index, replace }: CursorRepair) => {
       const last = repairs[repairs.length - 1];
@@ -311,7 +330,8 @@ if (isBrowser) {
       cursorRepairs = repairs;
       replayRepairs = false;
       try {
-        window.sessionStorage.setItem(STALE_CURSOR_KEY, JSON.stringify(cursorRepairs));
+        repairSlot ??= nextRepairSlot();
+        window.sessionStorage.setItem(repairKey(repairSlot), JSON.stringify(cursorRepairs));
       } catch {
         // Storage may reject writes as well as reads.
       }
@@ -321,7 +341,6 @@ if (isBrowser) {
       const current = previous ? getNavigationEntryIndex(win) : null;
       const index =
         previous && current !== null && matchesNavigationStack(win, previous.stack, current) ? current : null;
-      cursorRepairs ??= [];
       appendRepair(cursorRepairs, { url, index, replace });
       persistRepairs(cursorRepairs);
     };
@@ -355,9 +374,19 @@ if (isBrowser) {
       let raw: string | null;
       try {
         raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
-        if (!cursorRepairs) {
-          cursorRepairs = parseRepairs(window.sessionStorage.getItem(STALE_CURSOR_KEY));
-          replayRepairs = cursorRepairs.length > 0;
+        if (!inheritedRepairs) {
+          let prior: CursorRepair[] = [];
+          let slot = 0;
+          const limit = repairSlot ?? window.sessionStorage.length;
+          while (slot < limit) {
+            const batch = window.sessionStorage.getItem(repairKey(slot));
+            if (!batch) break;
+            prior = prior.concat(parseRepairs(batch)).slice(-MAX_STACK_ENTRIES);
+            slot++;
+          }
+          repairSlot ??= slot;
+          inheritedRepairs = prior;
+          replayRepairs ||= prior.length > 0;
         }
       } catch {
         invalidateStoredCache();
@@ -380,7 +409,7 @@ if (isBrowser) {
         }
       }
       if (replayRepairs) {
-        for (const { url, index, replace } of cursorRepairs) {
+        for (const { url, index, replace } of [...inheritedRepairs, ...cursorRepairs]) {
           if (replace !== undefined) {
             next = applyNavigationToStack(next, url, replace);
           } else {
@@ -419,15 +448,24 @@ if (isBrowser) {
       return JSON.stringify({ stack, index });
     };
 
+    const clearRepairs = () => {
+      const last = repairSlot ?? nextRepairSlot();
+      for (let slot = last; slot >= 0; slot--) {
+        window.sessionStorage.removeItem(repairKey(slot));
+      }
+      inheritedRepairs = [];
+      cursorRepairs = [];
+      repairSlot = 0;
+      replayRepairs = false;
+    };
+
     const writeStoredPayload = (stack: string[], index: number, payload: string): void => {
       try {
         window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
         cachedStored = { stack, index };
         cachedRaw = payload;
-        if (cursorRepairs?.length) {
-          window.sessionStorage.removeItem(STALE_CURSOR_KEY);
-          cursorRepairs = [];
-          replayRepairs = false;
+        if (cursorRepairs.length || inheritedRepairs?.length) {
+          clearRepairs();
         }
       } catch {
         // Storage might be unavailable; fail silently and drop cache so future reads stay accurate.
@@ -452,9 +490,7 @@ if (isBrowser) {
       invalidateStoredCache();
       try {
         window.sessionStorage.removeItem(HISTORY_STORAGE_KEY);
-        window.sessionStorage.removeItem(STALE_CURSOR_KEY);
-        cursorRepairs = [];
-        replayRepairs = false;
+        clearRepairs();
       } catch {
         // ignore
       }
@@ -994,7 +1030,7 @@ if (isBrowser) {
     // The first readable navigation must see all accepted operations before preflight
     // moves the cursor or a write clears them. Rewinds have their own stateful buffer.
     const readForNavigation = () => {
-      if (!replayRepairs && cursorRepairs?.length && unreadableRewindNavigations.length === 0) {
+      if (!replayRepairs && cursorRepairs.length && unreadableRewindNavigations.length === 0) {
         replayRepairs = true;
         invalidateStoredCache();
       }
@@ -1900,7 +1936,7 @@ if (isBrowser) {
               hasRestored = true;
             } else if (touched || (hadSaved === null && retried === null)) {
               if (bufferedRepairs.length > 0) {
-                persistRepairs([...(cursorRepairs ?? []), ...bufferedRepairs].slice(-MAX_STACK_ENTRIES));
+                persistRepairs(bufferedRepairs);
               }
               // Untracked startup navigation, or still unreadable: no physical metadata exists to
               // replay saved history safely. Keep saved data untouched and skip the replay.
