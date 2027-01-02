@@ -476,6 +476,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
               -only-testing:CapacitorUpdaterPluginTests/DeviceIdHelperFastPathTests
+              -only-testing:CapacitorUpdaterPluginTests/ManifestLookupFastPathTests
           - shard: core-c-rest-b
             parallel_testing: '0'
             select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh c
@@ -499,6 +500,7 @@ jobs:
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/SessionKeyRequiredTests
+              -only-testing:CapacitorUpdaterPluginTests/SetSuccessFastPathTests
               -only-testing:CapacitorUpdaterPluginTests/StatsRetryBackoffTests
               -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
               -only-testing:CapacitorUpdaterPluginTests/ZipArchiveReaderTests

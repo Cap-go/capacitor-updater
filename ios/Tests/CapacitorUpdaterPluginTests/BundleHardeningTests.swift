@@ -319,6 +319,9 @@ extension BundleHardeningTests {
             "a/b",
             "a\\b",
             "a\0b",
+            "/\u{0301}nested",
+            "foo/\u{0301}bar",
+            "a\\\u{0301}b",
             root.appendingPathComponent("bundle").path
         ]
         for invalidId in invalidIds {
@@ -327,6 +330,21 @@ extension BundleHardeningTests {
                 "bundleId '\(invalidId)' must be rejected"
             )
         }
+    }
+
+    func testGetCurrentBundleIdRoundTripsCombiningMarkLeadingId() throws {
+        let updater = CapgoUpdater()
+        defer { updater.shutdown() }
+        let saved = UserDefaults.standard.string(forKey: updater.CAP_SERVER_PATH)
+        defer { UserDefaults.standard.set(saved, forKey: updater.CAP_SERVER_PATH) }
+
+        let bundleId = "\u{0301}abc"
+        let bundleDir = try CapgoUpdater.resolveBundleDirectory(libraryDir: libraryDir, bundleId: bundleId)
+        UserDefaults.standard.set(bundleDir.path, forKey: updater.CAP_SERVER_PATH)
+        XCTAssertEqual(updater.getCurrentBundleId(), bundleId)
+
+        UserDefaults.standard.set(bundleDir.path + "/", forKey: updater.CAP_SERVER_PATH)
+        XCTAssertEqual(updater.getCurrentBundleId(), "")
     }
 
     func testDeleteRejectsPathComponentInsideActiveBundle() throws {
@@ -341,6 +359,10 @@ extension BundleHardeningTests {
 
         let deleted = updater.delete(id: "\(bundleId)/index.html")
         XCTAssertFalse(deleted)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexFile.path))
+
+        let combiningDeleted = updater.delete(id: "\(bundleId)/\u{0301}index.html")
+        XCTAssertFalse(combiningDeleted)
         XCTAssertTrue(FileManager.default.fileExists(atPath: indexFile.path))
     }
 
