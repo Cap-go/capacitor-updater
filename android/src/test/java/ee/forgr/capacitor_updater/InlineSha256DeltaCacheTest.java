@@ -16,9 +16,12 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.Comparator;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
@@ -72,18 +75,35 @@ public class InlineSha256DeltaCacheTest {
     }
 
     @After
-    public void tearDown() {
+    public void tearDown() throws IOException {
         if (updater != null) {
             updater.shutdown(false);
         }
         if (tempRoot != null && Files.exists(tempRoot)) {
-            try (var walk = Files.walk(tempRoot)) {
-                walk.sorted(Comparator.reverseOrder()).forEach((path) -> {
-                    try {
-                        Files.deleteIfExists(path);
-                    } catch (IOException ignored) {}
-                });
-            } catch (IOException ignored) {}
+            // The updater can finish deleting a trash entry between directory enumeration and stat.
+            Files.walkFileTree(
+                tempRoot,
+                new SimpleFileVisitor<Path>() {
+                    @Override
+                    public FileVisitResult visitFileFailed(Path file, IOException error) throws IOException {
+                        if (error instanceof NoSuchFileException) return FileVisitResult.CONTINUE;
+                        throw error;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                        Files.deleteIfExists(file);
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
+                        if (error != null) throw error;
+                        Files.deleteIfExists(dir);
+                        return FileVisitResult.CONTINUE;
+                    }
+                }
+            );
         }
     }
 
