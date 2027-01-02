@@ -845,6 +845,49 @@ describe('src/history.ts', () => {
     expect(after.stack.indexOf('/d')).toBeLessThan(after.index);
   });
 
+  it('keeps a newer readable replace after a buffered unreadable replace during a rewind', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    getCallback()!({ enabled: true });
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    env.history.replaceState({}, '', '/d');
+    env.history.replaceState({}, '', '/e');
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+
+    expect(env.browserStack[env.browserIndex]).toBe('/e');
+    const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number };
+    expect(after.stack[after.index]).toBe('/e');
+  });
+
+  it('keeps buffered navigations when the restore read also fails and applies them on recovery', async () => {
+    const { env, get } = await startRewindWithFailedPush();
+    env.sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+    env.sessionStorage.getItem = get;
+    env.history.pushState({}, '', '/e');
+
+    const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number };
+    expect(after.stack[after.index]).toBe('/e');
+    expect(after.stack.slice(-2)).toEqual(['/d', '/e']);
+  });
+
   it('drops buffered unreadable navigations when tracking is disabled', async () => {
     const { env, get, listener } = await startRewindWithFailedPush();
     listener.getCallback()!({ enabled: false });

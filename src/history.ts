@@ -886,6 +886,19 @@ if (isBrowser) {
       restoredEntryCount = 0;
     };
 
+    // Apply navigations buffered while reads failed, in order, on the first successful read.
+    const drainUnreadableNavigations = (stored: StoredHistory): StoredHistory => {
+      if (unreadableRewindNavigations.length === 0) {
+        return stored;
+      }
+      let next = stored;
+      for (const nav of unreadableRewindNavigations) {
+        next = applyNavigationWithMeta(next, nav.url, nav.replace, nav.state).history;
+      }
+      unreadableRewindNavigations = [];
+      return next;
+    };
+
     const record = (replace: boolean) => {
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
@@ -918,24 +931,21 @@ if (isBrowser) {
           abandonPendingRestore();
           return;
         }
-        let base = stored;
-        if (unreadableRewindNavigations.length > 0) {
-          // Keep accepted navigations in order: older buffered ones before this newer one.
-          for (const nav of unreadableRewindNavigations) {
-            base = applyNavigationWithMeta(base, nav.url, nav.replace, nav.state).history;
-          }
-          unreadableRewindNavigations = [];
-        }
-        const result = applyNavigationWithMeta(base, normalized, replace, acceptedState);
+        // Keep accepted navigations in order: older buffered ones before this newer one.
+        const result = applyNavigationWithMeta(drainUnreadableNavigations(stored), normalized, replace, acceptedState);
         writeStored(result.history.stack, result.history.index);
         if (trackPhysicalUntilRestore) {
           updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
         }
         return;
       }
-      const stored = readStored();
+      let stored = readStored();
       if (!stored) {
         return;
+      }
+      if (unreadableRewindNavigations.length > 0) {
+        stored = drainUnreadableNavigations(stored);
+        writeStored(stored.stack, stored.index);
       }
       if (replace && stored.stack.length > 0 && stored.stack.length <= MAX_STACK_ENTRIES) {
         const idx = stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
@@ -1194,12 +1204,9 @@ if (isBrowser) {
         return;
       }
       let stored = readStored();
-      const deferredNavigations = unreadableRewindNavigations;
-      unreadableRewindNavigations = [];
-      if (stored && deferredNavigations.length > 0) {
-        for (const nav of deferredNavigations) {
-          stored = applyNavigationWithMeta(stored, nav.url, nav.replace, nav.state).history;
-        }
+      if (stored && unreadableRewindNavigations.length > 0) {
+        // A failed read keeps the buffer for the next successful read instead of dropping it.
+        stored = drainUnreadableNavigations(stored);
         writeStored(stored.stack, stored.index);
       }
       if (!stored || stored.stack.length === 0) {
