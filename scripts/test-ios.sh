@@ -4,8 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-# Hosted shards pass a simulator destination directly. Skip the cold
-# simctl inventory on shards where pre-Xcode setup consumed 229s of 300s.
+# CI test shards pick a simulator with scripts/ci/select-ios-test-destination.sh
+# and pass it in CAPGO_IOS_TEST_DESTINATION. Without it (local runs and the CI
+# build-for-testing step), fall back to the first available iPhone from simctl.
 destination="${CAPGO_IOS_TEST_DESTINATION:-}"
 if [[ -z "$destination" ]]; then
   simulator_id=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')
