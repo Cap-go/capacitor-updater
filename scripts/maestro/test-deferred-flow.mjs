@@ -82,4 +82,19 @@ for (const args of [
 ]) {
   execFileSync(process.execPath, [fixture, ...args], { timeout: 5000 });
 }
-console.log('Deferred flow checks passed, including original, queued and active recovery states.');
+
+const [, direct] = Bun.YAML.parse(await readFile(new URL('edge-case-recover-direct.yaml', flowDir), 'utf8'));
+const branch = direct.find((step) => step.runFlow?.when)?.runFlow;
+assert.equal(branch?.when.visible, '${DOWNLOADED_PATTERN}');
+assert.equal(branch.commands[0].pressKey, 'Home');
+for (const steps of [direct, branch.commands]) {
+  const launch = steps.findIndex((step) => step === 'launchApp' || step.runFlow === '../helpers/cold-launch-app.yaml');
+  assert.equal(steps[launch - 1]?.runScript, 'edge-case-mark-launch.js');
+  assert.deepEqual(steps[launch + 1]?.runScript, recovery[relaunch + 1].runScript, 'Poll the host before querying the WebView');
+}
+assert.deepEqual(direct.find((step) => step.extendedWaitUntil)?.extendedWaitUntil, {
+  visible: '${APPLIED_PATTERN}|${DOWNLOADED_PATTERN}',
+  timeout: '${output.remainingSummaryMs}',
+});
+assert.deepEqual(direct.at(-1), recovery[relaunch + 2], 'Both direct recovery paths must prove the active release');
+console.log('Deferred and direct recovery flow checks passed.');
