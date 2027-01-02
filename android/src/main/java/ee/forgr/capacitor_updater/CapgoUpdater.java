@@ -2614,18 +2614,7 @@ public class CapgoUpdater {
                 this.sendStats("unzip_fail");
                 throw limitError;
             }
-            return unzip(
-                id,
-                zipFile,
-                dest,
-                bufferSize,
-                retryMaxBytes,
-                MAX_UNZIP_ENTRIES,
-                stopped,
-                true,
-                progressFloor,
-                extractedHashes
-            );
+            return unzip(id, zipFile, dest, bufferSize, retryMaxBytes, MAX_UNZIP_ENTRIES, stopped, true, progressFloor, extractedHashes);
         }
     }
 
