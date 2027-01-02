@@ -9870,61 +9870,11 @@ import UIKit
         if bundlePath.isEmpty {
             return BundleInfo.ID_BUILTIN
         }
+        // Split on the last UTF-8 `/` so an id that starts with a combining mark stays one component.
+        // A trailing slash still yields the empty last component, matching `components(separatedBy:)`.
         let utf8 = bundlePath.utf8
-        if let extracted = utf8.withContiguousStorageIfAvailable({ buffer -> String in
-            var index = buffer.count
-            while index > 0 {
-                index &-= 1
-                if buffer[index] == 0x2F {
-                    // A non-ASCII byte immediately before (e.g. Unicode Prepend like U+0600) or
-                    // after (e.g. combining mark) "/" can form a grapheme cluster with "/"; defer
-                    // to Foundation's split to preserve exact parity.
-                    if index > 0 && buffer[index &- 1] >= 0x80 {
-                        let start = index &+ 1
-                        if start == buffer.count {
-                            return ""
-                        }
-                        return String(decoding: buffer[start..<buffer.count], as: UTF8.self)
-                    }
-                    let start = index &+ 1
-                    if start == buffer.count {
-                        return ""
-                    }
-                    // A non-ASCII byte right after "/" may be a combining mark attached to "/".
-                    // Keep the UTF-8 tail so the id stays one path component.
-                    if buffer[start] >= 0x80 {
-                        return String(decoding: buffer[start..<buffer.count], as: UTF8.self)
-                    }
-                    if let tail = String(bytes: buffer[start..<buffer.count], encoding: .utf8) {
-                        return tail
-                    }
-                    return bundlePath.components(separatedBy: "/").last ?? bundlePath
-                }
-            }
-            return bundlePath
-        }) {
-            return extracted
-        }
-        var index = utf8.endIndex
-        while index > utf8.startIndex {
-            utf8.formIndex(before: &index)
-            if utf8[index] == 0x2F {
-                if index > utf8.startIndex && utf8[utf8.index(before: index)] >= 0x80 {
-                    let afterSlash = utf8.index(after: index)
-                    if afterSlash == utf8.endIndex {
-                        return ""
-                    }
-                    return String(bundlePath[afterSlash...])
-                }
-                let afterSlash = utf8.index(after: index)
-                if afterSlash == utf8.endIndex {
-                    return ""
-                }
-                if utf8[afterSlash] >= 0x80 {
-                    return String(bundlePath[afterSlash...])
-                }
-                return String(bundlePath[afterSlash...])
-            }
+        if let lastSlash = utf8.lastIndex(of: 0x2F) {
+            return String(bundlePath[utf8.index(after: lastSlash)...])
         }
         return bundlePath
     }
