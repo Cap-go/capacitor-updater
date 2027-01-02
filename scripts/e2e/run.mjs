@@ -64,10 +64,12 @@ const device = createDevice(platform, { port: defaultPort });
 const results = [];
 const startedAll = Date.now();
 
-await server.start();
 try {
   console.log(`Preparing ${platform} device`);
   await device.prepare();
+  // Start the server once the device is up: a booting simulator saturates the runner, and the
+  // server start must not compete with it.
+  await server.start();
 
   for (const id of selected) {
     const { app, run } = e2eScenarios[id];
