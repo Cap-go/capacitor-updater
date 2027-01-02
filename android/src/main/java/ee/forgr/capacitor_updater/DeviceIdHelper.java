@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -51,8 +52,25 @@ public class DeviceIdHelper {
     private static final String DEVICE_ID_KEY = "deviceId";
     private static final String IV_KEY = "iv";
     private static final int GCM_TAG_LENGTH = 128;
+
+    private static final class CachedKeystoreEntry {
+
+        final String encryptedDeviceId;
+        final String iv;
+        final String deviceId;
+
+        CachedKeystoreEntry(String encryptedDeviceId, String iv, String deviceId) {
+            this.encryptedDeviceId = encryptedDeviceId;
+            this.iv = iv;
+            this.deviceId = deviceId;
+        }
+    }
+
     // Tracks an ID whose legacy SharedPreferences.commit() failed so same-process retries do not mistake it for durable.
     private static String unpersistedLegacyDeviceId = null;
+    // Memoizes decrypted Keystore device IDs per SharedPreferences instance, validated against the
+    // live ciphertext and IV so any clear or mutation in preferences transparently falls back to Keystore.
+    private static final WeakHashMap<SharedPreferences, CachedKeystoreEntry> keystoreCache = new WeakHashMap<>();
     // Process-local cache of validated Keystore-synced mirror values keyed by no-backup mirror file path.
     private static final Map<String, String> cachedMirroredIdsByPath = new HashMap<>();
 
@@ -76,6 +94,13 @@ public class DeviceIdHelper {
     static synchronized void resetPersistenceStateForTesting() {
         unpersistedLegacyDeviceId = null;
         cachedMirroredIdsByPath.clear();
+        keystoreCache.clear();
+    }
+
+    /** Drops the no-backup mirror (file and process cache) so tests can exercise the Keystore path. */
+    static synchronized void clearNoBackupMirrorForTesting(Context context) {
+        File mirrorFile = resolveMirrorFile(context);
+        clearNoBackupMirror(mirrorFile, mirrorFile != null ? mirrorFile.getAbsolutePath() : null);
     }
 
     /**
@@ -181,11 +206,23 @@ public class DeviceIdHelper {
     private static String getDeviceIdFromKeystore(Context context) {
         try {
             SharedPreferences prefs = context.getSharedPreferences(DEVICE_ID_PREFS, Context.MODE_PRIVATE);
+            if (prefs == null) {
+                return null;
+            }
             String encryptedDeviceId = prefs.getString(DEVICE_ID_KEY, null);
             String ivString = prefs.getString(IV_KEY, null);
 
             if (encryptedDeviceId == null || ivString == null) {
+                keystoreCache.remove(prefs);
                 return null;
+            }
+
+            CachedKeystoreEntry cached = keystoreCache.get(prefs);
+            if (cached != null && encryptedDeviceId.equals(cached.encryptedDeviceId) && ivString.equals(cached.iv)) {
+                return cached.deviceId;
+            }
+            if (cached != null) {
+                keystoreCache.remove(prefs);
             }
 
             // Get the encryption key from Keystore
@@ -203,7 +240,13 @@ public class DeviceIdHelper {
             cipher.init(Cipher.DECRYPT_MODE, key, spec);
 
             byte[] decryptedBytes = cipher.doFinal(encryptedBytes);
-            return new String(decryptedBytes, StandardCharsets.UTF_8);
+            String decrypted = new String(decryptedBytes, StandardCharsets.UTF_8);
+            if (!decrypted.isEmpty()) {
+                String normalized = decrypted.toLowerCase(Locale.ROOT);
+                keystoreCache.put(prefs, new CachedKeystoreEntry(encryptedDeviceId, ivString, normalized));
+                return normalized;
+            }
+            return decrypted;
         } catch (Exception e) {
             return null;
         }
@@ -233,14 +276,17 @@ public class DeviceIdHelper {
 
         // Store encrypted device ID and IV in SharedPreferences
         SharedPreferences prefs = context.getSharedPreferences(DEVICE_ID_PREFS, Context.MODE_PRIVATE);
-        boolean committed = prefs
-            .edit()
-            .putString(DEVICE_ID_KEY, android.util.Base64.encodeToString(encryptedBytes, android.util.Base64.DEFAULT))
-            .putString(IV_KEY, android.util.Base64.encodeToString(iv, android.util.Base64.DEFAULT))
-            .commit();
+        if (prefs == null) {
+            throw new IOException("Encrypted device ID SharedPreferences unavailable");
+        }
+        String encodedDeviceId = android.util.Base64.encodeToString(encryptedBytes, android.util.Base64.DEFAULT);
+        String encodedIv = android.util.Base64.encodeToString(iv, android.util.Base64.DEFAULT);
+        boolean committed = prefs.edit().putString(DEVICE_ID_KEY, encodedDeviceId).putString(IV_KEY, encodedIv).commit();
         if (!committed) {
+            keystoreCache.remove(prefs);
             throw new IOException("Failed to commit encrypted device ID");
         }
+        keystoreCache.put(prefs, new CachedKeystoreEntry(encodedDeviceId, encodedIv, deviceId.toLowerCase(Locale.ROOT)));
     }
 
     /**

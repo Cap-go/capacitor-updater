@@ -72,10 +72,18 @@ final class BuiltinHashesTests: XCTestCase {
             for file in cached { try? manager.removeItem(at: file) }
         }
         for file in cached { try payload.write(to: file) }
-        for name in names.suffix(2) { try payload.write(to: builtinFolder.appendingPathComponent(name)) }
-        try writeHashTable(files: [names[2]: hash, names[3]: hash])
+        // Builtin files use a distinct hash: same-hash entries are coalesced, so a cache hit would satisfy them too.
+        let builtinPayload = Data("builtin-\(prefix)".utf8)
+        let builtinHasher = CryptoCipher.RunningChecksum()
+        builtinHasher.update(builtinPayload)
+        let builtinHash = builtinHasher.hex()
+        for name in names.suffix(2) { try builtinPayload.write(to: builtinFolder.appendingPathComponent(name)) }
+        try writeHashTable(files: [names[2]: builtinHash, names[3]: builtinHash])
 
-        let manifest = names.map { ManifestEntry(file_name: $0, file_hash: hash, download_url: server.baseURL.absoluteString) }
+        let manifest = names.enumerated().map { index, name in
+            ManifestEntry(file_name: name, file_hash: index < 2 ? hash : builtinHash, download_url: server.baseURL.absoluteString)
+        }
+        let expectedPayloads = Dictionary(uniqueKeysWithValues: names.enumerated().map { ($1, $0 < 2 ? payload : builtinPayload) })
         for (entries, expectedLoads) in [(Array(manifest.prefix(2)), 0), (manifest, 1)] {
             let bundle = try implementation.downloadManifest(manifest: entries, version: "1.0.\(expectedLoads)", sessionKey: "")
             defer { _ = implementation.delete(id: bundle.getId(), removeInfo: true) }
@@ -85,7 +93,7 @@ final class BuiltinHashesTests: XCTestCase {
             for entry in entries {
                 let name = try XCTUnwrap(entry.file_name)
                 let target = try CapgoUpdater.resolveManifestTargetPath(baseDirectory: directory, fileName: name)
-                XCTAssertEqual(try Data(contentsOf: target), payload)
+                XCTAssertEqual(try Data(contentsOf: target), expectedPayloads[name])
             }
         }
     }

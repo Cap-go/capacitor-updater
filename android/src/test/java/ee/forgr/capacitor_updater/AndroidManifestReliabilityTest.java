@@ -422,6 +422,90 @@ public class AndroidManifestReliabilityTest {
     }
 
     @Test
+    public void resumedSmallResponseReservesFullBufferOrUsesLeanWriter() throws Exception {
+        checkResumedBuffer(ManifestConcurrency.TRANSFER_BUFFER_BYTES, CryptoCipher.ioBufferBytes(), 0);
+        // Enough for the declared tail, but not the normal disk writer. No permits should be taken.
+        checkResumedBuffer(4096, ManifestConcurrency.LEAN_BUFFER_BYTES, 4096);
+    }
+
+    private void checkResumedBuffer(int available, int expectedBuffer, int remainingDuringRead) throws Exception {
+        UUID id = UUID.randomUUID();
+        DownloadService worker = createWorker(id, "resume", "capgo_manifest_resume", "1.0.0", 0, false);
+        ManifestConcurrency policy = new ManifestConcurrency(false, 256);
+        Field field = DownloadService.class.getDeclaredField("manifestConcurrency");
+        field.setAccessible(true);
+        field.set(worker, policy);
+        String name = "resume-" + available + ".js";
+        byte[] body = new byte[4097];
+        body[0] = 1;
+        body[4096] = 2;
+        String hash = sha256(body);
+        File cache = new File(appContext.getCacheDir(), "capgo_downloads");
+        File partial = DownloadService.manifestPartialFile(cache, id.toString(), hash, name);
+        try {
+            assertTrue(policy.tryReserveMemory(policy.availableMemory() - available));
+            Files.createDirectories(cache.toPath());
+            Files.write(partial.toPath(), Arrays.copyOf(body, 1));
+            InputStream tail = new java.io.ByteArrayInputStream(body, 1, 4096) {
+                @Override
+                public int read(byte[] buffer, int offset, int length) {
+                    assertEquals(remainingDuringRead, policy.availableMemory());
+                    return super.read(buffer, offset, length);
+                }
+            };
+            DownloadService.sharedClient = originalClient
+                .newBuilder()
+                .addInterceptor((chain) -> {
+                    assertEquals("bytes=1-", chain.request().header("Range"));
+                    return new Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_2)
+                        .code(206)
+                        .message("Partial Content")
+                        .header("Content-Range", "bytes 1-4096/4097")
+                        .header("Content-Length", "4096")
+                        .body(ResponseBody.create(Okio.buffer(Okio.source(tail)), MediaType.get("application/octet-stream"), 4096))
+                        .build();
+                })
+                .build();
+            File target = new File(tempRoot, name);
+            int localSlots = policy.availableLocalWork();
+            AtomicBoolean copied = new AtomicBoolean();
+            try (
+                MockedStatic<DownloadService> service = Mockito.mockStatic(DownloadService.class, (invocation) -> {
+                    if (invocation.getMethod().getName().equals("writeFileAtomic")) {
+                        assertEquals(available, policy.availableMemory());
+                        assertEquals(localSlots - 1, policy.availableLocalWork());
+                        copied.set(true);
+                    }
+                    return invocation.callRealMethod();
+                })
+            ) {
+                invokeDownloadAndVerify(worker, "https://cdn.example.test/" + name, target, hash, false, name);
+                service.verify(() ->
+                    DownloadService.writeHttpBody(
+                        eq(partial),
+                        any(InputStream.class),
+                        eq(206),
+                        eq(1L),
+                        any(),
+                        any(),
+                        Mockito.anyLong(),
+                        eq(expectedBuffer)
+                    )
+                );
+            }
+            assertTrue(copied.get());
+            assertEquals(localSlots, policy.availableLocalWork());
+            assertArrayEquals(body, Files.readAllBytes(target.toPath()));
+            assertEquals(available, policy.availableMemory());
+        } finally {
+            policy.executor().shutdownNow();
+            Files.deleteIfExists(partial.toPath());
+        }
+    }
+
+    @Test
     public void truncatedInlineBrotliPlainAndSubrange206ResumeWithoutFakeErrors() throws Exception {
         installStatsCapturePlugin(STATS_URL, false);
 

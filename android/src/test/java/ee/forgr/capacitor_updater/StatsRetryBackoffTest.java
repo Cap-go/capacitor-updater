@@ -9,8 +9,14 @@ import static org.mockito.Mockito.mock;
 
 import android.content.Context;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -27,6 +33,7 @@ import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
 import okhttp3.mockwebserver.SocketPolicy;
 import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -35,6 +42,7 @@ import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
 
 /** Drives the stats queue one simulated second at a time. */
 @RunWith(RobolectricTestRunner.class)
@@ -472,6 +480,287 @@ public class StatsRetryBackoffTest {
         final List<String> saved = persistedActions();
         Collections.sort(saved);
         assertEquals(List.of("a", "download_fail"), saved);
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void persistPendingStatsSkipsRedundantWritesAndRetriesFailures() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.restorePendingStats();
+
+        // 1. Clean/empty repeated persists perform 0 disk writes and leave file absent.
+        for (int i = 0; i < 20; i++) updater.persistPendingStats();
+        assertFalse(pendingFile().exists());
+
+        // 2. Enqueue marks dirty and writes once; repeated calls leave file key and mtime untouched.
+        updater.enqueuePendingStatsEventForTests("queued");
+        updater.persistPendingStats();
+        assertEquals(List.of("queued"), persistedActions());
+        final BasicFileAttributes savedAttrs = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        for (int i = 0; i < 20; i++) updater.persistPendingStats();
+        final BasicFileAttributes afterRepeat = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        assertEquals(savedAttrs.fileKey(), afterRepeat.fileKey());
+        assertEquals(savedAttrs.lastModifiedTime(), afterRepeat.lastModifiedTime());
+
+        // 3. Flushing to empty writes [] once; subsequent calls perform 0 disk writes.
+        tick(updater);
+        assertEquals(List.of(), persistedActions());
+        final BasicFileAttributes emptyAttrs = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        for (int i = 0; i < 20; i++) updater.persistPendingStats();
+        final BasicFileAttributes afterEmptyRepeat = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        assertEquals(emptyAttrs.fileKey(), afterEmptyRepeat.fileKey());
+        assertEquals(emptyAttrs.lastModifiedTime(), afterEmptyRepeat.lastModifiedTime());
+
+        // 4. Failed persist keeps dirty flag set so the next persistPendingStats retries and succeeds.
+        updater.enqueuePendingStatsEventForTests("retried");
+        updater.documentsDir = new File(directory, "missing/dir");
+        updater.persistPendingStats();
+        assertEquals(List.of(), persistedActions());
+        updater.documentsDir = directory;
+        updater.persistPendingStats();
+        assertEquals(List.of("retried"), persistedActions());
+
+        // 5. Restoring a clean non-empty file immediately skips redundant persists,
+        //    and external modification or deletion invalidates the clean-skip.
+        final CapgoUpdater restored = newUpdater();
+        restored.restorePendingStats();
+        assertEquals(List.of("retried"), restored.pendingStatsActionsForTests());
+        final BasicFileAttributes restoredAttrs = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        for (int i = 0; i < 10; i++) restored.persistPendingStats();
+        final BasicFileAttributes afterRestorePersist = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        assertEquals(restoredAttrs.fileKey(), afterRestorePersist.fileKey());
+        assertEquals(restoredAttrs.lastModifiedTime(), afterRestorePersist.lastModifiedTime());
+
+        Files.writeString(pendingFile().toPath(), "[]");
+        restored.persistPendingStats();
+        assertEquals(List.of("retried"), persistedActions());
+
+        assertTrue(pendingFile().delete());
+        restored.persistPendingStats();
+        assertEquals(List.of("retried"), persistedActions());
+    }
+
+    @Test
+    public void restorePrunesOnlyAbandonedStatsStagingFiles() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final String prefix = pendingFile().getName() + ".";
+        final File legacy = new File(directory, prefix + "tmp");
+        final File orphan = new File(directory, prefix + java.util.UUID.randomUUID() + ".tmp");
+        final File fresh = new File(directory, prefix + java.util.UUID.randomUUID() + ".tmp");
+        final File unrelated = new File(directory, prefix + "other.tmp");
+        final File own = CapgoUpdater.pendingStatsTempFile(directory);
+        for (final File file : List.of(legacy, orphan, unrelated, own)) {
+            assertTrue(file.createNewFile());
+            assertTrue(file.setLastModified(1000000L));
+        }
+        assertTrue(fresh.createNewFile());
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"kept\"}]");
+        updater.restorePendingStats();
+        assertFalse(legacy.exists());
+        assertFalse(orphan.exists());
+        assertTrue(fresh.exists());
+        assertTrue(unrelated.exists());
+        assertTrue(own.exists());
+        assertEquals(List.of("kept"), updater.pendingStatsActionsForTests());
+        assertEquals(List.of("kept"), persistedActions());
+    }
+
+    @Test
+    public void restoreLeavesEvenAnOldLockedStatsWriteAlone() throws Exception {
+        final File active = new File(directory, pendingFile().getName() + "." + java.util.UUID.randomUUID() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(active); FileLock lock = out.getChannel().lock()) {
+            out.write(42);
+            assertTrue(active.setLastModified(1000000L));
+            newUpdater().restorePendingStats();
+            assertTrue(lock.isValid());
+            assertTrue(active.exists());
+        }
+    }
+
+    @Test
+    @Config(sdk = 24)
+    public void legacyAndroidPersistsWithoutNioAttributes() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"aaa\"}]");
+        updater.restorePendingStats();
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"bbb\"}]");
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void restoreDoesNotCacheAReplacementMadeAfterReading() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"original\"}]");
+        final File replacement = temporary.newFile();
+        Files.writeString(replacement.toPath(), "[]");
+        updater.afterPendingStatsReadForTests = () -> assertTrue(replacement.renameTo(pendingFile()));
+        updater.restorePendingStats();
+        assertEquals(List.of("original"), updater.pendingStatsActionsForTests());
+        assertEquals(List.of(), persistedActions());
+        updater.persistPendingStats();
+        assertEquals(List.of("original"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void writeDoesNotCacheAReplacementMadeAfterRename() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.restorePendingStats();
+        updater.enqueuePendingStatsEventForTests("original");
+        final File replacement = temporary.newFile();
+        Files.writeString(replacement.toPath(), "[]");
+        updater.afterPendingStatsRenameForTests = () -> assertTrue(replacement.renameTo(pendingFile()));
+        updater.persistPendingStats();
+        updater.afterPendingStatsRenameForTests = null;
+        assertEquals(List.of(), persistedActions());
+        updater.persistPendingStats();
+        assertEquals(List.of("original"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void equalSizeInPlaceRewriteWithinOneMillisecondInvalidatesStamp() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final Path path = pendingFile().toPath();
+        Files.writeString(path, "[{\"action\":\"aaa\"}]");
+        Files.setLastModifiedTime(path, FileTime.from(1000000100L, TimeUnit.MICROSECONDS));
+        final FileTime before = Files.getLastModifiedTime(path);
+        updater.restorePendingStats();
+        Files.writeString(path, "[{\"action\":\"bbb\"}]");
+        Files.setLastModifiedTime(path, FileTime.from(1000000900L, TimeUnit.MICROSECONDS));
+        final FileTime after = Files.getLastModifiedTime(path);
+        assertEquals(before.toMillis(), after.toMillis());
+        org.junit.Assume.assumeFalse("filesystem lacks sub-millisecond precision", before.equals(after));
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void equalSizeInPlaceRewriteRestoringExactTimeIsPersisted() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final Path path = pendingFile().toPath();
+        Files.writeString(path, "[{\"action\":\"aaa\"}]");
+        final FileTime before = Files.getLastModifiedTime(path);
+        updater.restorePendingStats();
+        // Same inode, size and exact modification time: only the bytes differ.
+        Files.writeString(path, "[{\"action\":\"bbb\"}]");
+        Files.setLastModifiedTime(path, before);
+        assertEquals(before, Files.getLastModifiedTime(path));
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void equalSizeInPlaceRewriteAfterOwnWriteRestoringExactTimeIsPersisted() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.enqueuePendingStatsEventForTests("aaa");
+        updater.persistPendingStats();
+        final Path path = pendingFile().toPath();
+        final String written = Files.readString(path);
+        final FileTime before = Files.getLastModifiedTime(path);
+        Files.writeString(path, written.replace("aaa", "bbb"));
+        Files.setLastModifiedTime(path, before);
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void equalSizeReplacementWithIdenticalTimeInvalidatesStampByIdentity() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final Path path = pendingFile().toPath();
+        Files.writeString(path, "[{\"action\":\"aaa\"}]");
+        final BasicFileAttributes before = Files.readAttributes(path, BasicFileAttributes.class);
+        org.junit.Assume.assumeNotNull(before.fileKey());
+        updater.restorePendingStats();
+        final File replacement = temporary.newFile();
+        Files.writeString(replacement.toPath(), "[{\"action\":\"bbb\"}]");
+        Files.setLastModifiedTime(replacement.toPath(), before.lastModifiedTime());
+        assertTrue(replacement.renameTo(pendingFile()));
+        assertEquals(before.lastModifiedTime(), Files.getLastModifiedTime(path));
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void cachedEmptyOverwrittenExternallyIsCleared() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.restorePendingStats();
+        updater.persistPendingStats();
+        assertFalse(pendingFile().exists());
+
+        // External write after clean-absent empty state must be cleared to [].
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"stale_absent\",\"timestamp\":1}]");
+        updater.persistPendingStats();
+        assertEquals(List.of(), persistedActions());
+
+        // External write after flush-to-empty must also be invalidated and cleared to [].
+        updater.enqueuePendingStatsEventForTests("live");
+        tick(updater);
+        assertEquals(List.of(), persistedActions());
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"already_sent\",\"timestamp\":2}]");
+        updater.persistPendingStats();
+        assertEquals(List.of(), persistedActions());
+
+        // Out-of-band backup file appearing while cached empty must also be cleared.
+        final File backup = new File(pendingFile().getAbsolutePath() + ".bak");
+        Files.writeString(backup.toPath(), "[{\"action\":\"stale_bak\",\"timestamp\":3}]");
+        updater.persistPendingStats();
+        assertFalse(backup.exists());
+        assertEquals(List.of(), persistedActions());
+    }
+
+    @Test
+    public void adoptPendingStatsOverflowPreservesOrderCapAndRollback() throws Exception {
+        final Method adopt = CapgoUpdater.class.getDeclaredMethod("adoptPendingStats", List.class);
+        adopt.setAccessible(true);
+        final CapgoUpdater live = newUpdater();
+        final CapgoUpdater challenger = newUpdater();
+        live.claimStatsOwnership();
+        try {
+            // Seed 150 existing events, then adopt a 2,000-event burst; newest 200 incoming must win in order.
+            for (int i = 0; i < 150; i++) live.enqueuePendingStatsEventForTests("seed_" + i);
+            final List<JSONObject> burst = new ArrayList<>(2000);
+            for (int i = 0; i < 2000; i++) {
+                burst.add(new JSONObject().put("action", "burst_" + i).put("timestamp", i + 1));
+            }
+            assertTrue((boolean) adopt.invoke(live, burst));
+            final List<String> expectedBurst = new ArrayList<>(200);
+            for (int i = 1800; i < 2000; i++) expectedBurst.add("burst_" + i);
+            assertEquals(expectedBurst, live.pendingStatsActionsForTests());
+            assertEquals(expectedBurst, persistedActions());
+
+            // Partial eviction: adopt 50 events into full 200-item queue -> oldest 50 dropped, 150 kept + 50 new.
+            final List<JSONObject> partial = new ArrayList<>(50);
+            for (int i = 0; i < 50; i++) {
+                partial.add(new JSONObject().put("action", "partial_" + i).put("timestamp", 3000 + i));
+            }
+            assertTrue((boolean) adopt.invoke(live, partial));
+            final List<String> expectedPartial = new ArrayList<>(200);
+            for (int i = 1850; i < 2000; i++) expectedPartial.add("burst_" + i);
+            for (int i = 0; i < 50; i++) expectedPartial.add("partial_" + i);
+            assertEquals(expectedPartial, live.pendingStatsActionsForTests());
+            assertEquals(expectedPartial, persistedActions());
+
+            // Rejected 500-event overflow must roll back completely and restore all 200 displaced events in order.
+            final List<JSONObject> rejected = new ArrayList<>(500);
+            for (int i = 0; i < 500; i++) {
+                rejected.add(new JSONObject().put("action", "rejected_" + i).put("timestamp", 4000 + i));
+            }
+            CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = challenger::claimStatsOwnership;
+            assertFalse((boolean) adopt.invoke(live, rejected));
+            assertEquals(expectedPartial, live.pendingStatsActionsForTests());
+        } finally {
+            CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = null;
+            challenger.releaseStatsOwnership();
+            live.releaseStatsOwnership();
+            setStatic("statsOwner", null);
+        }
     }
 
     private void assertHourLongOutageBacksOff(final CapgoUpdater updater) throws Exception {

@@ -492,6 +492,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
+              -only-testing:CapacitorUpdaterPluginTests/MissingBundleFilesParallelTests
               -only-testing:CapacitorUpdaterPluginTests/DeviceIdHelperFastPathTests
               -only-testing:CapacitorUpdaterPluginTests/ManifestLookupFastPathTests
           - shard: rest-b
@@ -502,6 +503,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ListChannelsTests
               -only-testing:CapacitorUpdaterPluginTests/LoggerSecurityTests
               -only-testing:CapacitorUpdaterPluginTests/ManifestCacheCleanupTests
+              -only-testing:CapacitorUpdaterPluginTests/ManifestHashSingleflightTests
               -only-testing:CapacitorUpdaterPluginTests/PendingDeleteStoreTests
               -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
           - shard: rest-c
@@ -509,6 +511,7 @@ jobs:
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/NativeContractTests
               -only-testing:CapacitorUpdaterPluginTests/NetworkTransportTests
+              -only-testing:CapacitorUpdaterPluginTests/PreviewLookupPerformanceTests
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
               -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
               -only-testing:CapacitorUpdaterPluginTests/ZipAndManifestPreflightFastPathTests

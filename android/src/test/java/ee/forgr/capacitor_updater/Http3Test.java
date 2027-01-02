@@ -327,6 +327,8 @@ public class Http3Test {
         assertEquals(Protocol.HTTP_2, Http3.protocolFor("h2"));
         assertEquals(Protocol.HTTP_1_0, Http3.protocolFor("http/1.0"));
         assertEquals(Protocol.HTTP_1_1, Http3.protocolFor("http/1.1"));
+        assertEquals(Protocol.HTTP_1_1, Http3.protocolFor("h3-unknown"));
+        assertEquals(Protocol.HTTP_1_1, Http3.protocolFor("quic-unknown"));
         assertEquals(Protocol.HTTP_1_1, Http3.protocolFor(""));
         assertEquals(Protocol.HTTP_1_1, Http3.protocolFor(null));
     }
@@ -424,6 +426,36 @@ public class Http3Test {
             fail("expected a timeout");
         } catch (SocketTimeoutException expected) {
             verify(request).cancel();
+        }
+    }
+
+    @Test
+    public void engineRedirectPinsManifestEvenIfTheFinalResponseIsMultiplexed() throws Exception {
+        ManifestConcurrency policy = new ManifestConcurrency(false, 5000);
+        try {
+            Request original = download(FILE_URL).newBuilder().tag(ManifestConcurrency.class, policy).build();
+            HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(
+                FILE_URL,
+                null,
+                new HttpEngineTransport.Liveness(),
+                Http3.STALL_MS,
+                original
+            );
+            UrlRequest request = mock(UrlRequest.class);
+            call.start(request);
+            for (int i = 0; i < ManifestConcurrency.MULTIPLEXED_PROBE_RESPONSES; i++) policy.observe(Protocol.HTTP_2);
+            assertEquals(256, policy.limit());
+            call.onRedirectReceived(request, info(), "https://edge.example.net/file");
+            verify(request).followRedirect();
+            assertEquals(32, policy.limit());
+            UrlResponseInfo storage = info();
+            when(storage.getNegotiatedProtocol()).thenReturn("h2");
+            call.onResponseStarted(request, storage);
+            policy.observe(Http3.protocolFor(call.awaitResponse(1000).getNegotiatedProtocol()));
+            for (int i = 0; i < ManifestConcurrency.MULTIPLEXED_PROBE_RESPONSES; i++) policy.observe(Protocol.HTTP_2);
+            assertEquals(32, policy.limit());
+        } finally {
+            policy.executor().shutdownNow();
         }
     }
 
