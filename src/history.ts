@@ -292,35 +292,62 @@ if (isBrowser) {
     // A native reload may land at /, so remember the accepted route independently
     // of the unreadable stack. Only trust a duplicate's index after matching every entry.
     type CursorRepair = { url: string; index: number | null; replace?: boolean };
-    let cursorStatus: 'clean' | 'stale' | CursorRepair | undefined;
-    const markCursorStale = (url: string, replace?: boolean, previous?: StoredHistory | null) => {
-      cursorStatus = 'stale';
-      const current = previous ? getNavigationEntryIndex(win) : null;
-      const index =
-        previous && current !== null && matchesNavigationStack(win, previous.stack, current) ? current : null;
+    let cursorRepairs: CursorRepair[] | undefined;
+    let replayRepairs = false;
+    const appendRepair = (repairs: CursorRepair[], { url, index, replace }: CursorRepair) => {
+      const last = repairs[repairs.length - 1];
+      if (replace && last?.replace !== undefined) {
+        // Replacing a failed push changes its destination, not its effect on Back.
+        last.url = url;
+      } else {
+        repairs.push({ url, index, replace });
+        if (repairs.length > MAX_STACK_ENTRIES) {
+          repairs.shift();
+        }
+      }
+    };
+
+    const persistRepairs = (repairs: CursorRepair[]) => {
+      cursorRepairs = repairs;
+      replayRepairs = false;
       try {
-        window.sessionStorage.setItem(STALE_CURSOR_KEY, JSON.stringify({ url, index, replace }));
+        window.sessionStorage.setItem(STALE_CURSOR_KEY, JSON.stringify(cursorRepairs));
       } catch {
         // Storage may reject writes as well as reads.
       }
     };
 
-    const parseCursor = (raw: string | null): CursorRepair | 'clean' => {
+    const markCursorStale = (url: string, replace?: boolean, previous?: StoredHistory | null) => {
+      const current = previous ? getNavigationEntryIndex(win) : null;
+      const index =
+        previous && current !== null && matchesNavigationStack(win, previous.stack, current) ? current : null;
+      cursorRepairs ??= [];
+      appendRepair(cursorRepairs, { url, index, replace });
+      persistRepairs(cursorRepairs);
+    };
+
+    const parseRepairs = (raw: string | null): CursorRepair[] => {
       if (raw) {
         try {
-          const marker = JSON.parse(raw);
-          if (typeof marker?.url === 'string' && /^\/(?![/\\])/.test(marker.url)) {
-            return {
-              url: marker.url,
-              index: Number.isInteger(marker.index) ? marker.index : null,
-              replace: typeof marker.replace === 'boolean' ? marker.replace : undefined,
-            };
+          const markers = JSON.parse(raw);
+          if (
+            Array.isArray(markers) &&
+            markers.length <= MAX_STACK_ENTRIES &&
+            markers.every(
+              (marker) =>
+                typeof marker?.url === 'string' &&
+                /^\/(?![/\\])/.test(marker.url) &&
+                (marker.index === null || Number.isInteger(marker.index)) &&
+                (marker.replace === undefined || typeof marker.replace === 'boolean'),
+            )
+          ) {
+            return markers;
           }
         } catch {
           // A malformed marker must not prevent restoring a valid stack.
         }
       }
-      return 'clean';
+      return [];
     };
 
     // null means the read failed. Only a successful read can establish an empty stack.
@@ -328,8 +355,9 @@ if (isBrowser) {
       let raw: string | null;
       try {
         raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
-        if (cursorStatus === undefined) {
-          cursorStatus = parseCursor(window.sessionStorage.getItem(STALE_CURSOR_KEY));
+        if (!cursorRepairs) {
+          cursorRepairs = parseRepairs(window.sessionStorage.getItem(STALE_CURSOR_KEY));
+          replayRepairs = cursorRepairs.length > 0;
         }
       } catch {
         invalidateStoredCache();
@@ -351,15 +379,16 @@ if (isBrowser) {
           // Malformed JSON falls back to empty stack.
         }
       }
-      if (typeof cursorStatus === 'object' && next.stack.length > 0) {
-        const { url, index, replace } = cursorStatus;
-        if (replace !== undefined) {
-          next = applyNavigationToStack(next, url, replace);
-        } else {
-          next =
-            index !== null && next.stack[index] === url
-              ? { stack: next.stack, index }
-              : applyPopstateToStack(next, url);
+      if (replayRepairs) {
+        for (const { url, index, replace } of cursorRepairs) {
+          if (replace !== undefined) {
+            next = applyNavigationToStack(next, url, replace);
+          } else {
+            next =
+              index !== null && next.stack[index] === url
+                ? { stack: next.stack, index }
+                : applyPopstateToStack(next, url);
+          }
         }
       }
       cachedRaw = raw;
@@ -395,9 +424,10 @@ if (isBrowser) {
         window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
         cachedStored = { stack, index };
         cachedRaw = payload;
-        if (cursorStatus === 'stale' || typeof cursorStatus === 'object') {
+        if (cursorRepairs?.length) {
           window.sessionStorage.removeItem(STALE_CURSOR_KEY);
-          cursorStatus = 'clean';
+          cursorRepairs = [];
+          replayRepairs = false;
         }
       } catch {
         // Storage might be unavailable; fail silently and drop cache so future reads stay accurate.
@@ -423,7 +453,8 @@ if (isBrowser) {
       try {
         window.sessionStorage.removeItem(HISTORY_STORAGE_KEY);
         window.sessionStorage.removeItem(STALE_CURSOR_KEY);
-        cursorStatus = 'clean';
+        cursorRepairs = [];
+        replayRepairs = false;
       } catch {
         // ignore
       }
@@ -496,6 +527,7 @@ if (isBrowser) {
     let pendingNativeFlag = false;
     let pendingHadSavedHistory: boolean | null = false;
     let pendingTouched = false;
+    let pendingRepairs: CursorRepair[] = [];
     let pendingHistory: StoredHistory = { stack: [], index: -1 };
     let trackPhysicalUntilRestore = false;
     let physicalNavStartIndex: number | null = null;
@@ -605,6 +637,7 @@ if (isBrowser) {
       pendingNativeFlag = false;
       pendingHadSavedHistory = false;
       pendingTouched = false;
+      pendingRepairs = [];
       pendingHistory = { stack: [], index: -1 };
     };
 
@@ -872,7 +905,7 @@ if (isBrowser) {
       }
     };
 
-    const clearPendingRewind = () => {
+    const clearPendingRewind = (keepNavigations = false) => {
       cancelPendingRewind?.();
       cancelPendingRewind = null;
       compensateRewindPush = null;
@@ -881,7 +914,9 @@ if (isBrowser) {
       activeRewindTargetNavIndex = null;
       activeRewindTargetStateFingerprint = null;
       activeRewindPendingPushes = 0;
-      unreadableRewindNavigations = [];
+      if (!keepNavigations) {
+        unreadableRewindNavigations = [];
+      }
       clearPendingRewindMatchMarker();
       clearLateRewind();
     };
@@ -923,7 +958,7 @@ if (isBrowser) {
       if (!current) {
         return;
       }
-      if (stored && typeof cursorStatus === 'object' && stored.stack.length > 0) {
+      if (stored && replayRepairs && stored.stack.length > 0) {
         writeStored(stored.stack, stored.index);
       } else if (stored?.stack.length === 0) {
         writeStored([current], 0);
@@ -967,6 +1002,9 @@ if (isBrowser) {
       if (!featureActive && pendingNativeFlag) {
         pendingTouched = true;
         if (!pendingHadSavedHistory) {
+          if (pendingHadSavedHistory === null) {
+            appendRepair(pendingRepairs, { url: normalized, replace, index: null });
+          }
           pendingHistory = applyNavigationToStack(pendingHistory, normalized, replace);
           return;
         }
@@ -1398,6 +1436,9 @@ if (isBrowser) {
     ): void => {
       if (isPendingStartup && !pendingHadSavedHistory) {
         pendingTouched = true;
+        if (pendingHadSavedHistory === null) {
+          appendRepair(pendingRepairs, { url: normalized, index: null });
+        }
         pendingHistory = applyPopstateToStack(pendingHistory, normalized);
         return;
       }
@@ -1703,7 +1744,7 @@ if (isBrowser) {
         if (generation === patchGeneration) {
           if (shouldCancelRewind) {
             // A pushState at the rewind destination advances past physical index 0; abort replay to avoid duplicating entries.
-            clearPendingRewind();
+            clearPendingRewind(true);
             clearStartupMetadata();
             hasRestored = true;
             restoredEntryCount = 0;
@@ -1822,6 +1863,7 @@ if (isBrowser) {
       const hadSaved = pendingHadSavedHistory;
       const touched = pendingTouched;
       const bufferedHistory = pendingHistory;
+      const bufferedRepairs = pendingRepairs;
       resetPendingState();
       try {
         if (nextEnabled) {
@@ -1847,8 +1889,8 @@ if (isBrowser) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
               hasRestored = true;
             } else if (touched || (hadSaved === null && retried === null)) {
-              if (touched && bufferedHistory.index >= 0) {
-                markCursorStale(bufferedHistory.stack[bufferedHistory.index], bufferedHistory.index === 0);
+              if (bufferedRepairs.length > 0) {
+                persistRepairs([...(cursorRepairs ?? []), ...bufferedRepairs].slice(-MAX_STACK_ENTRIES));
               }
               // Untracked startup navigation, or still unreadable: no physical metadata exists to
               // replay saved history safely. Keep saved data untouched and skip the replay.

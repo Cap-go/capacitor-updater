@@ -686,6 +686,63 @@ describe('src/history.ts', () => {
     });
   });
 
+  it.each([true, false])('retains failed pushes before a failed replace (deferred iOS: %s)', async (ios) => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = ios ? captureKeepUrlPathListener(env) : null;
+    if (!ios) await loadHistoryFresh();
+    const { sessionStorage } = env;
+    const get = sessionStorage.getItem.bind(sessionStorage);
+    sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    if (ios) await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    env.history.pushState({}, '', '/d');
+    env.history.replaceState({}, '', '/e');
+    sessionStorage.getItem = get;
+    listener?.getCallback()!({ enabled: true });
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserStack).toEqual(['/a', '/b', '/c', '/e']);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe('/c');
+  });
+
+  it('keeps a buffered replace when a listener pushes at the rewind destination', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listener = captureKeepUrlPathListener(env);
+    window.addEventListener('popstate', () => {
+      if (env.browserStack[env.browserIndex] === '/b') {
+        env.history.pushState({}, '', '/e');
+      }
+    });
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    listener.getCallback()!({ enabled: true });
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    env.history.replaceState({}, '', '/d');
+    await env.flushPendingGoPopstates();
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/d', '/e'],
+      index: 3,
+    });
+  });
+
   it('keeps the validated duplicate entry across a failed Back read and reload', async () => {
     const stack = ['/a', '/dup', '/middle', '/dup', '/end'];
     const env = installMockBrowser({
