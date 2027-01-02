@@ -65,6 +65,7 @@ function installMockBrowser(options: {
   initialPath: string;
   readyState?: string;
   keepFlag?: boolean;
+  sessionStorage?: MockStorage;
   stored?: { stack: string[]; index: number } | null;
   asyncGo?: boolean;
   throwOnSecondReplace?: boolean;
@@ -76,7 +77,7 @@ function installMockBrowser(options: {
 
   const origin = 'https://app.local';
   const localStorage = new MockStorage();
-  const sessionStorage = new MockStorage();
+  const sessionStorage = options.sessionStorage ?? new MockStorage();
   if (options.keepFlag) {
     localStorage.setItem('__capgo_keep_url_path_after_reload', '1');
   }
@@ -684,6 +685,50 @@ describe('src/history.ts', () => {
       index: 2,
     });
   });
+
+  for (const action of ['push', 'replace', 'back'] as const) {
+    it(`keeps the live route across a fresh reload after an unreadable ${action}`, async () => {
+      const stored = { stack: ['/a', '/b'], index: 1 };
+      const env = installMockBrowser({ initialPath: '/b', readyState: 'complete', keepFlag: true, stored });
+      const { sessionStorage } = env;
+      const get = sessionStorage.getItem.bind(sessionStorage);
+      const failOnce = () => {
+        sessionStorage.getItem = () => {
+          sessionStorage.getItem = get;
+          throw new Error('SecurityError');
+        };
+      };
+      if (action === 'back') {
+        await loadHistoryFresh();
+        env.history.pushState({}, '', '/c');
+        failOnce();
+        env.history.go(-1);
+      } else {
+        const { getCallback } = captureKeepUrlPathListener(env);
+        failOnce();
+        await loadHistoryFresh();
+        env.history[action === 'push' ? 'pushState' : 'replaceState']({}, '', '/c');
+        getCallback()!({ enabled: true });
+      }
+      const initialPath = action === 'back' ? '/b' : '/c';
+      expect(env.browserStack[env.browserIndex]).toBe(initialPath);
+      restoreGlobals();
+      const fresh = installMockBrowser({ initialPath, readyState: 'complete', keepFlag: true, sessionStorage });
+      const listener = action === 'back' ? null : captureKeepUrlPathListener(fresh);
+      await loadHistoryFresh();
+      listener?.getCallback()!({ enabled: true });
+      expect(fresh.browserStack[fresh.browserIndex]).toBe(initialPath);
+      const saved = JSON.parse(get('__capgo_history_stack__') ?? '{}');
+      expect(saved.stack[saved.index]).toBe(initialPath);
+      expect(saved.stack[0]).toBe('/a');
+
+      fresh.history.pushState({}, '', '/later');
+      restoreGlobals();
+      const next = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+      await loadHistoryFresh();
+      expect(next.browserStack[next.browserIndex]).toBe('/later');
+    });
+  }
 
   it('rechecks unreadable iOS history before committing buffered startup navigation', async () => {
     const stored = { stack: ['/start', '/saved'], index: 1 };
