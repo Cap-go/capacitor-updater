@@ -504,9 +504,11 @@ extension ZipResumeFaultTests {
         try Data(repeating: 9, count: 80_000).write(to: partial)
         server.respond { request in
             if request.headers["range"] != nil {
+                // Empty bodies finish at once; stall a chunked 416 so the 1 s budget expires first.
                 return .init(
-                    status: 416, body: Data(), headers: ["Content-Range": "bytes */200000"],
-                    waitBeforeContinuingBody: { false }, waitBeforeContinuingBodyTimeout: 5
+                    status: 416, body: Data(repeating: 1, count: 32_768),
+                    headers: ["Content-Range": "bytes */200000", "Content-Type": "application/octet-stream"],
+                    chunkSize: 16_384, waitBeforeContinuingBody: { false }, waitBeforeContinuingBodyTimeout: 5
                 )
             }
             return .init(status: 200, body: archive)

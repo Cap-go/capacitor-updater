@@ -6908,7 +6908,9 @@ import UIKit
                 didCleanRestart = true
                 logger.warn("Could not resume the bundle download, restarting it from zero")
                 removeFileIfPresent(at: partial)
-                // Both requests share one attempt's time limit. If it runs out, the next attempt continues the clean bytes.
+                // Both requests share one attempt's time limit.
+                // If none is left, the next attempt starts from zero.
+                // If it runs out during the clean GET, the next attempt continues those bytes.
                 if remainingOverallTimeout() <= 0 {
                     transfer.error = NSError(
                         domain: NSURLErrorDomain,
