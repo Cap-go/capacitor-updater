@@ -2597,7 +2597,6 @@ import UIKit
     private func extractZipEntry(
         _ archive: ZipArchiveReader,
         entry: ZipEntry,
-        to _: URL,
         root: URL,
         relativePath: String,
         bufferSize: Int = CryptoCipher.ioBufferBytes(),
@@ -3147,7 +3146,6 @@ import UIKit
                     try self.extractZipEntry(
                         archive,
                         entry: entry,
-                        to: destPath,
                         root: pathRoot.canonicalBase,
                         relativePath: normalizedRel,
                         bufferSize: bufferSize,
@@ -3171,7 +3169,6 @@ import UIKit
                     let extracted = try self.extractZipEntry(
                         archive,
                         entry: entry,
-                        to: destPath,
                         root: pathRoot.canonicalBase,
                         relativePath: normalizedRel,
                         bufferSize: bufferSize,
