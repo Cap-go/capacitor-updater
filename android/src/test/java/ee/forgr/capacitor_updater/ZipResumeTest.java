@@ -573,6 +573,48 @@ public class ZipResumeTest {
             assertEquals(2, attempts503.get());
         }
 
+        // 1b. A 503 follow-up from byte 0 stays on OkHttp so the remaining inline budget is a call timeout.
+        AtomicInteger attempts503Engine = new AtomicInteger();
+        List<Request> followUpRequests = new CopyOnWriteArrayList<>();
+        try (
+            LoopbackServer server = new LoopbackServer((reqLine, headers, out, socket) -> {
+                if (attempts503Engine.incrementAndGet() == 1) {
+                    out.write(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(
+                            StandardCharsets.US_ASCII
+                        )
+                    );
+                } else {
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Length: " + payload.length + "\r\nConnection: close\r\n\r\n").getBytes(
+                            StandardCharsets.US_ASCII
+                        )
+                    );
+                    out.write(payload);
+                }
+                out.flush();
+            })
+        ) {
+            okhttp3.OkHttpClient client = new okhttp3.OkHttpClient();
+            DownloadService.zipCallFactoryOverride = (request) -> {
+                followUpRequests.add(request);
+                return client.newCall(request);
+            };
+            String streamed = invokeHandleSingleFileDownload(
+                server.url("/b503okhttp.zip"),
+                "s503okhttp1",
+                docs,
+                "ok503okhttp.zip",
+                "5.0.1",
+                checksum,
+                null
+            );
+            assertEquals(checksum, streamed);
+            assertEquals(2, followUpRequests.size());
+            assertNotNull("fresh ZIP may still use the engine", followUpRequests.get(0).tag(Http3.Download.class));
+            assertNull("deadline-bound follow-up must stay on OkHttp", followUpRequests.get(1).tag(Http3.Download.class));
+        }
+
         // 2. 429 does NOT hammer inline (1 request) and preserves the partial.
         AtomicInteger attempts429 = new AtomicInteger();
         try (

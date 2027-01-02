@@ -2812,7 +2812,8 @@ public class DownloadService extends Worker {
                         if (remainingInlineMs <= 0L) {
                             throw new DownloadRetryException("inline_retry_budget_exhausted");
                         }
-                        response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine, entityTag, remainingInlineMs));
+                        // Deadline-bound follow-ups stay on OkHttp so callTimeout covers the remaining inline budget.
+                        response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, false, entityTag, remainingInlineMs));
                     } else {
                         response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine, entityTag));
                     }
