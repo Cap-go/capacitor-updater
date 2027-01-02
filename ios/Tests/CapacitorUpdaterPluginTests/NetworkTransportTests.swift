@@ -1827,13 +1827,15 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(marked.timeoutInterval, 42)
     }
 
-    func testPlainHttpDownloadsKeepTheSessionWithoutMetricsCollection() throws {
+    func testPlainHttpMetricsAreLimitedToManifestTasks() throws {
         XCTAssertTrue(CapgoUpdater.isHTTPS(URL(string: "HTTPS://cdn.example.com/a.zip")))
         XCTAssertFalse(CapgoUpdater.isHTTPS(URL(string: "http://127.0.0.1:3192/a.zip")))
         XCTAssertFalse(CapgoUpdater.isHTTPS(nil))
-        // URLSession only collects metrics for tasks whose delegate implements didFinishCollecting. The session
-        // delegate must not, so plain http downloads and API calls run exactly as before; only https download
-        // tasks get the metrics task delegate.
+        let plain = try XCTUnwrap(URL(string: "http://cdn.example.com/file"))
+        XCTAssertTrue(CapgoUpdater.shouldCollectDownloadMetrics(for: plain, manifest: true))
+        XCTAssertFalse(CapgoUpdater.shouldCollectDownloadMetrics(for: plain, manifest: false))
+        XCTAssertTrue(CapgoUpdater.shouldCollectDownloadMetrics(for: URL(string: "https://cdn.example.com/a.zip"), manifest: false))
+        // Metrics stay on task delegates so API requests never opt in.
         let selector = #selector(URLSessionTaskDelegate.urlSession(_:task:didFinishCollecting:))
         XCTAssertFalse(RedirectPolicyDelegate().responds(to: selector))
         XCTAssertTrue(DownloadMetricsDelegate().responds(to: selector))
@@ -1843,13 +1845,19 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertTrue(CapgoUpdater().http3Enabled)
     }
 
-    func testNetworkProtocolUsesLastTransactionThatHitTheNetwork() {
+    func testNetworkProtocolPrefersSerialRedirectHops() {
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["http/1.1", "h2"]), "http/1.1")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", "http/1.0", "h2"]), "http/1.0")
         XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h2", "h3"]), "h3")
-        // A redirect hop over h3 followed by a local-cache transaction with no protocol keeps "h3".
-        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", nil]), "h3")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", nil]), "unknown")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["", "h2"]), "unknown")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h2"], redirectCount: 1), "unknown")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", "h2"], redirectCount: 1), "h2")
+        XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("h3-unknown"))
+        XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("quic-unknown"))
         XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["http/1.1", ""]), "http/1.1")
         XCTAssertNil(CapgoUpdater.networkProtocol(of: []))
-        XCTAssertNil(CapgoUpdater.networkProtocol(of: [nil]))
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: [nil]), "unknown")
     }
 
     func testPlainHttpDownloadStillWorksWithHTTP3Enabled() throws {
