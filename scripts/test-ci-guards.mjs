@@ -465,6 +465,17 @@ try {
   const eofResult = checkIosTestShards(eofValidFixture);
   assert(eofResult.discoveredClasses === 2, 'shards: expected 2 discovered classes');
 
+  // 15. Moving a suite to a new shard must also remove its old selector.
+  fs.appendFileSync(
+    eofValidFixture.workflowPath,
+    '\n          - shard: rest-e\n            select: -only-testing:CapacitorUpdaterPluginTests/SubTests\n',
+  );
+  assertThrows(
+    () => checkIosTestShards(eofValidFixture),
+    'Duplicate iOS test class in CI shards: SubTests',
+    'shards: duplicate class across shards',
+  );
+
   console.log('ci-guards tests ok');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
