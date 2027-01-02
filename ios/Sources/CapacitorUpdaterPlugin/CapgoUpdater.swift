@@ -625,7 +625,7 @@ import UIKit
         return seenTargets.insert(targetFile.standardizedFileURL.path.lowercased()).inserted
     }
 
-    private struct ManifestDownloadTask {
+    struct ManifestDownloadTask {
         let fileName: String
         let downloadUrl: String
         let finalFileHash: String
@@ -637,6 +637,84 @@ import UIKit
         let builtinFilePath: URL
         let cacheFilePath: URL?
         let legacyCacheFilePath: URL?
+    }
+
+    /// Content-addressed singleflight key for coalescing duplicate manifest entries within a run.
+    /// Coalescing requires an exact 64-hex SHA-256 hash, byte-exact UTF-8 download URL and session key,
+    /// signed ciphertext hash (when encrypted), and Brotli mode.
+    struct ManifestSingleflightKey: Hashable {
+        let normalizedHash: String
+        let downloadUrlUTF8: Data
+        let sessionKeyUTF8: Data
+        let ciphertextHash: String
+        let isBrotli: Bool
+
+        static func make(
+            task: ManifestDownloadTask,
+            sessionKey: String,
+            isEncrypted: Bool
+        ) -> ManifestSingleflightKey? {
+            if isEncrypted && !CryptoCipher.isValidSessionKey(sessionKey) {
+                return nil
+            }
+            return make(
+                expectedHash: task.finalFileHash,
+                downloadUrl: task.downloadUrl,
+                sessionKey: sessionKey,
+                ciphertextHash: task.ciphertextHash,
+                isBrotli: task.isBrotli
+            )
+        }
+
+        static func make(
+            expectedHash: String,
+            downloadUrl: String,
+            sessionKey: String,
+            ciphertextHash: String?,
+            isBrotli: Bool
+        ) -> ManifestSingleflightKey? {
+            guard expectedHash.count == 64, CapgoUpdater.isSafeCacheHash(expectedHash) else {
+                return nil
+            }
+            guard !downloadUrl.isEmpty else {
+                return nil
+            }
+            return ManifestSingleflightKey(
+                normalizedHash: expectedHash.lowercased(),
+                downloadUrlUTF8: Data(downloadUrl.utf8),
+                sessionKeyUTF8: Data(sessionKey.utf8),
+                ciphertextHash: ciphertextHash?.lowercased() ?? "",
+                isBrotli: isBrotli
+            )
+        }
+    }
+
+    static func groupManifestTasks(
+        _ tasks: [ManifestDownloadTask],
+        sessionKey: String,
+        isEncrypted: Bool
+    ) -> [[ManifestDownloadTask]] {
+        var groups: [[ManifestDownloadTask]] = []
+        groups.reserveCapacity(tasks.count)
+        var groupIndexByKey: [ManifestSingleflightKey: Int] = [:]
+        groupIndexByKey.reserveCapacity(tasks.count)
+        for task in tasks {
+            guard let key = ManifestSingleflightKey.make(
+                task: task,
+                sessionKey: sessionKey,
+                isEncrypted: isEncrypted
+            ) else {
+                groups.append([task])
+                continue
+            }
+            if let existingIndex = groupIndexByKey[key] {
+                groups[existingIndex].append(task)
+            } else {
+                groupIndexByKey[key] = groups.count
+                groups.append([task])
+            }
+        }
+        return groups
     }
 
     private func isTimedOutError(_ error: Error?) -> Bool {
@@ -4960,8 +5038,37 @@ import UIKit
             shouldStop: { [weak self] in hasError.value || (self?.isStatsStopped() ?? true) },
             launchWaiting: isLaunchWaitingForUpdate
         )
+        let taskGroups = Self.groupManifestTasks(
+            tasks,
+            sessionKey: sessionKey,
+            isEncrypted: decryptionSession.isEncrypted
+        )
 
-        for task in tasks {
+        let recordCompletedFile = { [weak self] in
+            guard let self = self else { return }
+            progressLock.lock()
+            completedFiles += 1
+            let percent = self.calcTotalPercent(percent: Int((Double(completedFiles) / Double(totalFiles)) * 100), min: 10, max: 70)
+            if percent > lastProgressPercent {
+                lastProgressPercent = percent
+                self.notifyDownload(id: id, percent: percent, bundle: bundleInfo)
+            }
+            progressLock.unlock()
+        }
+
+        let groupContext = ManifestGroupContext(
+            version: version,
+            bundleId: id,
+            currentBundle: currentBundle,
+            currentBundleRealPath: currentBundleRealPath,
+            decryptionSession: decryptionSession,
+            hasError: hasError,
+            retries: retries,
+            recordCompletedFile: recordCompletedFile,
+            admitDownload: { try admitDownload(builtinCopy: $0) }
+        )
+
+        for group in taskGroups {
             let operation = BlockOperation { [weak self] in
                 guard let self = self else { return }
                 guard !hasError.value else { return } // Skip if error already occurred
@@ -4971,49 +5078,13 @@ import UIKit
                     Thread.current.threadDictionary.removeObject(forKey: Self.manifestTaskTrackerKey)
                 }
 
+                var activeFileName = group[0].fileName
                 do {
-                    // Try cache
-                    if
-                        (task.cacheFilePath != nil &&
-                            self.tryCopyFromCache(from: task.cacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) ||
-                            (task.legacyCacheFilePath != nil &&
-                                self.tryCopyFromCache(from: task.legacyCacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) {
-                        self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
-                    }
-                    // Try builtin
-                    else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
-                        try admitDownload(builtinCopy: task.fileName)
-                        try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
-                        self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
-                    }
-                    // Try the installed bundle
-                    else if self.tryReuseCurrentBundleFile(
-                        bundleRoot: currentBundle,
-                        fileName: task.fileName,
-                        to: task.destFilePath,
-                        expectedHash: task.finalFileHash,
-                        bundleRealPath: currentBundleRealPath,
-                        cacheFilePath: task.cacheFilePath
-                    ) {
-                        self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(id)")
-                    }
-                    // Download
-                    else {
-                        try admitDownload()
-                        try self.downloadManifestFile(
-                            task, version: version, bundleId: id, decryptionSession: decryptionSession, retries: retries
-                        )
-                    }
-
-                    progressLock.lock()
-                    completedFiles += 1
-                    let percent = self.calcTotalPercent(percent: Int((Double(completedFiles) / Double(totalFiles)) * 100), min: 10, max: 70)
-                    if percent > lastProgressPercent {
-                        lastProgressPercent = percent
-                        self.notifyDownload(id: id, percent: percent, bundle: bundleInfo)
-                    }
-                    progressLock.unlock()
-
+                    try self.executeManifestTaskGroup(
+                        group,
+                        activeFileName: &activeFileName,
+                        context: groupContext
+                    )
                 } catch {
                     errorLock.lock()
                     failureStage = "process_file"
@@ -5023,21 +5094,22 @@ import UIKit
                         failedFiles += 1
                     }
                     let nsError = error as NSError
+                    let underlyingDomain = (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain
                     // A rejected resume wraps its checksum error: it discarded resumed bytes, which is not a fresh
                     // response failing verification, so it must not set the version integrity block.
-                    if nsError.domain != Self.manifestResumeErrorDomain && (nsError.domain == "ChecksumError" ||
-                                                                                (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain == "ChecksumError") {
+                    if nsError.domain != Self.manifestResumeErrorDomain
+                        && (nsError.domain == "ChecksumError" || underlyingDomain == "ChecksumError") {
                         hasChecksumError.value = true
                     }
                     if downloadError == nil {
                         downloadError = error
-                        firstFile = task.fileName
+                        firstFile = activeFileName
                     }
                     hasError.value = true
                     errorLock.unlock()
                     taskTracker.cancelAll()
-                    self.logger.error("Manifest file download failed: \(task.fileName)")
-                    self.logger.debug("Bundle: \(id), File: \(task.fileName), Error: \(error.localizedDescription)")
+                    self.logger.error("Manifest file download failed: \(activeFileName)")
+                    self.logger.debug("Bundle: \(id), File: \(activeFileName), Error: \(error.localizedDescription)")
                 }
             }
 
@@ -5100,6 +5172,135 @@ import UIKit
         self.notifyDownload(id: id, percent: 100, bundle: updatedBundle)
         logger.info("downloadManifest done \(id), \(completedFiles) files")
         return updatedBundle
+    }
+
+    private struct ManifestGroupContext {
+        let version: String
+        let bundleId: String
+        let currentBundle: URL?
+        let currentBundleRealPath: String?
+        let decryptionSession: CryptoCipher.DecryptionSession
+        let hasError: AtomicBool
+        let retries: ManifestRetries
+        let recordCompletedFile: () -> Void
+        /// Low-space admission before a builtin copy (file name) or a network download (nil).
+        let admitDownload: (String?) throws -> Void
+    }
+
+    private struct ManifestGroupSource {
+        let index: Int
+        let fromCache: Bool
+        let fromNetwork: Bool
+    }
+
+    private func tryCopyTaskFromCache(_ task: ManifestDownloadTask) -> Bool {
+        if let cachePath = task.cacheFilePath,
+           self.tryCopyFromCache(from: cachePath, to: task.destFilePath, expectedHash: task.finalFileHash) {
+            return true
+        }
+        if let legacyPath = task.legacyCacheFilePath,
+           self.tryCopyFromCache(from: legacyPath, to: task.destFilePath, expectedHash: task.finalFileHash) {
+            return true
+        }
+        return false
+    }
+
+    private func tryResolveManifestGroupLocally(
+        _ group: [ManifestDownloadTask],
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws -> ManifestGroupSource? {
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.tryCopyTaskFromCache(task) {
+                self.logger.debug("downloadManifest \(task.fileName) copy from cache \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: true, fromNetwork: false)
+            }
+        }
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
+                activeFileName = task.fileName
+                try context.admitDownload(task.fileName)
+                try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
+                self.logger.debug("downloadManifest \(task.fileName) using builtin file \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: false, fromNetwork: false)
+            }
+        }
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.tryReuseCurrentBundleFile(
+                bundleRoot: context.currentBundle,
+                fileName: task.fileName,
+                to: task.destFilePath,
+                expectedHash: task.finalFileHash,
+                bundleRealPath: context.currentBundleRealPath,
+                cacheFilePath: task.cacheFilePath
+            ) {
+                self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: false, fromNetwork: false)
+            }
+        }
+        return nil
+    }
+
+    /// Materializes a singleflight group: resolves one verified source (cache, builtin, current bundle, or one network download)
+    /// and hardlinks/copies any coalesced followers from that verified file.
+    private func executeManifestTaskGroup(
+        _ group: [ManifestDownloadTask],
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws {
+        let source: ManifestGroupSource
+        if let local = try self.tryResolveManifestGroupLocally(group, activeFileName: &activeFileName, context: context) {
+            source = local
+        } else {
+            guard !context.hasError.value else { return }
+            let leader = group[0]
+            activeFileName = leader.fileName
+            try context.admitDownload(nil)
+            try self.downloadManifestFile(
+                leader,
+                version: context.version,
+                bundleId: context.bundleId,
+                decryptionSession: context.decryptionSession,
+                retries: context.retries
+            )
+            source = ManifestGroupSource(index: 0, fromCache: false, fromNetwork: true)
+        }
+
+        context.recordCompletedFile()
+        guard group.count > 1 else { return }
+
+        try self.materializeManifestFollowers(
+            group,
+            source: source,
+            activeFileName: &activeFileName,
+            context: context
+        )
+    }
+
+    private func materializeManifestFollowers(
+        _ group: [ManifestDownloadTask],
+        source: ManifestGroupSource,
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws {
+        let sourceTask = group[source.index]
+        let populateFollowerCache = source.fromNetwork || source.fromCache
+        var populatedCaches = Set<String>()
+        if populateFollowerCache, let sourceCachePath = sourceTask.cacheFilePath?.path {
+            populatedCaches.insert(sourceCachePath)
+        }
+
+        for (index, follower) in group.enumerated() where index != source.index {
+            guard !context.hasError.value else { return }
+            activeFileName = follower.fileName
+            try self.linkOrCopyImmutableFile(from: sourceTask.destFilePath, to: follower.destFilePath)
+            if populateFollowerCache, let followerCache = follower.cacheFilePath, populatedCaches.insert(followerCache.path).inserted {
+                self.cacheManifestFileIfNeeded(from: follower.destFilePath, to: followerCache)
+            }
+            let mode = source.fromCache ? "copy from cache" : "deduplicated"
+            self.logger.debug("downloadManifest \(follower.fileName) \(mode) \(context.bundleId)")
+            context.recordCompletedFile()
+        }
     }
 
     /// Downloads a single manifest file synchronously

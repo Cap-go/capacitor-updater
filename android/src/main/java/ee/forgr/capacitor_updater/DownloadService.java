@@ -28,6 +28,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1098,7 +1099,7 @@ public class DownloadService extends Worker {
         return seenTargets.add(targetFile.getCanonicalPath());
     }
 
-    private static final class ManifestDownloadTask {
+    static final class ManifestDownloadTask {
 
         final String fileName;
         final String finalFileHash;
@@ -1132,6 +1133,115 @@ public class DownloadService extends Worker {
             this.cacheFile = cacheFile;
             this.legacyCacheFile = legacyCacheFile;
         }
+    }
+
+    /**
+     * Content-addressed singleflight key for coalescing duplicate manifest entries within a run.
+     * Coalescing requires an exact 64-hex SHA-256 hash, identical download URL, session key,
+     * signed ciphertext hash (when encrypted), and Brotli mode.
+     */
+    static final class ManifestSingleflightKey {
+
+        final String normalizedHash;
+        final String downloadUrl;
+        final String sessionKey;
+        final String ciphertextHash;
+        final boolean isBrotli;
+
+        private ManifestSingleflightKey(
+            final String normalizedHash,
+            final String downloadUrl,
+            final String sessionKey,
+            final String ciphertextHash,
+            final boolean isBrotli
+        ) {
+            this.normalizedHash = normalizedHash;
+            this.downloadUrl = downloadUrl;
+            this.sessionKey = sessionKey;
+            this.ciphertextHash = ciphertextHash;
+            this.isBrotli = isBrotli;
+        }
+
+        @Nullable
+        static ManifestSingleflightKey create(
+            @Nullable final String expectedHash,
+            @Nullable final String downloadUrl,
+            @Nullable final String sessionKey,
+            @Nullable final String ciphertextHash,
+            final boolean isBrotli,
+            final boolean isEncrypted
+        ) {
+            if (expectedHash == null || expectedHash.length() != 64 || !CapgoUpdater.isSafeCacheHash(expectedHash)) {
+                return null;
+            }
+            if (downloadUrl == null || downloadUrl.isEmpty()) {
+                return null;
+            }
+            if (isEncrypted && !CryptoCipher.isValidSessionKey(sessionKey)) {
+                return null;
+            }
+            final String normalizedSessionKey = sessionKey == null ? "" : sessionKey;
+            final String normalizedCiphertextHash = ciphertextHash == null ? "" : ciphertextHash.toLowerCase(java.util.Locale.US);
+            return new ManifestSingleflightKey(
+                expectedHash.toLowerCase(java.util.Locale.US),
+                downloadUrl,
+                normalizedSessionKey,
+                normalizedCiphertextHash,
+                isBrotli
+            );
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) return true;
+            if (!(obj instanceof ManifestSingleflightKey)) return false;
+            final ManifestSingleflightKey other = (ManifestSingleflightKey) obj;
+            return (
+                isBrotli == other.isBrotli &&
+                normalizedHash.equals(other.normalizedHash) &&
+                downloadUrl.equals(other.downloadUrl) &&
+                sessionKey.equals(other.sessionKey) &&
+                ciphertextHash.equals(other.ciphertextHash)
+            );
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(normalizedHash, downloadUrl, sessionKey, ciphertextHash, isBrotli);
+        }
+    }
+
+    static List<List<ManifestDownloadTask>> groupManifestTasks(
+        final List<ManifestDownloadTask> tasks,
+        @Nullable final String sessionKey,
+        final boolean isEncrypted
+    ) {
+        final List<List<ManifestDownloadTask>> groups = new ArrayList<>(tasks.size());
+        final Map<ManifestSingleflightKey, List<ManifestDownloadTask>> groupsByKey = new LinkedHashMap<>();
+        for (final ManifestDownloadTask task : tasks) {
+            final ManifestSingleflightKey key = ManifestSingleflightKey.create(
+                task.finalFileHash,
+                task.downloadUrl,
+                sessionKey,
+                task.ciphertextHash,
+                task.isBrotli,
+                isEncrypted
+            );
+            if (key == null) {
+                final List<ManifestDownloadTask> singleton = new ArrayList<>(1);
+                singleton.add(task);
+                groups.add(singleton);
+                continue;
+            }
+            List<ManifestDownloadTask> group = groupsByKey.get(key);
+            if (group == null) {
+                group = new ArrayList<>(1);
+                groupsByKey.put(key, group);
+                groups.add(group);
+            }
+            group.add(task);
+        }
+        return groups;
     }
 
     // Precomputed builtin hashes: `public/ota-builtin-hashes.json` (written by the Capacitor sync hook).
@@ -2083,11 +2193,12 @@ public class DownloadService extends Worker {
             }
 
             CryptoCipher.DecryptionSession decryptionSession = new CryptoCipher.DecryptionSession(publicKey, sessionKey, parsedPublicKey);
+            final List<List<ManifestDownloadTask>> taskGroups = groupManifestTasks(tasks, sessionKey, decryptionSession.isEncrypted());
             final Semaphore decodeSemaphore = new Semaphore(manifestDecodePermits(Runtime.getRuntime().availableProcessors()));
             final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice());
             final AtomicBoolean runCancelled = new AtomicBoolean(false);
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
-            int threads = Math.min(maxConcurrent, Math.max(1, totalFiles));
+            int threads = Math.min(maxConcurrent, Math.max(1, taskGroups.size()));
             ExecutorService executor = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
                 @Override
                 protected void terminated() {
@@ -2102,10 +2213,10 @@ public class DownloadService extends Worker {
                 DownloadService::isLaunchWaitingForUpdate
             );
             registerManifestExecutor(dest, executor);
-            List<Future<?>> futures = new ArrayList<>();
+            List<Future<?>> futures = new ArrayList<>(taskGroups.size());
             boolean interrupted = false;
             try {
-                for (final ManifestDownloadTask task : tasks) {
+                for (final List<ManifestDownloadTask> group : taskGroups) {
                     if (shouldStop.getAsBoolean() || hasError.get()) {
                         break;
                     }
@@ -2117,58 +2228,21 @@ public class DownloadService extends Worker {
                         if (hasError.get()) {
                             return;
                         }
+                        final ManifestDownloadTask[] activeTask = new ManifestDownloadTask[] { group.get(0) };
                         try {
-                            if (isVerifiedManifestTarget(task.targetFile, task.finalFileHash, shouldStop)) {
-                                debugManifestFile("already staged ", task.fileName);
-                            } else if (
-                                tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop) ||
-                                (!shouldStopTransfer(shouldStop) &&
-                                    task.legacyCacheFile != null &&
-                                    tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop))
-                            ) {
-                                debugManifestFile("already cached ", task.fileName);
-                            } else if (shouldStopTransfer(shouldStop)) {
-                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                            } else if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash, shouldStop)) {
-                                debugManifestFile("using builtin asset ", task.fileName);
-                            } else if (shouldStopTransfer(shouldStop)) {
-                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                            } else if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
-                                debugManifestFile("using builtin file ", task.fileName);
-                            } else if (shouldStopTransfer(shouldStop)) {
-                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                            } else if (
-                                tryCopyCurrentBundleFile(
-                                    currentBundle,
-                                    task.fileName,
-                                    task.targetFile,
-                                    task.cacheFile,
-                                    task.finalFileHash,
-                                    shouldStop
-                                )
-                            ) {
-                                debugManifestFile("using current bundle file ", task.fileName);
-                            } else if (shouldStopTransfer(shouldStop)) {
-                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                            } else {
-                                downloadAndVerify(
-                                    task.downloadUrl,
-                                    task.targetFile,
-                                    task.cacheFile,
-                                    task.finalFileHash,
-                                    task.ciphertextHash,
-                                    decryptionSession,
-                                    task.isBrotli,
-                                    task.fileName,
-                                    decodeSemaphore,
-                                    shouldStop,
-                                    retries
-                                );
-                            }
-
-                            long completed = completedFiles.incrementAndGet();
-                            int percent = calcTotalPercent(completed, totalFiles);
-                            setProgress(percent);
+                            executeManifestTaskGroup(
+                                group,
+                                activeTask,
+                                assets,
+                                currentBundle,
+                                decryptionSession,
+                                decodeSemaphore,
+                                shouldStop,
+                                hasError,
+                                completedFiles,
+                                totalFiles,
+                                retries
+                            );
                         } catch (Exception e) {
                             if (e instanceof ManifestTransferBusyException) {
                                 busyPartial.set(true);
@@ -2189,8 +2263,9 @@ public class DownloadService extends Worker {
                             // Only the first terminal failure owns the diagnostic. Cancel peers even if
                             // the coordinator is still waiting on an earlier file in submission order.
                             if (isStopped() || !runCancelled.compareAndSet(false, true)) return;
-                            if (logger != null) logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
-                            recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
+                            final String failedName = activeTask[0].fileName;
+                            if (logger != null) logger.error("Error processing file: " + failedName + " " + e.getMessage());
+                            recordManifestFileFailure(summary, failedFiles, failedName, "process_file", e);
                             if (isWorkManagerRetryableManifestError(e)) {
                                 hasRetryableError.set(true);
                             } else {
@@ -2304,6 +2379,160 @@ public class DownloadService extends Worker {
                 throw new IncompleteShutdownException("Manifest download tasks did not terminate within shutdown grace period", e);
             }
             throw new RuntimeException(e.getLocalizedMessage(), e);
+        }
+    }
+
+    private void executeManifestTaskGroup(
+        final List<ManifestDownloadTask> group,
+        final ManifestDownloadTask[] activeTask,
+        final AssetManager assets,
+        @Nullable final File currentBundle,
+        final CryptoCipher.DecryptionSession decryptionSession,
+        final Semaphore decodeSemaphore,
+        final BooleanSupplier shouldStop,
+        final AtomicBoolean hasError,
+        final AtomicLong completedFiles,
+        final int totalFiles,
+        final ManifestRetries retries
+    ) throws Exception {
+        int materializedIndex = -1;
+        boolean fromCache = false;
+        boolean fromNetwork = false;
+
+        // A previous attempt may have left a verified file in place for any task of the group.
+        for (int i = 0; i < group.size(); i++) {
+            if (shouldStopTransfer(shouldStop)) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
+            final ManifestDownloadTask task = group.get(i);
+            if (isVerifiedManifestTarget(task.targetFile, task.finalFileHash, shouldStop)) {
+                debugManifestFile("already staged ", task.fileName);
+                materializedIndex = i;
+                break;
+            }
+        }
+
+        for (int i = 0; materializedIndex < 0 && i < group.size(); i++) {
+            if (shouldStopTransfer(shouldStop)) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
+            final ManifestDownloadTask task = group.get(i);
+            if (
+                tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop) ||
+                (!shouldStopTransfer(shouldStop) &&
+                    task.legacyCacheFile != null &&
+                    tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop))
+            ) {
+                debugManifestFile("already cached ", task.fileName);
+                materializedIndex = i;
+                fromCache = true;
+                break;
+            }
+        }
+
+        if (materializedIndex < 0) {
+            for (int i = 0; i < group.size(); i++) {
+                if (shouldStopTransfer(shouldStop)) {
+                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                }
+                final ManifestDownloadTask task = group.get(i);
+                if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash, shouldStop)) {
+                    debugManifestFile("using builtin asset ", task.fileName);
+                    materializedIndex = i;
+                    break;
+                }
+                if (shouldStopTransfer(shouldStop)) {
+                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                }
+                if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
+                    debugManifestFile("using builtin file ", task.fileName);
+                    materializedIndex = i;
+                    break;
+                }
+            }
+        }
+
+        if (materializedIndex < 0) {
+            for (int i = 0; i < group.size(); i++) {
+                if (shouldStopTransfer(shouldStop)) {
+                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                }
+                final ManifestDownloadTask task = group.get(i);
+                if (
+                    tryCopyCurrentBundleFile(currentBundle, task.fileName, task.targetFile, task.cacheFile, task.finalFileHash, shouldStop)
+                ) {
+                    debugManifestFile("using current bundle file ", task.fileName);
+                    materializedIndex = i;
+                    break;
+                }
+            }
+        }
+
+        if (materializedIndex < 0) {
+            if (shouldStopTransfer(shouldStop)) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
+            final ManifestDownloadTask leader = group.get(0);
+            activeTask[0] = leader;
+            downloadAndVerify(
+                leader.downloadUrl,
+                leader.targetFile,
+                leader.cacheFile,
+                leader.finalFileHash,
+                leader.ciphertextHash,
+                decryptionSession,
+                leader.isBrotli,
+                leader.fileName,
+                decodeSemaphore,
+                shouldStop,
+                retries
+            );
+            materializedIndex = 0;
+            fromNetwork = true;
+        }
+
+        setProgress(calcTotalPercent(completedFiles.incrementAndGet(), totalFiles));
+
+        if (group.size() <= 1) {
+            return;
+        }
+
+        final ManifestDownloadTask sourceTask = group.get(materializedIndex);
+        final boolean populateFollowerCache = fromNetwork || fromCache;
+        final Set<File> populatedCaches = populateFollowerCache ? new HashSet<>() : null;
+        if (populatedCaches != null && sourceTask.cacheFile != null) {
+            populatedCaches.add(sourceTask.cacheFile);
+        }
+
+        for (int i = 0; i < group.size(); i++) {
+            if (i == materializedIndex) {
+                continue;
+            }
+            if (shouldStopTransfer(shouldStop)) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
+            if (hasError.get()) {
+                return;
+            }
+            final ManifestDownloadTask follower = group.get(i);
+            activeTask[0] = follower;
+            if (follower.targetFile.isFile() && isVerifiedManifestTarget(follower.targetFile, follower.finalFileHash, shouldStop)) {
+                debugManifestFile("already staged ", follower.fileName);
+                setProgress(calcTotalPercent(completedFiles.incrementAndGet(), totalFiles));
+                continue;
+            }
+            linkOrCopyImmutableFile(sourceTask.targetFile, follower.targetFile, shouldStop);
+            if (populatedCaches != null && follower.cacheFile != null && populatedCaches.add(follower.cacheFile)) {
+                try {
+                    linkOrCopyImmutableFile(follower.targetFile, follower.cacheFile, shouldStop);
+                } catch (IOException error) {
+                    if (logger != null) logger.debug("Delta cache write failed: " + error.getMessage());
+                }
+            }
+            if (logger != null) {
+                logger.debug((fromCache ? "already cached " : "deduplicated manifest file ") + follower.fileName);
+            }
+            setProgress(calcTotalPercent(completedFiles.incrementAndGet(), totalFiles));
         }
     }
 
