@@ -39,6 +39,7 @@ public class ColdBootCleanupAndBatchDeleteTest {
         final AtomicInteger getAllCalls = new AtomicInteger();
         final AtomicInteger commitCalls = new AtomicInteger();
         final AtomicBoolean failNextCommit = new AtomicBoolean(false);
+        final AtomicBoolean swallowInterruptOnCommit = new AtomicBoolean(false);
 
         TrackingPrefsHarness(final File root) {
             this.updater = spy(new CapgoUpdater(mock(Logger.class)));
@@ -112,6 +113,10 @@ public class ColdBootCleanupAndBatchDeleteTest {
                     }
                 }
                 pendingWrites.clear();
+                // Android SharedPreferences.commit() clears a pending interrupt and returns false.
+                if (this.swallowInterruptOnCommit.get() && Thread.interrupted()) {
+                    return false;
+                }
                 return true;
             });
 
@@ -428,12 +433,31 @@ public class ColdBootCleanupAndBatchDeleteTest {
     public void batchDeletePreservesInterruptPresentBeforeFinalizeCommit() throws Exception {
         final File root = temporary.newFolder();
         final TrackingPrefsHarness h = new TrackingPrefsHarness(root);
-        h.createBundle("int0000001", "1.0.0", BundleStatus.SUCCESS);
+        final File firstDir = h.createBundle("int0000001", "1.0.0", BundleStatus.SUCCESS);
+        final File secondDir = h.createBundle("int0000002", "1.0.1", BundleStatus.SUCCESS);
+        h.swallowInterruptOnCommit.set(true);
 
-        Thread.currentThread().interrupt();
+        final AtomicInteger directoryDeletes = new AtomicInteger();
+        doAnswer((inv) -> {
+            inv.callRealMethod();
+            if (directoryDeletes.incrementAndGet() == 1) {
+                Thread.currentThread().interrupt();
+            }
+            return null;
+        })
+            .when(h.updater)
+            .deleteDirectory(any(File.class));
+
         try {
-            h.updater.deleteObsoleteBundles(Arrays.asList("int0000001"));
-            assertTrue("Interrupt present before the finalize prefs commit must be restored", Thread.currentThread().isInterrupted());
+            final Set<String> deleted = h.updater.deleteObsoleteBundles(Arrays.asList("int0000001", "int0000002"));
+            assertEquals(Set.of("int0000001"), deleted);
+            assertTrue(
+                "Interrupt raised during disk delete must be restored after the finalize commit",
+                Thread.currentThread().isInterrupted()
+            );
+            assertFalse(firstDir.exists());
+            assertTrue(secondDir.exists());
+            assertEquals("int0000002", h.store.get("pendingDeleteIds"));
         } finally {
             Thread.interrupted();
         }
