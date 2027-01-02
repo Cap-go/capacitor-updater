@@ -62,7 +62,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -667,6 +666,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return value == null ? "" : value.trim();
     }
 
+    static String resolveAppId(final Context context, final PluginConfig config, final PackageInfo packageInfo) {
+        final String pluginAppId = config != null ? trimmedOrEmpty(config.getString("appId")) : "";
+        if (!pluginAppId.isEmpty()) {
+            return pluginAppId;
+        }
+        if (context != null) {
+            final String rootAppId = trimmedOrEmpty(InternalUtils.getRootConfigString(context, "appId", null));
+            if (!rootAppId.isEmpty()) {
+                return rootAppId;
+            }
+        }
+        final String fallbackPackageName =
+            packageInfo != null ? packageInfo.packageName : context != null ? context.getPackageName() : null;
+        return trimmedOrEmpty(fallbackPackageName);
+    }
+
     private Context safeGetContext() {
         try {
             return this.getContext();
@@ -766,10 +781,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private String nowIsoString() {
+    private static final ThreadLocal<SimpleDateFormat> ISO_UTC_MILLIS_FORMATTER = ThreadLocal.withInitial(() -> {
         final SimpleDateFormat formatter = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US);
         formatter.setTimeZone(TimeZone.getTimeZone("UTC"));
-        return formatter.format(new Date());
+        return formatter;
+    });
+
+    private String nowIsoString() {
+        return ISO_UTC_MILLIS_FORMATTER.get().format(new Date());
     }
 
     private String normalizedPreviewMetadataValue(final String rawValue) {
@@ -828,35 +847,29 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return this.normalizedPreviewMetadataValue(this.prefs.getString(key, null));
     }
 
-    private Set<String> availableBundleIds() {
-        final Set<String> ids = new HashSet<>();
-        for (final BundleInfo bundle : this.implementation.list(false)) {
-            ids.add(bundle.getId());
+    private boolean isBundleAvailableForPreview(final String id, final BundleInfo bundle) {
+        if (bundle.isDeleted() || bundle.isErrorStatus()) {
+            return false;
         }
-        return ids;
+        return id.equals(bundle.getId()) && (bundle.isBuiltin() || this.implementation.hasListedBundleEntry(id));
     }
 
-    private JSObject previewInfo(
-        final String id,
-        final JSONObject metadata,
-        final Set<String> availableBundleIds,
-        final String currentBundleId
-    ) throws JSONException {
+    private JSObject previewInfo(final String id, final JSONObject metadata, final String currentBundleId) throws JSONException {
         final BundleInfo bundle = this.implementation.getBundleInfo(id);
-        if (!bundle.isBuiltin() && !availableBundleIds.contains(id)) {
-            return null;
-        }
-        if (bundle.isDeleted() || bundle.isErrorStatus()) {
+        if (!this.isBundleAvailableForPreview(id, bundle)) {
             return null;
         }
 
-        final String now = this.nowIsoString();
+        final String createdAt = this.metadataString(metadata, "createdAt");
+        final String updatedAt = this.metadataString(metadata, "updatedAt");
+        final String lastUsedAt = this.metadataString(metadata, "lastUsedAt");
+        final String now = createdAt == null || updatedAt == null || lastUsedAt == null ? this.nowIsoString() : null;
         final JSObject info = new JSObject();
         info.put("id", id);
         info.put("bundle", InternalUtils.mapToJSObject(bundle.toJSONMap()));
-        info.put("createdAt", Objects.requireNonNullElse(this.metadataString(metadata, "createdAt"), now));
-        info.put("updatedAt", Objects.requireNonNullElse(this.metadataString(metadata, "updatedAt"), now));
-        info.put("lastUsedAt", Objects.requireNonNullElse(this.metadataString(metadata, "lastUsedAt"), now));
+        info.put("createdAt", createdAt != null ? createdAt : now);
+        info.put("updatedAt", updatedAt != null ? updatedAt : now);
+        info.put("lastUsedAt", lastUsedAt != null ? lastUsedAt : now);
         info.put("isActive", Boolean.TRUE.equals(this.previewSessionEnabled) && id.equals(currentBundleId));
 
         for (final String key : new String[] { "name", "source", "appId", "payloadUrl" }) {
@@ -878,7 +891,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return previews;
             }
 
-            final Set<String> availableBundleIds = this.availableBundleIds();
             final String currentBundleId = this.implementation.getCurrentBundle().getId();
             final List<String> staleIds = new ArrayList<>();
             final List<JSObject> sortedPreviews = new ArrayList<>();
@@ -893,7 +905,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     continue;
                 }
                 try {
-                    final JSObject info = this.previewInfo(id, metadata, availableBundleIds, currentBundleId);
+                    final JSObject info = this.previewInfo(id, metadata, currentBundleId);
                     if (info == null) {
                         staleIds.add(id);
                     } else {
@@ -928,7 +940,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return null;
             }
             try {
-                return this.previewInfo(id, metadata, this.availableBundleIds(), this.implementation.getCurrentBundle().getId());
+                return this.previewInfo(id, metadata, this.implementation.getCurrentBundle().getId());
             } catch (final JSONException e) {
                 logger.warn("Could not read preview metadata for " + id + ": " + e.getMessage());
                 return null;
@@ -1038,7 +1050,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 sessions.put(id, metadata);
                 this.savePreviewSessionsJson(sessions);
 
-                return this.previewInfo(id, metadata, this.availableBundleIds(), this.implementation.getCurrentBundle().getId());
+                return this.previewInfo(id, metadata, this.implementation.getCurrentBundle().getId());
             } catch (final JSONException e) {
                 logger.warn("Could not store preview metadata: " + e.getMessage());
             }
@@ -1286,6 +1298,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.prefs = this.getContext().getSharedPreferences(WebView.WEBVIEW_PREFS_NAME, Activity.MODE_PRIVATE);
         this.editor = this.prefs.edit();
 
+        final PackageInfo pInfo;
         try {
             this.implementation = new CapgoUpdater(logger) {
                 @Override
@@ -1350,7 +1363,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     }
                 }
             };
-            final PackageInfo pInfo = this.getCurrentPackageInfo();
+            pInfo = this.getCurrentPackageInfo();
             this.implementation.activity = this.getActivity();
             this.implementation.appContext = this.getContext().getApplicationContext();
             this.implementation.versionBuild = this.getConfig().getString("version", pInfo.versionName);
@@ -1382,9 +1395,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         DownloadService.setLogger(logger);
         DownloadWorkerManager.setLogger(logger);
 
-        this.implementation.appId = InternalUtils.getPackageName(getContext().getPackageManager(), getContext().getPackageName());
-        this.implementation.appId = trimmedOrEmpty(InternalUtils.getRootConfigString(getContext(), "appId", this.implementation.appId));
-        this.implementation.appId = trimmedOrEmpty(this.getConfig().getString("appId", this.implementation.appId));
+        this.implementation.appId = resolveAppId(this.getContext(), this.getConfig(), pInfo);
         if (this.implementation.appId == null || this.implementation.appId.isEmpty()) {
             // crash the app on purpose it should not happen
             throw new RuntimeException(
@@ -8136,6 +8147,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
                 return;
             }
+            final String failedActivationSnapshot = this.implementation.failedActivationSnapshot();
             this.implementation.getLatest(this.updateUrl, null, (res) -> {
                 if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
                     return;
@@ -8156,6 +8168,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         logger.info("Update check blocked with error: " + error);
                     } else {
                         logger.info("No new version available");
+                        if ("up_to_date".equals(kind)) {
+                            this.implementation.clearFailedActivationOnUpToDate(error, failedActivationSnapshot, statusCode);
+                        }
                     }
                 } else if (jsRes.has("version")) {
                     String newVersion = jsRes.getString("version");
@@ -10320,6 +10335,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             logger.info("Check for update via: " + CapacitorUpdaterPlugin.this.updateUrl);
             try {
+                final String failedActivationSnapshot = CapacitorUpdaterPlugin.this.implementation.failedActivationSnapshot();
                 CapacitorUpdaterPlugin.this.implementation.getLatest(CapacitorUpdaterPlugin.this.updateUrl, null, (res) -> {
                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                         return;
@@ -10359,6 +10375,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                         if ("up_to_date".equals(kind)) {
                             logger.info("No new version available");
+                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivationOnUpToDate(
+                                error,
+                                failedActivationSnapshot,
+                                statusCode
+                            );
                         } else if ("blocked".equals(kind)) {
                             logger.info("Update check blocked with error: " + error);
                         } else {

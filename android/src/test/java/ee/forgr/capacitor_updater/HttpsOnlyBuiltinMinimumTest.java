@@ -1299,7 +1299,9 @@ public class HttpsOnlyBuiltinMinimumTest {
         final boolean updateMemoryOnFailure,
         final int[] failedCommits
     ) throws Exception {
-        SharedPreferences prefsSpy = spy(realPrefs);
+        // Delegate rather than spy(realPrefs): SharedPreferencesImpl clones its mMap on copy-on-write
+        // while an earlier apply() write is in flight, leaving a Mockito shallow copy with stale reads.
+        SharedPreferences prefsSpy = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(realPrefs));
         Field prefsField = CapacitorUpdaterPlugin.class.getDeclaredField("prefs");
         prefsField.setAccessible(true);
         doAnswer((invocation) -> {

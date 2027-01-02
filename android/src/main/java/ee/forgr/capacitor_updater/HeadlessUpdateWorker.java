@@ -170,6 +170,7 @@ public class HeadlessUpdateWorker extends Worker {
 
             final AtomicReference<Map<String, Object>> latestRef = new AtomicReference<>();
             final CountDownLatch latestDone = new CountDownLatch(1);
+            final String failedActivationSnapshot = updater.failedActivationSnapshot();
             updater.getLatest(updateUrl, null, (res) -> {
                 latestRef.set(res);
                 latestDone.countDown();
@@ -184,6 +185,16 @@ public class HeadlessUpdateWorker extends Worker {
             }
             final Map<String, Object> latest = latestRef.get();
             if (latest == null || latest.containsKey("error") || latest.containsKey("kind")) {
+                if (latest != null && "up_to_date".equals(latest.get("kind"))) {
+                    final Object error = latest.get("error");
+                    final Object status = latest.get("statusCode");
+                    final int statusCode = status instanceof Number ? ((Number) status).intValue() : 0;
+                    updater.clearFailedActivationOnUpToDate(
+                        error instanceof String ? (String) error : null,
+                        failedActivationSnapshot,
+                        statusCode
+                    );
+                }
                 return "no_update";
             }
             final BundleInfo current = updater.getCurrentBundle();
@@ -622,9 +633,7 @@ public class HeadlessUpdateWorker extends Worker {
         updater.versionCode = versionCode;
         updater.versionOs = Build.VERSION.RELEASE;
 
-        String appId = InternalUtils.getPackageName(context.getPackageManager(), context.getPackageName());
-        appId = InternalUtils.getRootConfigString(context, "appId", appId);
-        updater.appId = config.getString("appId", appId);
+        updater.appId = CapacitorUpdaterPlugin.resolveAppId(context, config, packageInfo);
         updater.requireManifestChecksum = config.getBoolean("requireManifestChecksum", false);
         updater.setPublicKey(config.getString("publicKey", ""));
         // Same default as CapacitorUpdaterPlugin#load: on unless the app opts out or is a preview container.

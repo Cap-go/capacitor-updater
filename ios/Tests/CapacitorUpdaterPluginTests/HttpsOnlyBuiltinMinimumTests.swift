@@ -187,6 +187,49 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(plugin.fallbackMeetsVersionFloor(fallback("1.9.9")))
     }
 
+    func testManifestURLValidationPreservesErrorOrder() {
+        let updater = makeUpdater()
+        updater.httpsOnly = true
+        let plugin = CapacitorUpdaterPlugin()
+        install(updater, into: plugin)
+
+        let valid = "https://example.com/a"
+        let malformed = "https://["
+        XCTAssertNil(URL(string: malformed))
+        func entry(_ name: String?, _ url: String?, _ hash: String? = "abc") -> ManifestEntry {
+            ManifestEntry(file_name: name, file_hash: hash, download_url: url)
+        }
+        func validate(_ entries: [ManifestEntry]) throws {
+            _ = try plugin.downloadBundleForTesting(
+                urlString: valid, version: "4.0.0", sessionKey: "", checksum: "", manifestEntries: entries
+            )
+        }
+        func expect(_ entries: [ManifestEntry], _ domain: String, _ code: Int, line: UInt = #line) {
+            XCTAssertThrowsError(try validate(entries), line: line) { error in
+                XCTAssertEqual((error as NSError).domain, domain, line: line)
+                XCTAssertEqual((error as NSError).code, code, line: line)
+            }
+        }
+
+        let first = entry("a", valid)
+        let bad = entry("b", malformed, nil)
+        let insecure = entry(nil, "http://example.com/c")
+        expect([bad, insecure], "CapgoUpdater", 7)
+        expect([insecure, bad], "CapgoUpdater", 7)
+        expect([entry(nil, malformed), bad], "ManifestEntryError", 1)
+        expect([entry("a", nil), bad], "ManifestEntryError", 1)
+        expect([entry("a", valid, ""), bad], "ManifestEntryError", 2)
+        expect([first, entry("a.br", valid), bad], "ManifestEntryError", 3)
+        XCTAssertThrowsError(try validate([entry("../a", valid), bad])) { error in
+            XCTAssertEqual(error as? CapgoUpdater.SecurePathError, .pathTraversal)
+        }
+        expect([first, bad], "ManifestDownloadError", 1)
+        updater.httpsOnly = false
+        XCTAssertThrowsError(try validate([first, bad, entry("c", malformed), insecure])) { error in
+            XCTAssertEqual(error.localizedDescription, "Invalid manifest download URL for file b: \(malformed)")
+        }
+    }
+
     func testBuiltinMinimumRejectsVersionBelowNative() throws {
         let updater = makeUpdater()
         updater.builtinMinimum = true

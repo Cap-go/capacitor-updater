@@ -48,6 +48,8 @@ public class ZipAndManifestPreflightFastPathTest {
     @After
     public void tearDown() throws Exception {
         if (tempRoot != null && Files.exists(tempRoot)) {
+            // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+            CapgoUpdater.drainPendingBundleDeletions(10_000L);
             try (var walk = Files.walk(tempRoot)) {
                 walk.sorted(Comparator.reverseOrder()).forEach((p) -> p.toFile().delete());
             }

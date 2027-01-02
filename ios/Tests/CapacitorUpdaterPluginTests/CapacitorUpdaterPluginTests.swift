@@ -540,6 +540,13 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
         listedBundles
     }
 
+    override func hasListedBundleEntry(id: String) -> Bool {
+        if listedBundles.contains(where: { $0.getId() == id }) {
+            return true
+        }
+        return super.hasListedBundleEntry(id: id)
+    }
+
     #if CAPGO_UPDATER_PREVIEW
     override func getPreviewFallbackBundle() -> BundleInfo? {
         previewFallbackBundleValue
@@ -3626,7 +3633,7 @@ class CapacitorUpdaterTests: XCTestCase {
         )
         var attempt = 1
         while now < seconds {
-            guard retries.wait(afterAttempt: attempt, cleanGetFallback: false) else {
+            guard retries.beforeRequest(), retries.wait(afterAttempt: attempt, retryable: true, networkDrop: true) else {
                 XCTAssertEqual(attempt, ManifestRetries.quickAttempts)
                 return false
             }

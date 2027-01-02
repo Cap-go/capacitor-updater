@@ -127,6 +127,8 @@ public class ManifestNetworkReliabilityTest {
             DownloadService.writeFileAtomic(restored, new java.io.ByteArrayInputStream(new byte[] { 1 }), null);
             assertArrayEquals(original, Files.readAllBytes(cache.toPath()));
         } finally {
+            // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+            CapgoUpdater.drainPendingBundleDeletions(10_000L);
             try (java.util.stream.Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                 files.sorted(java.util.Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
             }
@@ -362,6 +364,8 @@ public class ManifestNetworkReliabilityTest {
             new File(root, "read-only").setWritable(true);
             server.close();
             responder.join(2000);
+            // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+            CapgoUpdater.drainPendingBundleDeletions(10_000L);
             try (java.util.stream.Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                 files.sorted(java.util.Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
             }
