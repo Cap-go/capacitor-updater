@@ -6609,8 +6609,14 @@ public class CapgoUpdater {
         if (rawValue instanceof String) {
             final String stored = (String) rawValue;
             if (!stored.isEmpty()) {
+                final CachedBundleInfo cached = this.bundleInfoCache.get(id);
+                if (cached != null && (cached.rawJson == stored || cached.rawJson.equals(stored))) {
+                    return cached.bundleInfo;
+                }
                 try {
-                    return BundleInfo.fromJSON(stored);
+                    final BundleInfo parsed = BundleInfo.fromJSON(stored);
+                    this.cacheBundleInfo(id, stored, parsed);
+                    return parsed;
                 } catch (final JSONException ignored) {
                     // Fall back to getBundleInfo(id) so corrupted-row cleanup under bundleInfoLockFor(id) runs.
                 }

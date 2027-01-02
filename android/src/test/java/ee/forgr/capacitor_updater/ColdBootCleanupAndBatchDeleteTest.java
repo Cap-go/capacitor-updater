@@ -404,4 +404,41 @@ public class ColdBootCleanupAndBatchDeleteTest {
         assertFalse(h.store.containsKey("pendingDeleteIds"));
         assertFalse(h.store.containsKey("pendingDeleteNoCancelIds"));
     }
+
+    @Test
+    public void rawListReusesDecodedCacheForUnchangedSnapshotRows() throws Exception {
+        final File root = temporary.newFolder();
+        final TrackingPrefsHarness h = new TrackingPrefsHarness(root);
+        h.createBundle("raw0000001", "3.1.4", BundleStatus.SUCCESS);
+
+        final BundleInfo first = h.updater.getBundleInfo("raw0000001");
+        BundleInfo listed = null;
+        for (final BundleInfo info : h.updater.list(true)) {
+            if ("raw0000001".equals(info.getId())) {
+                listed = info;
+                break;
+            }
+        }
+        assertNotNull(listed);
+        assertEquals("3.1.4", listed.getVersionName());
+        assertSame("Raw list must reuse the decoded cache for an unchanged prefs row", first, listed);
+    }
+
+    @Test
+    public void batchDeletePreservesInterruptPresentBeforeFinalizeCommit() throws Exception {
+        final File root = temporary.newFolder();
+        final TrackingPrefsHarness h = new TrackingPrefsHarness(root);
+        h.createBundle("int0000001", "1.0.0", BundleStatus.SUCCESS);
+
+        Thread.currentThread().interrupt();
+        try {
+            h.updater.deleteObsoleteBundles(Arrays.asList("int0000001"));
+            assertTrue(
+                "Interrupt present before the finalize prefs commit must be restored",
+                Thread.currentThread().isInterrupted()
+            );
+        } finally {
+            Thread.interrupted();
+        }
+    }
 }

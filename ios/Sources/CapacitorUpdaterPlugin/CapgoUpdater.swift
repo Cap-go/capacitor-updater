@@ -7345,7 +7345,6 @@ import UIKit
     }
 
     public func list(raw: Bool = false) -> [BundleInfo] {
-        let decoder = JSONDecoder()
         if !raw {
             // UserDefaults.standard.dictionaryRepresentation().values
             let dest: URL = libraryDir.appendingPathComponent(bundleDirectory)
@@ -7375,7 +7374,7 @@ import UIKit
                 let id = String(key.prefix(10))
                 if let data = value as? Data {
                     do {
-                        res.append(try defaults.decodeObj(from: data, castTo: BundleInfo.self, decoder: decoder))
+                        res.append(try self.bundleInfoCache.decode(id: id, raw: data))
                     } catch {
                         logger.error("Failed to parse bundle info")
                         logger.debug("Bundle ID: \(id), Error: \(error.localizedDescription)")

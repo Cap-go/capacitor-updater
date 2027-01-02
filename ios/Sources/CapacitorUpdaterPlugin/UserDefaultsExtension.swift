@@ -94,6 +94,11 @@ final class BundleInfoCache {
             throw ObjectSavableError.noValue
         }
 
+        return try decode(id: id, raw: rawData)
+    }
+
+    /// Decodes `raw` from a prefs snapshot, reusing a cache hit when the stored bytes are unchanged.
+    func decode(id: String, raw rawData: Data) throws -> BundleInfo {
         lock.lock()
         defer { lock.unlock() }
 
