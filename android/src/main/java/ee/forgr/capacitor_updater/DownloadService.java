@@ -2662,12 +2662,15 @@ public class DownloadService extends Worker {
                         ) {
                             unusableContinuation = true;
                         }
-                        if (
-                            !unusableContinuation &&
-                            downloadedBytes > 0 &&
-                            !isValidZipContinuation(downloadedBytes, contentRangeHeader, responseBodyLength)
-                        ) {
-                            unusableContinuation = true;
+                        if (!unusableContinuation && downloadedBytes > 0) {
+                            ContentRangeInfo range = parseContentRange(contentRangeHeader);
+                            if (range == null || range.total <= 0L) {
+                                unusableContinuation = true;
+                            } else if (
+                                keyedPartial != null && !isValidZipContinuation(downloadedBytes, contentRangeHeader, responseBodyLength)
+                            ) {
+                                unusableContinuation = true;
+                            }
                         }
                         if (unusableContinuation) {
                             response.close();
