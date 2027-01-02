@@ -163,6 +163,13 @@ declare module '@capacitor/cli' {
        * @since 6.2.0
        */
       publicKey?: string;
+      /**
+       * Reject manifest downloads without a global checksum. Enable after all uploaders and
+       * servers provide it. With publicKey configured, the checksum must be signed.
+       * ZIP downloads are unaffected.
+       * @default false
+       */
+      requireManifestChecksum?: boolean;
 
       /**
        * Configure the current version of the app. This will be used for the first update request.
@@ -2375,6 +2382,11 @@ export interface LatestVersion {
    */
   manifest?: ManifestEntry[];
   /**
+   * Global checksum binding the version to every manifest path and file hash.
+   * Pass through from getLatest to download. Legacy manifests may omit it.
+   */
+  manifestChecksum?: string;
+  /**
    * Missing manifest entries for this device when {@link GetLatestOptions.includeBundleSize}
    * is enabled.
    *
@@ -2689,6 +2701,11 @@ export interface DownloadOptions {
    * @default undefined
    */
   manifest?: ManifestEntry[];
+  /**
+   * Global checksum binding the version to every manifest path and file hash.
+   * Pass through from getLatest to download. Legacy manifests may omit it.
+   */
+  manifestChecksum?: string;
 }
 
 export interface BundleId {

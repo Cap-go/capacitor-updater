@@ -115,6 +115,7 @@ import UIKit
     #if CAPGO_UPDATER_PREVIEW
     public var previewSession = false
     #endif
+    var requireManifestChecksum = false
     public var publicKey: String = ""
     /// When true (default) every URL the updater talks to must be https, including redirect hops. Config `httpsOnly`.
     /// Config `http3` (default true): bundle and manifest downloads may use HTTP/3 (see `preferHTTP3`).
@@ -3383,7 +3384,7 @@ import UIKit
             if let message = value?.message {
                 latest.message = message
             }
-            if let sessionKey = value?.session_key {
+            if let sessionKey = value?.sessionKey {
                 latest.sessionKey = sessionKey
             }
             if let data = value?.data {
@@ -3450,7 +3451,15 @@ import UIKit
             return latest
         }
 
+        let isHTTPError = !(200..<300).contains(latest.statusCode)
         guard let responseValue = try? JSONDecoder().decode(AppVersionDec.self, from: data) else {
+            // An error body can include update fields of the wrong type. Keep successful responses strict.
+            if isHTTPError, let failure = try? JSONDecoder().decode(UpdateErrorResponse.self, from: data) {
+                latest.message = failure.message ?? "Server error: \(latest.statusCode)"
+                latest.error = failure.error ?? "response_error"
+                latest.kind = failure.kind ?? "failed"
+                return latest
+            }
             self.logger.error("Error decoding latest version")
             latest.message = "Error getting Latest"
             latest.error = "decode_error"
@@ -3458,9 +3467,8 @@ import UIKit
             return latest
         }
 
-        applyLatestResponse(responseValue)
-
-        if latest.statusCode < 200 || latest.statusCode >= 300 {
+        if isHTTPError {
+            applyLatestResponse(responseValue)
             if latest.message == nil || latest.message?.isEmpty == true {
                 latest.message = responseValue.message ?? "Server error: \(latest.statusCode)"
             }
@@ -3472,6 +3480,17 @@ import UIKit
             }
             return latest
         }
+
+        do {
+            try verifyManifest(responseValue.manifest, version: responseValue.version, checksum: responseValue.manifestChecksum)
+        } catch {
+            latest.message = "Manifest checksum verification failed"
+            latest.error = "manifest_checksum_error"
+            latest.kind = "failed"
+            return latest
+        }
+        latest.manifestChecksum = responseValue.manifestChecksum
+        applyLatestResponse(responseValue)
 
         return latest
     }

@@ -14,6 +14,11 @@ import os.log
 /// implementation instead of custom modular exponentiation.
 public struct RSAPublicKey {
     private let key: SecKey
+
+    func verifiesManifest(_ message: Data, signature: Data) -> Bool {
+        SecKeyVerifySignature(key, .rsaSignatureMessagePKCS1v15SHA256, message as CFData, signature as CFData, nil)
+    }
+
     private static let keyLock = NSLock()
     private static let log = OSLog(subsystem: "ee.forgr.capacitor_updater", category: "RSA")
     private struct CachedKey {

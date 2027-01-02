@@ -267,26 +267,37 @@ extension ManifestEntry {
     }
 }
 
-// swiftlint:disable identifier_name
+struct UpdateErrorResponse: Decodable {
+    let message: String?
+    let error: String?
+    let kind: String?
+}
+
 struct AppVersionDec: Decodable {
+    let manifestChecksum: String?
     let version: String?
     let checksum: String?
     let url: String?
     let message: String?
     let error: String?
     let kind: String?
-    let session_key: String?
+    let sessionKey: String?
     let major: Bool?
     let breaking: Bool?
     let data: [String: String]?
     let manifest: [ManifestEntry]?
     let link: String?
     let comment: String?
+    private enum CodingKeys: String, CodingKey {
+        case version, checksum, url, message, error, kind, major, breaking, data, manifest, link, comment
+        case manifestChecksum = "manifest_checksum"
+        case sessionKey = "session_key"
+    }
     // The HTTP status code is captured separately in CapgoUpdater; this struct only mirrors JSON.
 }
-// swiftlint:enable identifier_name
 
 public class AppVersion: NSObject {
+    var manifestChecksum: String?
     var version: String = ""
     var checksum: String = ""
     var url: String = ""
@@ -333,6 +344,9 @@ extension AppVersion {
         }
         if let data {
             dict["data"] = data
+        }
+        if let manifestChecksum {
+            dict["manifestChecksum"] = manifestChecksum
         }
         if let manifest {
             dict["manifest"] = manifest.map { $0.toDict() }

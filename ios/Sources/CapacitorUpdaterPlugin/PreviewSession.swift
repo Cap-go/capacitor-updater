@@ -124,6 +124,7 @@ extension CapacitorUpdaterPlugin {
         let checksum: String?
         let sessionKey: String?
         let manifest: [ManifestEntry]?
+        let manifestChecksum: String?
         let message: String?
         let error: String?
     }
@@ -823,6 +824,7 @@ extension CapacitorUpdaterPlugin {
                     throw self.makePreviewError("Preview payload is missing download information")
                 }
 
+                try self.implementation.verifyManifest(payload.manifest, version: version, checksum: payload.manifestChecksum)
                 let next = try self.downloadBundle(
                     // Fallback URL is only provided when payload.url is missing; when manifestEntries is present,
                     // downloadBundle routes through downloadManifest and ignores urlString.
@@ -1389,6 +1391,7 @@ extension CapacitorUpdaterPlugin {
                 return self.reloadWithoutWaitingForAppReady()
             }
 
+            try self.implementation.verifyManifest(payload.manifest, version: version, checksum: payload.manifestChecksum)
             let next = try self.downloadBundle(
                 // Fallback URL is only provided when payload.url is missing; when manifestEntries is present,
                 // downloadBundle routes through downloadManifest and ignores urlString.

@@ -1409,6 +1409,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.persistModifyUrl = this.getConfig().getBoolean("persistModifyUrl", false);
         this.persistDefaultChannelOnReinstall = this.getConfig().getBoolean("persistDefaultChannelOnReinstall", true);
         this.allowSetDefaultChannel = this.getConfig().getBoolean("allowSetDefaultChannel", true);
+        this.implementation.requireManifestChecksum = this.getConfig().getBoolean("requireManifestChecksum", false);
         this.implementation.setPublicKey(normalizeConfiguredPublicKey(this.getConfig().getString("publicKey", "")));
         // Log public key prefix if encryption is enabled
         String keyId = this.implementation.getKeyId();
@@ -4631,7 +4632,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     @PluginMethod
     public void download(final PluginCall call) {
         final String url = trimmedOrNull(call.getString("url"));
-        final String version = trimmedOrNull(call.getString("version"));
+        // Match getLatest's exact checksum input while retaining legacy install normalization.
+        final String rawVersion = call.getString("version");
+        final String version = trimmedOrNull(rawVersion);
         final String sessionKey = trimmedOrEmpty(call.getString("sessionKey", ""));
         final String checksum = trimmedOrEmpty(call.getString("checksum", ""));
         final JSONArray manifest = call.getData().optJSONArray("manifest");
@@ -4649,6 +4652,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.info("Downloading " + url);
             startNewThread(() -> {
                 try {
+                    ManifestChecksum.verify(
+                        rawVersion,
+                        manifest,
+                        call.getData().opt("manifestChecksum"),
+                        implementation.publicKey,
+                        implementation.requireManifestChecksum
+                    );
                     final BundleInfo downloaded = this.downloadBundle(url, version, sessionKey, checksum, manifest);
                     if (downloaded.isErrorStatus()) {
                         throw new RuntimeException("Download failed: " + downloaded.getStatus());
@@ -7365,12 +7375,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private BundleInfo downloadPreviewPayloadBundle(final JSONObject payload) throws IOException, JSONException {
-        final String version = payload.optString("version", "").trim();
+        final String rawVersion = payload.optString("version", "");
+        final String version = rawVersion.trim();
         if (version.isEmpty()) {
             throw new IOException("Preview payload is missing a version");
         }
 
         final JSONArray manifest = payload.optJSONArray("manifest");
+        ManifestChecksum.verify(
+            rawVersion,
+            manifest,
+            payload.opt("manifestChecksum"),
+            implementation.publicKey,
+            implementation.requireManifestChecksum
+        );
         final String url = payload.optString("url", "");
         if ((url == null || url.isEmpty()) && (manifest == null || manifest.length() == 0)) {
             throw new IOException("Preview payload is missing download information");
