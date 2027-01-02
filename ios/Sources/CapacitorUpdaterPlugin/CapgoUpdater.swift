@@ -682,7 +682,7 @@ import UIKit
             ciphertextHash: String?,
             isBrotli: Bool
         ) -> ManifestSingleflightKey? {
-            guard expectedHash.count == 64, CapgoUpdater.isSafeCacheHash(expectedHash) else {
+            guard expectedHash.utf8.count == 64, CapgoUpdater.isSafeCacheHash(expectedHash) else {
                 return nil
             }
             guard !downloadUrl.isEmpty else {
@@ -4148,7 +4148,7 @@ import UIKit
         }
 
         func containsReusable(expectedHash: String, fileName: Substring) -> Bool {
-            guard CapgoUpdater.isSafeCacheHash(expectedHash), expectedHash.count == 64 else {
+            guard CapgoUpdater.isSafeCacheHash(expectedHash), expectedHash.utf8.count == 64 else {
                 return false
             }
             let key = "\(expectedHash)_\(fileName)"

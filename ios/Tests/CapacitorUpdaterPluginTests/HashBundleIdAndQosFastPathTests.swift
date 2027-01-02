@@ -214,6 +214,24 @@ final class HashBundleIdAndQosFastPathTests: XCTestCase {
         assertBundleIdParity(pathSamples, updater: updater)
     }
 
+    func testExtractBundleIdExplicitExpectedValues() {
+        let cases: [(String, String)] = [
+            ("", BundleInfo.ID_BUILTIN),
+            ("versions/abc123/", ""),
+            ("a/\u{0301}b", "\u{0301}b"),
+            ("x\u{0600}/ab", "ab"),
+            ("/a", "a"),
+            ("builtin", "builtin")
+        ]
+        for (path, expected) in cases {
+            XCTAssertEqual(
+                CapgoUpdater.extractBundleId(fromPath: path),
+                expected,
+                "Mismatch for path: \(path.debugDescription)"
+            )
+        }
+    }
+
     func testGetCurrentBundleIdGeneratedPathShapes() {
         for segments in 1...6 {
             for idLen in [0, 1, 8, 15, 16, 32, 64] {
