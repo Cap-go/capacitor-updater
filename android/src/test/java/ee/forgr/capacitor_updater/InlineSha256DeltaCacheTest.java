@@ -574,6 +574,7 @@ public class InlineSha256DeltaCacheTest {
     public void cacheBundleFilesAsyncDoesNotHeadOfLineBlockIoExecutor() throws Exception {
         final CountDownLatch cacheStarted = new CountDownLatch(1);
         final CountDownLatch releaseCache = new CountDownLatch(1);
+        final CountDownLatch cacheFinished = new CountDownLatch(1);
         final CountDownLatch ioCompleted = new CountDownLatch(1);
         final AtomicBoolean ioRanWhileCacheBlocked = new AtomicBoolean(false);
 
@@ -582,9 +583,12 @@ public class InlineSha256DeltaCacheTest {
             void cacheBundleFiles(final String id, final Map<String, String> precomputedHashes) {
                 cacheStarted.countDown();
                 try {
-                    releaseCache.await(5, TimeUnit.SECONDS);
+                    // Stay blocked until the test releases; a timed wait can return while the latch is still held.
+                    releaseCache.await();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                } finally {
+                    cacheFinished.countDown();
                 }
             }
         };
@@ -598,7 +602,7 @@ public class InlineSha256DeltaCacheTest {
 
             // Submit a task onto the single-threaded io executor while cacheBundleFiles is blocked.
             ioExecutor.execute(() -> {
-                ioRanWhileCacheBlocked.set(releaseCache.getCount() > 0);
+                ioRanWhileCacheBlocked.set(cacheFinished.getCount() > 0);
                 ioCompleted.countDown();
             });
 
