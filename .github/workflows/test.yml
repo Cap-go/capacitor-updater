@@ -486,6 +486,7 @@ jobs:
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/BuiltinHashesTests
+              -only-testing:CapacitorUpdaterPluginTests/BundledServerURLTests
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
               -only-testing:CapacitorUpdaterPluginTests/BundleInfoCacheTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
