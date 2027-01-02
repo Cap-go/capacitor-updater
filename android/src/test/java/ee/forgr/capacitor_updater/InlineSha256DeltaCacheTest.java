@@ -190,6 +190,7 @@ public class InlineSha256DeltaCacheTest {
         finderZip.put("dist/app.js", "bbb");
         finderZip.put("__MACOSX/dist/._index.html", "ccc");
         finderZip.put(".DS_Store", "ddd");
+        finderZip.put("dist/.DS_Store", "eee");
         final Map<String, String> finderRemapped = CapgoUpdater.remapFlattenedHashes(finderZip, "dist");
         assertNotNull(finderRemapped);
         assertEquals(2, finderRemapped.size());
@@ -199,6 +200,11 @@ public class InlineSha256DeltaCacheTest {
         macosxAlias.put("__macosxApp/index.html", "aaa");
         macosxAlias.put("__MACOSXApp/app.js", "bbb");
         assertNull(CapgoUpdater.remapFlattenedHashes(macosxAlias, "__macosxApp"));
+        final Map<String, String> nestedMacosxAlias = new HashMap<>();
+        nestedMacosxAlias.put("dist/index.html", "aaa");
+        nestedMacosxAlias.put("dist/__macosxA/app.js", "bbb");
+        nestedMacosxAlias.put("dist/__MACOSXA/other.js", "ccc");
+        assertNull(CapgoUpdater.remapFlattenedHashes(nestedMacosxAlias, "dist"));
 
         updater.cacheBundleFiles("parallel-id", remapped);
         final File downloadsDir = new File(cacheDir, "capgo_downloads");

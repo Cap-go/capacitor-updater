@@ -2891,6 +2891,7 @@ public class CapgoUpdater {
         }
         final String prefix = flattenedPrefix + "/";
         final Map<String, String> remapped = new HashMap<>(extractedHashes.size());
+        final List<String> excludedUnderRoot = new ArrayList<>();
         for (Map.Entry<String, String> entry : extractedHashes.entrySet()) {
             final String path = entry.getKey();
             if (path == null) {
@@ -2903,6 +2904,9 @@ public class CapgoUpdater {
                     // A case-variant of the promoted root can collapse onto it on case-insensitive volumes.
                     return null;
                 }
+                if (path.regionMatches(true, 0, prefix, 0, prefix.length())) {
+                    excludedUnderRoot.add(path.substring(prefix.length()));
+                }
                 // Flatten ignores __MACOSX / hidden entries; keep the inline hashes for the installed root.
                 continue;
             }
@@ -2912,10 +2916,41 @@ public class CapgoUpdater {
             }
             remapped.put(path.substring(prefix.length()), entry.getValue());
         }
+        for (final String excluded : excludedUnderRoot) {
+            for (final String kept : remapped.keySet()) {
+                if (flattenedHashPathsCollide(excluded, kept)) {
+                    // Nested __MACOSX-like folders can collapse onto a kept directory.
+                    return null;
+                }
+            }
+        }
         if (!extractedHashes.isEmpty() && remapped.isEmpty()) {
             return null;
         }
         return remapped;
+    }
+
+    private static boolean flattenedHashPathsCollide(final String left, final String right) {
+        int leftStart = 0;
+        int rightStart = 0;
+        while (leftStart <= left.length() && rightStart <= right.length()) {
+            final int leftSlash = left.indexOf('/', leftStart);
+            final int rightSlash = right.indexOf('/', rightStart);
+            final String leftSegment = leftSlash < 0 ? left.substring(leftStart) : left.substring(leftStart, leftSlash);
+            final String rightSegment = rightSlash < 0 ? right.substring(rightStart) : right.substring(rightStart, rightSlash);
+            if (!leftSegment.equalsIgnoreCase(rightSegment)) {
+                return false;
+            }
+            if (!leftSegment.equals(rightSegment)) {
+                return true;
+            }
+            if (leftSlash < 0 || rightSlash < 0) {
+                return leftSlash < 0 && rightSlash < 0;
+            }
+            leftStart = leftSlash + 1;
+            rightStart = rightSlash + 1;
+        }
+        return false;
     }
 
     static boolean isExcludedFlattenedHashPath(final String relativePath) {
