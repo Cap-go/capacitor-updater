@@ -25,6 +25,30 @@ import UIKit
     #endif
     private let pendingDeletes = PendingDeleteStore(defaults: .standard)
     private let TEMP_UNZIP_PREFIX: String = "capgo_unzip_"
+    /// Dedicated updater-owned trash directory created next to the deleted tree (same volume for atomic rename).
+    internal static let trashDirectoryName: String = "capgo_trash"
+    private static let asyncDeleteQueueKey = DispatchSpecificKey<UInt8>()
+    private static let asyncDeleteQueue: DispatchQueue = {
+        let queue = DispatchQueue(label: "com.capgo.asyncBundleDelete", qos: .utility)
+        queue.setSpecific(key: asyncDeleteQueueKey, value: 1)
+        return queue
+    }()
+    private static let asyncDeleteGroup = DispatchGroup()
+    private static let asyncDeleteLock = NSLock()
+    /// Serializes reservation transitions with background-assertion acquisition/release, so no reservation can
+    /// observe an active count before the assertion for that count is held.
+    private static let asyncDeleteAssertionGate = NSLock()
+    private static var inFlightTrashPaths = Set<String>()
+    private static var pendingAsyncDeleteCount = 0
+    private static var asyncDeleteActiveEpoch: UInt64 = 0
+    private static let asyncDeleteBgTaskLock = NSLock()
+    private static var asyncDeleteBgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private static var asyncDeleteBgTaskGeneration: UInt64 = 0
+    internal static var asyncDeleteBackgroundTaskBegin: ((String, @escaping () -> Void) -> UIBackgroundTaskIdentifier)?
+    internal static var asyncDeleteBackgroundTaskEnd: ((UIBackgroundTaskIdentifier) -> Void)?
+    internal static var asyncDeleteRenameOverrideForTesting: ((URL, URL) -> Int32)?
+    internal static var asyncDeleteBeforeUnlinkHookForTesting: ((URL) -> Void)?
+    internal static var asyncDeleteReserveHookForTesting: (() -> Void)?
     /// 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
     /// capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
     static let manifestMaxConcurrentFiles = 32
@@ -170,6 +194,8 @@ import UIKit
     private var statsRetryAt: TimeInterval = 0
     /// Monotonic clock for the retry backoff, so wall clock changes cannot stretch it. Replaced in unit tests only.
     internal var statsBackoffClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Runs between the pending stats restore read and its second stamp. Unit tests only.
+    internal var afterPendingStatsReadForTests: (() -> Void)?
     // Replaced in unit tests only.
     internal var manifestRetryClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     internal var manifestRetryPause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
@@ -182,6 +208,60 @@ import UIKit
     internal var pendingStatsDirectoryOverride: URL?
     /// When set, ZIP extraction stages under this directory instead of `libraryDir` (unit tests only).
     internal var unzipStagingRootOverride: URL?
+    // Guarded by statsPersistLock.
+    private var pendingStatsDiskState: PendingStatsDiskState = .unknown
+    private let statsJSONEncoder = JSONEncoder()
+
+    private struct PendingStatsFileStamp: Equatable {
+        let directory: URL
+        let path: String
+        let writeGeneration: UInt64
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private enum PendingStatsDiskState {
+        case unknown
+        // content holds the bytes behind the stamp. Metadata alone misses in-place edits that keep size and mtime.
+        case cleanEmpty(stamp: PendingStatsFileStamp?, content: Data?)
+        case cleanNonEmpty(PendingStatsFileStamp, content: Data)
+    }
+
+    /// Caller must hold pendingStatsFileWriteLock.
+    private static func pendingStatsFileContentMatches(path: String, expected: Data?) -> Bool {
+        guard let expected else { return false }
+        return (try? Data(contentsOf: URL(fileURLWithPath: path))) == expected
+    }
+
+    // Leaf lock shared across all CapgoUpdater instances in the process to serialize
+    // pending-stats file replacement, generation updates, and stamp reads.
+    // Lock order: statsPersistLock -> pendingStatsFileWriteLock (never acquire instance locks inside).
+    private static let pendingStatsFileWriteLock = NSLock()
+    private static var pendingStatsWriteGeneration: UInt64 = 0
+
+    private static func readPendingStatsFileStamp(
+        directory: URL,
+        path: String,
+        writeGeneration: UInt64
+    ) -> PendingStatsFileStamp? {
+        var fileStat = stat()
+        guard stat(path, &fileStat) == 0 else {
+            return nil
+        }
+        return PendingStatsFileStamp(
+            directory: directory,
+            path: path,
+            writeGeneration: writeGeneration,
+            device: fileStat.st_dev,
+            inode: fileStat.st_ino,
+            size: fileStat.st_size,
+            mtimeSec: fileStat.st_mtimespec.tv_sec,
+            mtimeNsec: fileStat.st_mtimespec.tv_nsec
+        )
+    }
 
     private struct QueuedStatsEvent {
         let event: StatsEvent
@@ -247,6 +327,11 @@ import UIKit
         return relativePath.utf8.split(separator: UInt8(ascii: "/")).contains { segment in
             segment.elementsEqual("..".utf8)
         }
+    }
+
+    /// Path prefixes must be compared as UTF-8 bytes: a `/` plus a combining mark is one Swift `Character`.
+    static func pathHasUTF8Prefix(_ path: String, prefix: String) -> Bool {
+        path.utf8.starts(with: prefix.utf8)
     }
 
     private struct PathRoot {
@@ -423,7 +508,8 @@ import UIKit
         if relativePath.isEmpty {
             throw SecurePathError.emptyPath
         }
-        if relativePath.contains("\\") || relativePath.contains("\0") {
+        // Scan UTF-8 bytes: a `\` or NUL followed by a combining mark is one Swift `Character`.
+        if relativePath.utf8.contains(0x5C) || relativePath.utf8.contains(0x00) {
             throw SecurePathError.windowsPath
         }
         if containsPathTraversalSegment(relativePath) {
@@ -437,11 +523,44 @@ import UIKit
         let canonicalTargetPath = canonicalTarget.path
 
         // Require a strict child of the base. Equality would accept "." and wipe/write the root.
-        if !canonicalTargetPath.hasPrefix(root.normalizedBasePath) {
+        // Compare UTF-8 bytes so a root-level name that starts with a combining mark still matches.
+        if !Self.pathHasUTF8Prefix(canonicalTargetPath, prefix: root.normalizedBasePath) {
             throw SecurePathError.pathTraversal
         }
 
         return canonicalTarget
+    }
+
+    static func normalizeRelativePathInsideDirectory(_ relativePath: String) throws -> String {
+        try normalizeLexicalRelativePath(relativePath).path
+    }
+
+    static func normalizeManifestRelativePath(_ fileName: String) throws -> String {
+        let targetFileName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
+        return try normalizeRelativePathInsideDirectory(targetFileName)
+    }
+
+    static func standardizedBasePath(_ baseDirectory: URL) -> String {
+        let canonicalBasePath = baseDirectory.standardizedFileURL.path
+        return canonicalBasePath.hasSuffix("/") ? canonicalBasePath : "\(canonicalBasePath)/"
+    }
+
+    /// Byte-level basename matching `NSString.lastPathComponent` separator semantics: a `/` followed by a
+    /// combining mark is still a separator (a `Character` scan would merge them into one grapheme).
+    static func lastPathComponent(of path: String) -> Substring {
+        let utf8 = path.utf8
+        var end = utf8.endIndex
+        while end > utf8.startIndex {
+            let prev = utf8.index(before: end)
+            if utf8[prev] != 0x2F {
+                break
+            }
+            end = prev
+        }
+        guard let slash = utf8[..<end].lastIndex(of: 0x2F) else {
+            return Substring(utf8[..<end])
+        }
+        return Substring(utf8[utf8.index(after: slash)..<end])
     }
 
     /// Tracks active URLSessionTasks for a manifest download so sibling tasks are cancelled on error.
@@ -490,13 +609,14 @@ import UIKit
         if bundleId.isEmpty {
             throw SecurePathError.emptyPath
         }
-        if bundleId.contains("\\") || bundleId.contains("\0") {
+        if bundleId.utf8.contains(0x5C) || bundleId.utf8.contains(0x00) {
             throw SecurePathError.windowsPath
         }
         if (bundleId as NSString).isAbsolutePath {
             throw SecurePathError.absolutePath
         }
-        if bundleId == "." || bundleId == ".." || bundleId.contains("/") {
+        // Scan UTF-8 bytes: a `/` followed by a combining mark is one Swift `Character`.
+        if bundleId == "." || bundleId == ".." || bundleId.utf8.contains(0x2F) {
             throw SecurePathError.pathTraversal
         }
         let bundleRoot = libraryDir.appendingPathComponent("NoCloud/ionic_built_snapshots")
@@ -513,7 +633,7 @@ import UIKit
         return seenTargets.insert(targetFile.standardizedFileURL.path.lowercased()).inserted
     }
 
-    private struct ManifestDownloadTask {
+    struct ManifestDownloadTask {
         let fileName: String
         let downloadUrl: String
         let finalFileHash: String
@@ -525,6 +645,84 @@ import UIKit
         let builtinFilePath: URL
         let cacheFilePath: URL?
         let legacyCacheFilePath: URL?
+    }
+
+    /// Content-addressed singleflight key for coalescing duplicate manifest entries within a run.
+    /// Coalescing requires an exact 64-hex SHA-256 hash, byte-exact UTF-8 download URL and session key,
+    /// signed ciphertext hash (when encrypted), and Brotli mode.
+    struct ManifestSingleflightKey: Hashable {
+        let normalizedHash: String
+        let downloadUrlUTF8: Data
+        let sessionKeyUTF8: Data
+        let ciphertextHash: String
+        let isBrotli: Bool
+
+        static func make(
+            task: ManifestDownloadTask,
+            sessionKey: String,
+            isEncrypted: Bool
+        ) -> ManifestSingleflightKey? {
+            if isEncrypted && !CryptoCipher.isValidSessionKey(sessionKey) {
+                return nil
+            }
+            return make(
+                expectedHash: task.finalFileHash,
+                downloadUrl: task.downloadUrl,
+                sessionKey: sessionKey,
+                ciphertextHash: task.ciphertextHash,
+                isBrotli: task.isBrotli
+            )
+        }
+
+        static func make(
+            expectedHash: String,
+            downloadUrl: String,
+            sessionKey: String,
+            ciphertextHash: String?,
+            isBrotli: Bool
+        ) -> ManifestSingleflightKey? {
+            guard expectedHash.count == 64, CapgoUpdater.isSafeCacheHash(expectedHash) else {
+                return nil
+            }
+            guard !downloadUrl.isEmpty else {
+                return nil
+            }
+            return ManifestSingleflightKey(
+                normalizedHash: expectedHash.lowercased(),
+                downloadUrlUTF8: Data(downloadUrl.utf8),
+                sessionKeyUTF8: Data(sessionKey.utf8),
+                ciphertextHash: ciphertextHash?.lowercased() ?? "",
+                isBrotli: isBrotli
+            )
+        }
+    }
+
+    static func groupManifestTasks(
+        _ tasks: [ManifestDownloadTask],
+        sessionKey: String,
+        isEncrypted: Bool
+    ) -> [[ManifestDownloadTask]] {
+        var groups: [[ManifestDownloadTask]] = []
+        groups.reserveCapacity(tasks.count)
+        var groupIndexByKey: [ManifestSingleflightKey: Int] = [:]
+        groupIndexByKey.reserveCapacity(tasks.count)
+        for task in tasks {
+            guard let key = ManifestSingleflightKey.make(
+                task: task,
+                sessionKey: sessionKey,
+                isEncrypted: isEncrypted
+            ) else {
+                groups.append([task])
+                continue
+            }
+            if let existingIndex = groupIndexByKey[key] {
+                groups[existingIndex].append(task)
+            } else {
+                groupIndexByKey[key] = groups.count
+                groups.append([task])
+            }
+        }
+        return groups
     }
 
     private func isTimedOutError(_ error: Error?) -> Bool {
@@ -1122,6 +1320,20 @@ import UIKit
             cleanupLock.unlock()
         }
 
+        private func prepareBodyBuffer(status: Int, expected: Int64, response: HTTPURLResponse?) -> Bool {
+            let canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
+            guard plan.memoryBudget != nil else { return canInline }
+            let fullBuffer = CapgoUpdater.manifestTransferBufferBytes
+            let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
+            let cost = canInline && expected >= 0 && encoding == "identity" ? max(1, Int(expected)) : fullBuffer
+            let reserved = plan.reserveMemory(cost)
+            // An unreserved body or an overflow beyond the declared length spills through small blocks.
+            if !reserved || cost < fullBuffer {
+                writerBlockBytes = CapgoUpdater.manifestLeanBlockBytes
+            }
+            return reserved && canInline
+        }
+
         func urlSession(
             _: URLSession,
             dataTask _: URLSessionDataTask,
@@ -1149,21 +1361,7 @@ import UIKit
                 disposition = .cancel
             } else {
                 let expected = http?.expectedContentLength ?? -1
-                var canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
-                if plan.memoryBudget != nil {
-                    let fullBuffer = CapgoUpdater.manifestTransferBufferBytes
-                    let encoding = http?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
-                    let cost = canInline && expected >= 0 && encoding == "identity" ? max(1, Int(expected)) : fullBuffer
-                    if !plan.reserveMemory(cost) {
-                        // Budget spent: stream this body to disk through small blocks instead of holding it.
-                        canInline = false
-                        writerBlockBytes = CapgoUpdater.manifestLeanBlockBytes
-                    } else if cost < fullBuffer {
-                        // Only the declared length is reserved: a longer body spills through small blocks.
-                        writerBlockBytes = CapgoUpdater.manifestLeanBlockBytes
-                    }
-                }
-                if canInline {
+                if prepareBodyBuffer(status: status, expected: expected, response: http) {
                     if expected > 0 {
                         memoryBuffer.reserveCapacity(Int(expected))
                     }
@@ -1935,18 +2133,27 @@ import UIKit
         manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval = missingFilesCountLimit
     ) -> (missing: Int, bytes: Int64, copied: Set<String>) {
         let deadline = ProcessInfo.processInfo.systemUptime + limit
-        let currentBundle = currentBundleRoot()
         let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
+        let standardizedBuiltinBasePath = Self.standardizedBasePath(self.builtinFolderURL())
+        let cacheSnapshot = ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifest.count)
+        let currentBundleResolver = currentBundleRoot().flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
         var missing = 0
         var copiedBytes: Int64 = 0
         var copied: Set<String> = []
         for (index, entry) in manifest.enumerated() {
             autoreleasepool {
                 guard ProcessInfo.processInfo.systemUptime < deadline,
-                      isManifestEntryAvailableLocally(entry: entry, fileHash: resolvedHashes[index], currentBundle: currentBundle, onBuiltinMatch: {
-                        copiedBytes += Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                        if let fileName = entry.file_name { copied.insert(fileName) }
-                      }) else {
+                      isManifestEntryAvailableLocally(
+                        entry: entry,
+                        fileHash: resolvedHashes[index],
+                        standardizedBuiltinBasePath: standardizedBuiltinBasePath,
+                        cacheSnapshot: cacheSnapshot,
+                        currentBundleResolver: currentBundleResolver,
+                        onBuiltinMatch: {
+                            copiedBytes += Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                            if let fileName = entry.file_name { copied.insert(fileName) }
+                        }
+                      ) else {
                     missing += 1
                     return
                 }
@@ -1961,7 +2168,7 @@ import UIKit
         return attributes[.systemFreeSize] as? Int64
     }
 
-    private func checkDiskSpace(estimatedSize: Int64 = 50 * 1024 * 1024) throws {
+    internal func checkDiskSpace(estimatedSize: Int64 = 50 * 1024 * 1024) throws {
         let fileManager = FileManager.default
         guard let documentDirectory = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return
@@ -1976,6 +2183,15 @@ import UIKit
             let clampedEstimate = max(0, estimatedSize)
             let (requiredSpace, overflow) = clampedEstimate.multipliedReportingOverflow(by: 2)
             let effectiveRequired = overflow ? Int64.max : requiredSpace
+
+            // Flush any background bundle/cache unlinks holding disk blocks before failing for low space.
+            if freeSpace < effectiveRequired {
+                if Self.hasPendingBundleDeletions() {
+                    _ = Self.drainPendingBundleDeletions()
+                }
+                // Always re-sample on the low-space path: an unlink may have finished after the first reading.
+                freeSpace = try availableDiskSpaceBytes(for: documentDirectory.path) ?? freeSpace
+            }
 
             // Partials kept for a resume are a convenience: they must never be what blocks an update.
             if freeSpace < effectiveRequired, pruneZipPartials(keeping: 0) > 0 {
@@ -2333,7 +2549,7 @@ import UIKit
     /// A lexical check alone is not enough: with `m -> .`, the target `m/..` normalizes to the link folder but
     /// physically resolves to its parent.
     static func isSafeZipSymlinkTarget(_ target: String) -> Bool {
-        if target.isEmpty || target.contains("\0") || target.contains("\\") {
+        if target.isEmpty || target.utf8.contains(0x00) || target.utf8.contains(0x5C) {
             return false
         }
         if (target as NSString).isAbsolutePath {
@@ -2360,7 +2576,7 @@ import UIKit
         var candidate = url.standardizedFileURL.path
         while true {
             if let resolved = realPath(candidate) {
-                if resolved != rootPath && !resolved.hasPrefix(normalizedRoot) {
+                if resolved != rootPath && !Self.pathHasUTF8Prefix(resolved, prefix: normalizedRoot) {
                     throw SecurePathError.pathTraversal
                 }
                 return
@@ -2386,7 +2602,7 @@ import UIKit
 
     private static func isPhysicallyInside(_ path: String, rootRealPath: String) -> Bool {
         let prefix = rootRealPath.hasSuffix("/") ? rootRealPath : "\(rootRealPath)/"
-        return path == rootRealPath || path.hasPrefix(prefix)
+        return path == rootRealPath || pathHasUTF8Prefix(path, prefix: prefix)
     }
 
     /// Last path component, split on UTF-8 `/` so a combining mark after the slash stays in the name.
@@ -2529,7 +2745,7 @@ import UIKit
         let linkURL = URL(fileURLWithPath: linkPath, relativeTo: isAbsolutePath ? nil : base)
         let canonicalPath = linkURL.standardizedFileURL.path
         let normalizedDir = canonicalDir.hasSuffix("/") ? canonicalDir : "\(canonicalDir)/"
-        return canonicalPath == canonicalDir || canonicalPath.hasPrefix(normalizedDir)
+        return canonicalPath == canonicalDir || pathHasUTF8Prefix(canonicalPath, prefix: normalizedDir)
     }
 
     private static func parentRelativePath(_ relativePath: String) -> String {
@@ -3117,10 +3333,10 @@ import UIKit
                 }
 
                 let resolvedFilePath = fileURL.resolvingSymlinksInPath().path
-                guard resolvedFilePath.hasPrefix(normalizedBundleDirPrefix) else {
+                guard Self.pathHasUTF8Prefix(resolvedFilePath, prefix: normalizedBundleDirPrefix) else {
                     return
                 }
-                let relativePath = String(resolvedFilePath.dropFirst(normalizedBundleDirPrefix.count))
+                let relativePath = String(decoding: resolvedFilePath.utf8.dropFirst(normalizedBundleDirPrefix.utf8.count), as: UTF8.self)
                 let knownEntry = knownEntries[relativePath]
 
                 let checksum = knownEntry?.hash ?? CryptoCipher.calcChecksum(filePath: fileURL)
@@ -3591,22 +3807,380 @@ import UIKit
         return FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) && isDirectory.boolValue ? root : nil
     }
 
+    /// Caches `realpath` verification (and bounded read-only directory descriptors) for the installed
+    /// bundle root and visited parent directories while enforcing `fstatat`/`lstat` `S_IFREG` per leaf.
+    final class CurrentBundleFileResolver {
+        private static let maxCachedDirectoryDescriptors = 64
+
+        private let standardizedRootPath: String
+        private let realRootPath: String
+        private let realRootPrefix: String
+        private let lock = NSLock()
+        private var verifiedParents: [String: CurrentBundleParentVerdict]
+        private var openDirectoryCount = 0
+
+        init?(bundleRoot: URL) {
+            guard let realRootPtr = Darwin.realpath(bundleRoot.path, nil) else {
+                return nil
+            }
+            defer { free(realRootPtr) }
+            let realRootPath = String(cString: realRootPtr)
+            self.standardizedRootPath = CapgoUpdater.standardizedBasePath(bundleRoot)
+            self.realRootPath = realRootPath
+            self.realRootPrefix = realRootPath.hasSuffix("/") ? realRootPath : "\(realRootPath)/"
+            var rootInfo = Darwin.stat()
+            guard fstatat(AT_FDCWD, realRootPath, &rootInfo, 0) == 0 else {
+                return nil
+            }
+            let rootFD = Self.openVerifiedLookupDirectory(realRootPath, device: rootInfo.st_dev, inode: rootInfo.st_ino)
+            if rootFD >= 0 {
+                self.openDirectoryCount = 1
+            }
+            self.verifiedParents = ["": .allowed(descriptor: rootFD, device: rootInfo.st_dev, inode: rootInfo.st_ino)]
+        }
+
+        /// Opens a directory for `fstatat` leaf lookups. Search-only (`0111`) parents are opened with `O_SEARCH`,
+        /// which still binds no-follow leaf lookups to that directory.
+        static func openLookupDirectory(_ path: String) -> Int32 {
+            // Trailing slashes make Darwin follow a last-component symlink even with O_NOFOLLOW.
+            let lookupPath = (path.count > 1 && path.hasSuffix("/")) ? String(path.dropLast()) : path
+            let descriptor = Darwin.open(lookupPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            if descriptor >= 0 || errno != EACCES {
+                return descriptor
+            }
+            return Darwin.open(lookupPath, O_SEARCH | O_CLOEXEC | O_NOFOLLOW)
+        }
+
+        /// Opens `path` and keeps the handle only if it is the directory generation `device`/`inode` that was
+        /// verified; otherwise returns -1 so lookups use a per-call handle that is re-verified.
+        static func openVerifiedLookupDirectory(_ path: String, device: dev_t, inode: ino_t) -> Int32 {
+            let descriptor = openLookupDirectory(path)
+            guard descriptor >= 0 else {
+                return -1
+            }
+            var opened = Darwin.stat()
+            guard fstat(descriptor, &opened) == 0, opened.st_dev == device, opened.st_ino == inode else {
+                Darwin.close(descriptor)
+                return -1
+            }
+            return descriptor
+        }
+
+        deinit {
+            for verdict in verifiedParents.values {
+                if case let .allowed(descriptor, _, _) = verdict, descriptor >= 0 {
+                    Darwin.close(descriptor)
+                }
+            }
+        }
+
+        func resolve(fileName: String) -> URL? {
+            guard let normalizedRelative = try? CapgoUpdater.normalizeManifestRelativePath(fileName) else {
+                return nil
+            }
+            return resolveNormalized(relativePath: normalizedRelative)
+        }
+
+        func resolveNormalized(relativePath: String) -> URL? {
+            return resolveNormalizedIdentity(relativePath: relativePath)?.url
+        }
+
+        private func resolveNormalizedIdentity(relativePath: String) -> (url: URL, device: dev_t, inode: ino_t)? {
+            let relativeParent: String
+            let leafName: Substring
+            let utf8 = relativePath.utf8
+            if let lastSlash = utf8.lastIndex(of: 0x2F) {
+                relativeParent = String(Substring(utf8[..<lastSlash]))
+                leafName = Substring(utf8[utf8.index(after: lastSlash)...])
+            } else {
+                relativeParent = ""
+                leafName = relativePath[...]
+            }
+            guard case let .allowed(parentFD, parentDevice, parentInode) = parentVerdict(for: relativeParent) else {
+                return nil
+            }
+
+            let parentPath = standardizedRootPath + relativeParent
+            let filePath = standardizedRootPath + relativePath
+            var info = Darwin.stat()
+            let statSucceeded: Bool
+            if parentFD >= 0 {
+                statSucceeded = leafName.withCString { fstatat(parentFD, $0, &info, AT_SYMLINK_NOFOLLOW) == 0 }
+            } else {
+                // Beyond the descriptor cap: open the parent briefly and bind the leaf lookup to that handle after
+                // confirming it is the validated directory generation (no path-only leaf lookup). The handle is opened
+                // through the contained real path, so in-bundle directory symlinks resolve like the cached handles
+                // while `O_NOFOLLOW` still refuses a component swapped after `realpath`.
+                let tempFD = realParentPathInsideRoot(parentPath).map { Self.openLookupDirectory($0) } ?? -1
+                if tempFD >= 0 {
+                    defer { Darwin.close(tempFD) }
+                    var openedInfo = Darwin.stat()
+                    statSucceeded = fstat(tempFD, &openedInfo) == 0
+                        && openedInfo.st_dev == parentDevice && openedInfo.st_ino == parentInode
+                        && leafName.withCString { fstatat(tempFD, $0, &info, AT_SYMLINK_NOFOLLOW) == 0 }
+                } else {
+                    statSucceeded = false
+                }
+            }
+            guard statSucceeded, (info.st_mode & S_IFMT) == S_IFREG else {
+                return nil
+            }
+            // Misses stay on the handle-bound lookup above. A hit's pathname is reopened later (hash), so the whole
+            // parent path must still resolve, through every ancestor, to the verified directory inside the bundle:
+            // a moved ancestor replaced by a symlink keeps the parent's inode but escapes the root.
+            guard parentPathStillResolvesInsideRoot(parentPath, device: parentDevice, inode: parentInode) else {
+                return nil
+            }
+            return (URL(fileURLWithPath: filePath, isDirectory: false), info.st_dev, info.st_ino)
+        }
+
+        /// `realpath` of `parentPath` when it stays inside the real bundle root, else nil.
+        private func realParentPathInsideRoot(_ parentPath: String) -> String? {
+            guard let realParentPtr = Darwin.realpath(parentPath, nil) else {
+                return nil
+            }
+            defer { free(realParentPtr) }
+            let realParentPath = String(cString: realParentPtr)
+            guard realParentPath == realRootPath || CapgoUpdater.pathHasUTF8Prefix(realParentPath, prefix: realRootPrefix) else {
+                return nil
+            }
+            return realParentPath
+        }
+
+        private func parentPathStillResolvesInsideRoot(_ parentPath: String, device: dev_t, inode: ino_t) -> Bool {
+            guard let realParentPath = realParentPathInsideRoot(parentPath) else {
+                return false
+            }
+            var parentInfo = Darwin.stat()
+            return fstatat(AT_FDCWD, realParentPath, &parentInfo, 0) == 0
+                && parentInfo.st_dev == device && parentInfo.st_ino == inode
+        }
+
+        private func parentVerdict(for relativeParent: String) -> CurrentBundleParentVerdict {
+            lock.lock()
+            let cached = verifiedParents[relativeParent]
+            lock.unlock()
+            if let cached {
+                return cached
+            }
+
+            let parentPath = standardizedRootPath + relativeParent
+            var verifiedRealParent: String?
+            var realParentInfo = Darwin.stat()
+            if let realParentPtr = Darwin.realpath(parentPath, nil) {
+                defer { free(realParentPtr) }
+                let realParentPath = String(cString: realParentPtr)
+                if realParentPath == realRootPath || CapgoUpdater.pathHasUTF8Prefix(realParentPath, prefix: realRootPrefix),
+                   fstatat(AT_FDCWD, realParentPath, &realParentInfo, 0) == 0 {
+                    verifiedRealParent = realParentPath
+                }
+            }
+
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = verifiedParents[relativeParent] {
+                return existing
+            }
+            let verdict: CurrentBundleParentVerdict
+            if let realParentPath = verifiedRealParent {
+                var descriptor: Int32 = -1
+                if openDirectoryCount < Self.maxCachedDirectoryDescriptors {
+                    descriptor = Self.openVerifiedLookupDirectory(
+                        realParentPath,
+                        device: realParentInfo.st_dev,
+                        inode: realParentInfo.st_ino
+                    )
+                    if descriptor >= 0 {
+                        openDirectoryCount += 1
+                    }
+                }
+                verdict = .allowed(descriptor: descriptor, device: realParentInfo.st_dev, inode: realParentInfo.st_ino)
+            } else {
+                verdict = .rejected
+            }
+            verifiedParents[relativeParent] = verdict
+            return verdict
+        }
+    }
+
+    /// Snapshots hash-named regular-file candidates in `Caches/capgo_downloads` via a single
+    /// POSIX `fdopendir`/`readdir` pass for large manifests (or direct `fstatat` for small manifests
+    /// / oversized caches) and validates matching keys with `fstatat(AT_SYMLINK_NOFOLLOW)`,
+    /// falling back to path-based `lstat` when the cache directory is searchable (`0111`) but not readable.
+    final class ManifestCacheSnapshot {
+        private static let snapshotMinManifestCount = 64
+
+        private let cacheFolderPath: String
+        private let dirFD: Int32
+        private let directoryMissing: Bool
+        /// Lowercased candidate names from `readdir`; `nil` probes directly via `fstatat`/`lstat`.
+        private let candidateLowerNames: Set<String>?
+        /// Directory change time when the candidate set was taken; a later change (e.g. a concurrent download
+        /// publishing a cache file) makes snapshot misses non-definitive, so lookups fall back to live probes.
+        private let snapshotChangeTime: timespec?
+
+        init(cacheFolder: URL, manifestCount: Int) {
+            let folderPath = cacheFolder.path
+            self.cacheFolderPath = folderPath.hasSuffix("/") ? folderPath : "\(folderPath)/"
+            let descriptor = Darwin.open(folderPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            if descriptor < 0 {
+                let openError = errno
+                self.dirFD = -1
+                self.directoryMissing = openError == ENOENT || openError == ENOTDIR
+                self.candidateLowerNames = nil
+                self.snapshotChangeTime = nil
+                return
+            }
+            self.dirFD = descriptor
+            self.directoryMissing = false
+            if manifestCount >= Self.snapshotMinManifestCount {
+                let before = Self.changeTime(of: descriptor)
+                let names = Self.scanLowercasedCandidateNames(descriptor: descriptor, manifestCount: manifestCount)
+                let after = Self.changeTime(of: descriptor)
+                // Only trust the snapshot when the directory did not change while it was being read.
+                if let names, let before, let after, before.tv_sec == after.tv_sec, before.tv_nsec == after.tv_nsec {
+                    self.candidateLowerNames = names
+                    self.snapshotChangeTime = before
+                } else {
+                    self.candidateLowerNames = nil
+                    self.snapshotChangeTime = nil
+                }
+            } else {
+                self.candidateLowerNames = nil
+                self.snapshotChangeTime = nil
+            }
+        }
+
+        private static func changeTime(of descriptor: Int32) -> timespec? {
+            var info = Darwin.stat()
+            guard fstat(descriptor, &info) == 0 else {
+                return nil
+            }
+            return info.st_mtimespec
+        }
+
+        private func descriptorIsLiveDirectory() -> Bool {
+            var open = Darwin.stat()
+            var live = Darwin.stat()
+            guard fstat(dirFD, &open) == 0, fstatat(AT_FDCWD, cacheFolderPath, &live, 0) == 0 else {
+                return false
+            }
+            return open.st_dev == live.st_dev && open.st_ino == live.st_ino
+        }
+
+        private func snapshotIsCurrent() -> Bool {
+            guard let snapshotChangeTime, let now = Self.changeTime(of: dirFD) else {
+                return false
+            }
+            return now.tv_sec == snapshotChangeTime.tv_sec && now.tv_nsec == snapshotChangeTime.tv_nsec
+        }
+
+        private static func scanLowercasedCandidateNames(descriptor: Int32, manifestCount: Int) -> Set<String>? {
+            let dupFD = Darwin.dup(descriptor)
+            guard dupFD >= 0, let dir = fdopendir(dupFD) else {
+                if dupFD >= 0 {
+                    Darwin.close(dupFD)
+                }
+                return nil
+            }
+            defer { closedir(dir) }
+
+            let maxSnapshotEntries = max(manifestCount * 4, 2048)
+            var discovered = Set<String>()
+            discovered.reserveCapacity(min(manifestCount, 4096))
+            var seen = 0
+
+            while true {
+                // `readdir` returns nil for both EOF and errors. A partial scan must not become authoritative.
+                errno = 0
+                guard let entry = readdir(dir) else {
+                    if errno != 0 {
+                        return nil
+                    }
+                    break
+                }
+                let dType = Int32(entry.pointee.d_type)
+                guard dType == DT_REG || dType == DT_UNKNOWN else {
+                    continue
+                }
+                let length = Int(entry.pointee.d_namlen)
+                // Reusable cache entries are `{64-hex-sha256}_{filename}` (at least 65 bytes).
+                guard length >= 65 else {
+                    continue
+                }
+                seen += 1
+                if seen > maxSnapshotEntries {
+                    // Cache directory is much larger than this manifest; fall back to direct fstatat.
+                    return nil
+                }
+                // `nil`: not a `{hash}_` candidate; `.some(nil)`: candidate whose name is not plain ASCII.
+                let candidate: String?? = withUnsafeBytes(of: &entry.pointee.d_name) { raw in
+                    guard length <= raw.count, raw[64] == 0x5F else {
+                        return nil
+                    }
+                    let bytes = raw.prefix(length)
+                    guard bytes.allSatisfy({ $0 < 0x80 }) else {
+                        return .some(nil)
+                    }
+                    return .some(String(bytes: bytes, encoding: .utf8))
+                }
+                guard let candidate else {
+                    continue
+                }
+                let name = candidate
+                // An ASCII key can match a non-ASCII entry under APFS case/normalization folding (e.g. `ss` vs `ß`),
+                // which lowercasing cannot model; such directories get no snapshot and lookups probe the filesystem.
+                guard let name, name.utf8.allSatisfy({ $0 < 0x80 }) else {
+                    return nil
+                }
+                discovered.insert(name.lowercased())
+            }
+            return discovered
+        }
+
+        deinit {
+            if dirFD >= 0 {
+                Darwin.close(dirFD)
+            }
+        }
+
+        func containsReusable(expectedHash: String, fileName: Substring) -> Bool {
+            guard CapgoUpdater.isSafeCacheHash(expectedHash), expectedHash.count == 64 else {
+                return false
+            }
+            let key = "\(expectedHash)_\(fileName)"
+            if directoryMissing {
+                // The cache folder may have been created after this snapshot (e.g. by a concurrent download).
+                return CapgoUpdater.isReusableCacheFilePath(cacheFolderPath + key, expectedHash: expectedHash)
+            }
+            // The open descriptor must still be the live cache directory; a replaced cache is probed by path.
+            guard dirFD >= 0, descriptorIsLiveDirectory() else {
+                return CapgoUpdater.isReusableCacheFilePath(cacheFolderPath + key, expectedHash: expectedHash)
+            }
+            // Lowercase filtering only matches APFS case-insensitive lookup for ASCII names; for others the
+            // filesystem probe stays authoritative.
+            if let candidateLowerNames, key.utf8.allSatisfy({ $0 < 0x80 }),
+               !candidateLowerNames.contains(key.lowercased()), snapshotIsCurrent() {
+                return false
+            }
+            var info = Darwin.stat()
+            guard fstatat(dirFD, key, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  (info.st_mode & S_IFMT) == S_IFREG else {
+                return false
+            }
+            if info.st_size > 0 {
+                return true
+            }
+            return info.st_size == 0 && expectedHash.lowercased() == CapgoUpdater.emptySha256
+        }
+    }
+
     /// Regular file at the manifest path inside the installed bundle, or nil. Links out of the bundle are rejected.
     static func resolveCurrentBundleFile(bundleRoot: URL?, fileName: String) -> URL? {
-        guard let bundleRoot, let file = try? resolveManifestTargetPath(baseDirectory: bundleRoot, fileName: fileName) else {
+        guard let bundleRoot, let resolver = CurrentBundleFileResolver(bundleRoot: bundleRoot) else {
             return nil
         }
-        var info = Darwin.stat()
-        guard Darwin.lstat(file.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              let realRoot = Darwin.realpath(bundleRoot.path, nil) else {
-            return nil
-        }
-        defer { free(realRoot) }
-        guard let realFile = Darwin.realpath(file.path, nil) else {
-            return nil
-        }
-        defer { free(realFile) }
-        return String(cString: realFile).hasPrefix(String(cString: realRoot) + "/") ? file : nil
+        return resolver.resolve(fileName: fileName)
     }
 
     private final class ReusableHashBuffer {
@@ -3965,45 +4539,46 @@ import UIKit
     }
 
     private func isManifestEntryAvailableLocally(
-        entry: ManifestEntry, fileHash: String?, currentBundle: URL?, onBuiltinMatch: ((URL) -> Void)? = nil
+        entry: ManifestEntry,
+        fileHash: String?,
+        standardizedBuiltinBasePath: String,
+        cacheSnapshot: ManifestCacheSnapshot,
+        currentBundleResolver: CurrentBundleFileResolver?,
+        onBuiltinMatch: ((URL) -> Void)? = nil
     ) -> Bool {
         guard let fileName = entry.file_name,
               let fileHash, !fileHash.isEmpty else {
             return false
         }
 
-        let builtinFolder = self.builtinFolderURL()
         // The .br suffix describes transport; builtin assets are uncompressed.
-        guard let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: fileName) else {
+        guard let normalizedRelative = try? Self.normalizeManifestRelativePath(fileName) else {
             return false
         }
-        let fileNameWithoutPath = (fileName as NSString).lastPathComponent
+        let fileNameWithoutPath = Self.lastPathComponent(of: fileName)
         let isBrotli = fileName.hasSuffix(".br")
-        let cacheBaseName = isBrotli ? String(fileNameWithoutPath.dropLast(3)) : fileNameWithoutPath
+        let cacheBaseName = isBrotli ? fileNameWithoutPath.dropLast(3) : fileNameWithoutPath
         if Self.isSafeCacheHash(fileHash) {
-            let cacheFilePath = cacheFolder.appendingPathComponent("\(fileHash)_\(cacheBaseName)")
             // Cache files are named `{hash}_{filename}` and were checksum-verified
             // when written. Re-hashing every hit re-reads the whole bundle and
             // OOMs/janks low-RAM devices during getMissing / delta apply.
-            if isReusableCacheFile(cacheFilePath, expectedHash: fileHash) {
+            if cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: cacheBaseName) {
                 return true
             }
 
-            if isBrotli {
-                let legacyCacheFilePath = cacheFolder.appendingPathComponent("\(fileHash)_\(fileNameWithoutPath)")
-                if isReusableCacheFile(legacyCacheFilePath, expectedHash: fileHash) {
-                    return true
-                }
+            if isBrotli, cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: fileNameWithoutPath) {
+                return true
             }
         }
 
+        let builtinFilePath = URL(fileURLWithPath: standardizedBuiltinBasePath + normalizedRelative, isDirectory: false)
         if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
             onBuiltinMatch?(builtinFilePath)
             return true
         }
 
         // Same last local source as the download itself, so the reported size matches what is transferred.
-        guard let bundleFile = Self.resolveCurrentBundleFile(bundleRoot: currentBundle, fileName: fileName) else {
+        guard let bundleFile = currentBundleResolver?.resolveNormalized(relativePath: normalizedRelative) else {
             return false
         }
         return verifyChecksum(file: bundleFile, expectedHash: fileHash)
@@ -4012,15 +4587,22 @@ import UIKit
     /// SHA-256 hash-named cache files were verified when written. Existence is
     /// enough for non-empty files; empty files are reused only for the empty SHA-256.
     /// CRC32 (8 hex) is too collision-prone to trust without a re-read.
-    private func isReusableCacheFile(_ url: URL, expectedHash: String) -> Bool {
-        guard Self.isSafeCacheHash(expectedHash), expectedHash.count == 64 else {
+    static func isReusableCacheFilePath(_ path: String, expectedHash: String) -> Bool {
+        guard isSafeCacheHash(expectedHash), expectedHash.count == 64 else {
             return false
         }
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
-        if size > 0 {
+        var info = Darwin.stat()
+        guard Darwin.lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        if info.st_size > 0 {
             return true
         }
-        return size == 0 && expectedHash.lowercased() == Self.emptySha256
+        return info.st_size == 0 && expectedHash.lowercased() == Self.emptySha256
+    }
+
+    private func isReusableCacheFile(_ url: URL, expectedHash: String) -> Bool {
+        return Self.isReusableCacheFilePath(url.path, expectedHash: expectedHash)
     }
 
     static func isSafeCacheHash(_ hash: String) -> Bool {
@@ -4036,12 +4618,20 @@ import UIKit
     }
 
     public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
-        let currentBundle = currentBundleRoot()
         let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
+        let standardizedBuiltinBasePath = Self.standardizedBasePath(self.builtinFolderURL())
+        let cacheSnapshot = ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifest.count)
+        let currentBundleResolver = currentBundleRoot().flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
         var missing: [ManifestEntry] = []
         for index in 0..<manifest.count {
             let entry = manifest[index]
-            if !isManifestEntryAvailableLocally(entry: entry, fileHash: resolvedHashes[index], currentBundle: currentBundle) {
+            if !isManifestEntryAvailableLocally(
+                entry: entry,
+                fileHash: resolvedHashes[index],
+                standardizedBuiltinBasePath: standardizedBuiltinBasePath,
+                cacheSnapshot: cacheSnapshot,
+                currentBundleResolver: currentBundleResolver
+            ) {
                 missing.append(entry)
             }
         }
@@ -4377,7 +4967,7 @@ import UIKit
                 }
 
                 let finalFileHash = fileHash
-                let fileNameWithoutPath = (fileName as NSString).lastPathComponent
+                let fileNameWithoutPath = String(Self.lastPathComponent(of: fileName))
                 let isBrotli = fileName.hasSuffix(".br")
                 let cacheBaseName = isBrotli ? String(fileNameWithoutPath.dropLast(3)) : fileNameWithoutPath
                 let cacheFilePath: URL? = Self.isSafeCacheHash(finalFileHash)
@@ -4503,8 +5093,37 @@ import UIKit
             shouldStop: { [weak self] in hasError.value || (self?.isStatsStopped() ?? true) },
             launchWaiting: isLaunchWaitingForUpdate
         )
+        let taskGroups = Self.groupManifestTasks(
+            tasks,
+            sessionKey: sessionKey,
+            isEncrypted: decryptionSession.isEncrypted
+        )
 
-        for task in tasks {
+        let recordCompletedFile = { [weak self] in
+            guard let self = self else { return }
+            progressLock.lock()
+            completedFiles += 1
+            let percent = self.calcTotalPercent(percent: Int((Double(completedFiles) / Double(totalFiles)) * 100), min: 10, max: 70)
+            if percent > lastProgressPercent {
+                lastProgressPercent = percent
+                self.notifyDownload(id: id, percent: percent, bundle: bundleInfo)
+            }
+            progressLock.unlock()
+        }
+
+        let groupContext = ManifestGroupContext(
+            version: version,
+            bundleId: id,
+            currentBundle: currentBundle,
+            currentBundleRealPath: currentBundleRealPath,
+            decryptionSession: decryptionSession,
+            hasError: hasError,
+            retries: retries,
+            recordCompletedFile: recordCompletedFile,
+            admitDownload: { try admitDownload(builtinCopy: $0) }
+        )
+
+        for group in taskGroups {
             let operation = BlockOperation { [weak self] in
                 guard let self = self else { return }
                 guard !hasError.value else { return } // Skip if error already occurred
@@ -4514,49 +5133,13 @@ import UIKit
                     Thread.current.threadDictionary.removeObject(forKey: Self.manifestTaskTrackerKey)
                 }
 
+                var activeFileName = group[0].fileName
                 do {
-                    // Try cache
-                    if
-                        (task.cacheFilePath != nil &&
-                            self.tryCopyFromCache(from: task.cacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) ||
-                            (task.legacyCacheFilePath != nil &&
-                                self.tryCopyFromCache(from: task.legacyCacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) {
-                        self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
-                    }
-                    // Try builtin
-                    else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
-                        try admitDownload(builtinCopy: task.fileName)
-                        try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
-                        self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
-                    }
-                    // Try the installed bundle
-                    else if self.tryReuseCurrentBundleFile(
-                        bundleRoot: currentBundle,
-                        fileName: task.fileName,
-                        to: task.destFilePath,
-                        expectedHash: task.finalFileHash,
-                        bundleRealPath: currentBundleRealPath,
-                        cacheFilePath: task.cacheFilePath
-                    ) {
-                        self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(id)")
-                    }
-                    // Download
-                    else {
-                        try admitDownload()
-                        try self.downloadManifestFile(
-                            task, version: version, bundleId: id, decryptionSession: decryptionSession, retries: retries
-                        )
-                    }
-
-                    progressLock.lock()
-                    completedFiles += 1
-                    let percent = self.calcTotalPercent(percent: Int((Double(completedFiles) / Double(totalFiles)) * 100), min: 10, max: 70)
-                    if percent > lastProgressPercent {
-                        lastProgressPercent = percent
-                        self.notifyDownload(id: id, percent: percent, bundle: bundleInfo)
-                    }
-                    progressLock.unlock()
-
+                    try self.executeManifestTaskGroup(
+                        group,
+                        activeFileName: &activeFileName,
+                        context: groupContext
+                    )
                 } catch {
                     errorLock.lock()
                     failureStage = "process_file"
@@ -4566,21 +5149,22 @@ import UIKit
                         failedFiles += 1
                     }
                     let nsError = error as NSError
+                    let underlyingDomain = (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain
                     // A rejected resume wraps its checksum error: it discarded resumed bytes, which is not a fresh
                     // response failing verification, so it must not set the version integrity block.
-                    if nsError.domain != Self.manifestResumeErrorDomain && (nsError.domain == "ChecksumError" ||
-                                                                                (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain == "ChecksumError") {
+                    if nsError.domain != Self.manifestResumeErrorDomain
+                        && (nsError.domain == "ChecksumError" || underlyingDomain == "ChecksumError") {
                         hasChecksumError.value = true
                     }
                     if downloadError == nil {
                         downloadError = error
-                        firstFile = task.fileName
+                        firstFile = activeFileName
                     }
                     hasError.value = true
                     errorLock.unlock()
                     taskTracker.cancelAll()
-                    self.logger.error("Manifest file download failed: \(task.fileName)")
-                    self.logger.debug("Bundle: \(id), File: \(task.fileName), Error: \(error.localizedDescription)")
+                    self.logger.error("Manifest file download failed: \(activeFileName)")
+                    self.logger.debug("Bundle: \(id), File: \(activeFileName), Error: \(error.localizedDescription)")
                 }
             }
 
@@ -4645,6 +5229,135 @@ import UIKit
         self.notifyDownload(id: id, percent: 100, bundle: updatedBundle)
         logger.info("downloadManifest done \(id), \(completedFiles) files")
         return updatedBundle
+    }
+
+    private struct ManifestGroupContext {
+        let version: String
+        let bundleId: String
+        let currentBundle: URL?
+        let currentBundleRealPath: String?
+        let decryptionSession: CryptoCipher.DecryptionSession
+        let hasError: AtomicBool
+        let retries: ManifestRetries
+        let recordCompletedFile: () -> Void
+        /// Low-space admission before a builtin copy (file name) or a network download (nil).
+        let admitDownload: (String?) throws -> Void
+    }
+
+    private struct ManifestGroupSource {
+        let index: Int
+        let fromCache: Bool
+        let fromNetwork: Bool
+    }
+
+    private func tryCopyTaskFromCache(_ task: ManifestDownloadTask) -> Bool {
+        if let cachePath = task.cacheFilePath,
+           self.tryCopyFromCache(from: cachePath, to: task.destFilePath, expectedHash: task.finalFileHash) {
+            return true
+        }
+        if let legacyPath = task.legacyCacheFilePath,
+           self.tryCopyFromCache(from: legacyPath, to: task.destFilePath, expectedHash: task.finalFileHash) {
+            return true
+        }
+        return false
+    }
+
+    private func tryResolveManifestGroupLocally(
+        _ group: [ManifestDownloadTask],
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws -> ManifestGroupSource? {
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.tryCopyTaskFromCache(task) {
+                self.logger.debug("downloadManifest \(task.fileName) copy from cache \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: true, fromNetwork: false)
+            }
+        }
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
+                activeFileName = task.fileName
+                try context.admitDownload(task.fileName)
+                try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
+                self.logger.debug("downloadManifest \(task.fileName) using builtin file \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: false, fromNetwork: false)
+            }
+        }
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.tryReuseCurrentBundleFile(
+                bundleRoot: context.currentBundle,
+                fileName: task.fileName,
+                to: task.destFilePath,
+                expectedHash: task.finalFileHash,
+                bundleRealPath: context.currentBundleRealPath,
+                cacheFilePath: task.cacheFilePath
+            ) {
+                self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: false, fromNetwork: false)
+            }
+        }
+        return nil
+    }
+
+    /// Materializes a singleflight group: resolves one verified source (cache, builtin, current bundle, or one network download)
+    /// and hardlinks/copies any coalesced followers from that verified file.
+    private func executeManifestTaskGroup(
+        _ group: [ManifestDownloadTask],
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws {
+        let source: ManifestGroupSource
+        if let local = try self.tryResolveManifestGroupLocally(group, activeFileName: &activeFileName, context: context) {
+            source = local
+        } else {
+            guard !context.hasError.value else { return }
+            let leader = group[0]
+            activeFileName = leader.fileName
+            try context.admitDownload(nil)
+            try self.downloadManifestFile(
+                leader,
+                version: context.version,
+                bundleId: context.bundleId,
+                decryptionSession: context.decryptionSession,
+                retries: context.retries
+            )
+            source = ManifestGroupSource(index: 0, fromCache: false, fromNetwork: true)
+        }
+
+        context.recordCompletedFile()
+        guard group.count > 1 else { return }
+
+        try self.materializeManifestFollowers(
+            group,
+            source: source,
+            activeFileName: &activeFileName,
+            context: context
+        )
+    }
+
+    private func materializeManifestFollowers(
+        _ group: [ManifestDownloadTask],
+        source: ManifestGroupSource,
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws {
+        let sourceTask = group[source.index]
+        let populateFollowerCache = source.fromNetwork || source.fromCache
+        var populatedCaches = Set<String>()
+        if populateFollowerCache, let sourceCachePath = sourceTask.cacheFilePath?.path {
+            populatedCaches.insert(sourceCachePath)
+        }
+
+        for (index, follower) in group.enumerated() where index != source.index {
+            guard !context.hasError.value else { return }
+            activeFileName = follower.fileName
+            try self.linkOrCopyImmutableFile(from: sourceTask.destFilePath, to: follower.destFilePath)
+            if populateFollowerCache, let followerCache = follower.cacheFilePath, populatedCaches.insert(followerCache.path).inserted {
+                self.cacheManifestFileIfNeeded(from: follower.destFilePath, to: followerCache)
+            }
+            let mode = source.fromCache ? "copy from cache" : "deduplicated"
+            self.logger.debug("downloadManifest \(follower.fileName) \(mode) \(context.bundleId)")
+            context.recordCompletedFile()
+        }
     }
 
     /// Downloads a single manifest file synchronously
@@ -6373,7 +7086,7 @@ import UIKit
 
         if FileManager.default.fileExists(atPath: destPersist.path) {
             do {
-                try FileManager.default.removeItem(atPath: destPersist.path)
+                try self.removeDirectoryAsync(destPersist, trashParent: self.bundleTrashParentDirectory())
             } catch {
                 logger.error("Bundle folder not removed, will retry later")
                 logger.debug("Path: \(destPersist.path), Error: \(error.localizedDescription)")
@@ -6412,12 +7125,338 @@ import UIKit
         defer { self.deleteLock.unlock() }
         if let destPersist = try? self.getBundleDirectory(id: id),
            FileManager.default.fileExists(atPath: destPersist.path) {
-            try? FileManager.default.removeItem(atPath: destPersist.path)
+            try? self.removeDirectoryAsync(destPersist, trashParent: self.bundleTrashParentDirectory())
         }
         _ = self.saveBundleInfo(id: id, bundle: nil)
         UserDefaults.standard.synchronize()
         self.pendingDeletes.remove(id)
         self.clearInterruptedDownloadBundle(bundleId: id)
+    }
+
+    static func canonicalTrashPath(parent: URL, name: String) -> String {
+        return parent.resolvingSymlinksInPath().standardizedFileURL.appendingPathComponent(name).path
+    }
+
+    static func canonicalTrashPath(for url: URL) -> String {
+        return canonicalTrashPath(parent: url.deletingLastPathComponent(), name: url.lastPathComponent)
+    }
+
+    /// Marker proving the updater created `trashDirectoryName`; an app directory with the same name is never adopted.
+    internal static let trashOwnerMarkerName = ".capgo_trash_owner"
+
+    /// Returns the updater-owned trash root in `parent`, creating it (with its owner marker) when allowed.
+    /// A new root is built with its marker under a private staging name and published with an exclusive rename,
+    /// so a crash never leaves an unmarked root; stale staging is swept. A pre-existing directory without the
+    /// marker is never adopted, even when empty, because an app may populate it later.
+    internal static func ownedTrashRoot(in parent: URL, createIfNeeded: Bool) -> URL? {
+        // Serialized with `removeStaleTrashStaging` so a sweep never deletes a live publisher's staging marker.
+        trashRootPublicationLock.lock()
+        defer { trashRootPublicationLock.unlock() }
+        let root = parent.appendingPathComponent(trashDirectoryName, isDirectory: true)
+        let marker = root.appendingPathComponent(trashOwnerMarkerName, isDirectory: false)
+        var info = stat()
+        if Darwin.lstat(root.path, &info) != 0 {
+            guard createIfNeeded, errno == ENOENT else {
+                return nil
+            }
+            // Build the root with its marker under a private staging name, then publish it with an exclusive
+            // rename: a crash can never leave an unmarked `capgo_trash` behind (stale staging is swept).
+            let staging = parent.appendingPathComponent("\(trashStagingPrefix)\(UUID().uuidString)", isDirectory: true)
+            guard Darwin.mkdir(staging.path, 0o700) == 0 else {
+                return nil
+            }
+            let stagingMarker = staging.appendingPathComponent(trashOwnerMarkerName, isDirectory: false)
+            let fd = Darwin.open(stagingMarker.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if fd >= 0 {
+                Darwin.close(fd)
+                if renamex_np(staging.path, root.path, UInt32(RENAME_EXCL)) == 0 {
+                    return root
+                }
+            }
+            Darwin.unlink(stagingMarker.path)
+            Darwin.rmdir(staging.path)
+            // Another caller may have published the root meanwhile; only a marked directory is accepted below.
+            guard Darwin.lstat(root.path, &info) == 0 else {
+                return nil
+            }
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            return nil
+        }
+        var markerInfo = stat()
+        guard Darwin.lstat(marker.path, &markerInfo) == 0, (markerInfo.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        // Cache eviction removes the oldest files first: keep the marker newer than any trash it guards, so the
+        // marker never disappears while UUID trash folders remain (which would disable the sweep for that root).
+        if createIfNeeded {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: marker.path)
+        }
+        return root
+    }
+
+    /// Staging name used while publishing a new trash root; only ever holds the owner marker.
+    internal static let trashStagingPrefix = "capgo_trash.staging-"
+
+    /// Serializes trash-root publication with stale-staging cleanup (both only run in this process).
+    private static let trashRootPublicationLock = NSLock()
+
+    /// Removes staging roots left by a crash during publication. Only `trashStagingPrefix<UUID>` directories whose
+    /// sole entry is the owner marker are removed, so nothing else in `parent` is ever touched.
+    internal static func removeStaleTrashStaging(in parent: URL) {
+        trashRootPublicationLock.lock()
+        defer { trashRootPublicationLock.unlock() }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else {
+            return
+        }
+        for name in names where name.hasPrefix(trashStagingPrefix) {
+            guard UUID(uuidString: String(name.dropFirst(trashStagingPrefix.count))) != nil else {
+                continue
+            }
+            let staging = parent.appendingPathComponent(name, isDirectory: true)
+            var info = stat()
+            guard Darwin.lstat(staging.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
+                  let contents = try? FileManager.default.contentsOfDirectory(atPath: staging.path),
+                  contents.allSatisfy({ $0 == trashOwnerMarkerName }) else {
+                continue
+            }
+            Darwin.unlink(staging.appendingPathComponent(trashOwnerMarkerName).path)
+            Darwin.rmdir(staging.path)
+        }
+    }
+
+    /// Only UUID-named children of `trashDirectoryName` are swept; nothing outside that directory is ever touched.
+    static func isUpdaterTrashFolderName(_ name: String) -> Bool {
+        return UUID(uuidString: name) != nil
+    }
+
+    static func isTrashPathInFlight(_ url: URL) -> Bool {
+        let key = canonicalTrashPath(for: url)
+        asyncDeleteLock.lock()
+        defer { asyncDeleteLock.unlock() }
+        return inFlightTrashPaths.contains(key)
+    }
+
+    public static func hasPendingBundleDeletions() -> Bool {
+        asyncDeleteLock.lock()
+        defer { asyncDeleteLock.unlock() }
+        return pendingAsyncDeleteCount > 0
+    }
+
+    @discardableResult
+    public static func drainPendingBundleDeletions(timeout: TimeInterval = 30) -> Bool {
+        if DispatchQueue.getSpecific(key: asyncDeleteQueueKey) != nil {
+            return true
+        }
+        // The group (left after the worker's teardown) is the completion barrier; the pending count drops earlier.
+        return asyncDeleteGroup.wait(timeout: .now() + max(0, timeout)) == .success
+    }
+
+    internal func bundleTrashParentDirectory() -> URL {
+        return libraryDir.appendingPathComponent("NoCloud", isDirectory: true)
+    }
+
+    /// Atomically renames `source` aside into `<trashParent>/capgo_trash/<UUID>` (updater-owned, same volume)
+    /// and unlinks it on a serial background queue. Falls back to synchronous deletion if rename fails
+    /// or if `source` is not a regular directory (e.g. symlink or file).
+    internal func removeDirectoryAsync(_ source: URL, trashParent: URL? = nil) throws {
+        var statBuf = stat()
+        if Darwin.lstat(source.path, &statBuf) != 0 {
+            if errno == ENOENT {
+                return
+            }
+            try FileManager.default.removeItem(atPath: source.path)
+            return
+        }
+        if (statBuf.st_mode & S_IFMT) != S_IFDIR {
+            try FileManager.default.removeItem(atPath: source.path)
+            return
+        }
+
+        let resolvedTrashParent = trashParent ?? source.deletingLastPathComponent()
+        guard let trashRoot = Self.ownedTrashRoot(in: resolvedTrashParent, createIfNeeded: true) else {
+            // Never rename into (or later sweep) a directory the updater does not own.
+            try FileManager.default.removeItem(atPath: source.path)
+            return
+        }
+        let trashName = UUID().uuidString
+        let trashURL = trashRoot.appendingPathComponent(trashName, isDirectory: true)
+        let trashKey = Self.canonicalTrashPath(parent: trashRoot, name: trashName)
+
+        // Track before rename so a concurrent orphan sweep cannot observe and double-unlink it, and reserve the
+        // drain before rename so a concurrent low-space check never misses blocks held by the moved tree.
+        Self.asyncDeleteLock.lock()
+        Self.inFlightTrashPaths.insert(trashKey)
+        Self.asyncDeleteLock.unlock()
+        Self.reserveAsyncDelete()
+
+        let renameResult: Int32
+        if let override = Self.asyncDeleteRenameOverrideForTesting {
+            renameResult = override(source, trashURL)
+        } else {
+            renameResult = Darwin.rename(source.path, trashURL.path)
+        }
+
+        if renameResult == 0 {
+            scheduleAsyncTrashUnlink(trashURL: trashURL, trashName: trashName, trashKey: trashKey)
+            return
+        }
+
+        let renameErrno = errno
+        Self.releaseAsyncDeleteReservation(trashKey: trashKey)
+
+        if !FileManager.default.fileExists(atPath: source.path) {
+            return
+        }
+        logger?.debug("Atomic rename-aside failed (errno=\(renameErrno)), falling back to synchronous delete for \(source.lastPathComponent)")
+        try FileManager.default.removeItem(atPath: source.path)
+    }
+
+    private static func isAsyncDeleteEpochActive(_ epoch: UInt64) -> Bool {
+        asyncDeleteLock.lock()
+        defer { asyncDeleteLock.unlock() }
+        return pendingAsyncDeleteCount > 0 && asyncDeleteActiveEpoch == epoch
+    }
+
+    private static func beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch epoch: UInt64) {
+        guard isAsyncDeleteEpochActive(epoch) else {
+            return
+        }
+        asyncDeleteBgTaskLock.lock()
+        guard asyncDeleteBgTaskId == .invalid,
+              let begin = asyncDeleteBackgroundTaskBegin,
+              let end = asyncDeleteBackgroundTaskEnd else {
+            asyncDeleteBgTaskLock.unlock()
+            return
+        }
+        asyncDeleteBgTaskGeneration &+= 1
+        let generation = asyncDeleteBgTaskGeneration
+        asyncDeleteBgTaskLock.unlock()
+
+        let started = begin("CapgoAsyncBundleDelete") {
+            asyncDeleteBgTaskLock.lock()
+            let taskToEnd: UIBackgroundTaskIdentifier
+            if asyncDeleteBgTaskGeneration == generation {
+                asyncDeleteBgTaskGeneration &+= 1
+                taskToEnd = asyncDeleteBgTaskId
+                asyncDeleteBgTaskId = .invalid
+            } else {
+                taskToEnd = .invalid
+            }
+            asyncDeleteBgTaskLock.unlock()
+            if taskToEnd != .invalid {
+                end(taskToEnd)
+            }
+        }
+        guard started != .invalid else {
+            return
+        }
+
+        let stillActive = isAsyncDeleteEpochActive(epoch)
+        var shouldEndImmediately = false
+        asyncDeleteBgTaskLock.lock()
+        if stillActive && asyncDeleteBgTaskGeneration == generation {
+            asyncDeleteBgTaskId = started
+        } else {
+            shouldEndImmediately = true
+        }
+        asyncDeleteBgTaskLock.unlock()
+        if shouldEndImmediately {
+            end(started)
+        }
+    }
+
+    /// After a background assertion expires, pending unlinks can outlive the assertion. Foreground return must
+    /// acquire a replacement when work is still pending, even if the pending count never reached zero.
+    internal static func reacquireAsyncDeleteBackgroundTaskForPendingWork() {
+        asyncDeleteAssertionGate.lock()
+        defer { asyncDeleteAssertionGate.unlock() }
+        asyncDeleteLock.lock()
+        let pending = pendingAsyncDeleteCount > 0
+        let epoch = asyncDeleteActiveEpoch
+        asyncDeleteLock.unlock()
+        if pending {
+            beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: epoch)
+        }
+    }
+
+    private static func endAsyncDeleteBackgroundTaskIfNeeded() {
+        asyncDeleteBgTaskLock.lock()
+        asyncDeleteBgTaskGeneration &+= 1
+        let taskToEnd = asyncDeleteBgTaskId
+        asyncDeleteBgTaskId = .invalid
+        let end = asyncDeleteBackgroundTaskEnd
+        asyncDeleteBgTaskLock.unlock()
+        if taskToEnd != .invalid, let end {
+            end(taskToEnd)
+        }
+    }
+
+    /// Counts a pending async delete (and enters the drain group) before the rename that moves blocks into trash.
+    private static func reserveAsyncDelete() {
+        asyncDeleteReserveHookForTesting?()
+        asyncDeleteAssertionGate.lock()
+        defer { asyncDeleteAssertionGate.unlock() }
+        asyncDeleteLock.lock()
+        let becameActive = pendingAsyncDeleteCount == 0
+        if becameActive {
+            asyncDeleteActiveEpoch &+= 1
+        }
+        let activeEpoch = asyncDeleteActiveEpoch
+        pendingAsyncDeleteCount += 1
+        asyncDeleteGroup.enter()
+        asyncDeleteLock.unlock()
+        // The background assertion follows the reservation count: the 0 -> 1 transition acquires it, so any
+        // successful rename that follows is always covered, whichever reservation happens to fail.
+        if becameActive {
+            beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: activeEpoch)
+        }
+    }
+
+    /// Undoes `reserveAsyncDelete` when the rename-aside did not happen.
+    private static func releaseAsyncDeleteReservation(trashKey: String) {
+        finishAsyncDeleteSlot(trashKey: trashKey)
+    }
+
+    /// Single exit for a reservation (worker teardown or failed rename): every transition to idle releases the
+    /// background assertion before the drain group can complete; a later reservation re-acquires it.
+    private static func finishAsyncDeleteSlot(trashKey: String) {
+        asyncDeleteAssertionGate.lock()
+        defer {
+            asyncDeleteAssertionGate.unlock()
+            asyncDeleteGroup.leave()
+        }
+        asyncDeleteLock.lock()
+        inFlightTrashPaths.remove(trashKey)
+        pendingAsyncDeleteCount -= 1
+        let becameIdle = pendingAsyncDeleteCount == 0
+        if becameIdle {
+            asyncDeleteActiveEpoch &+= 1
+        }
+        asyncDeleteLock.unlock()
+        // Reservations cannot change while the gate is held, so going idle simply ends the assertion.
+        if becameIdle {
+            endAsyncDeleteBackgroundTaskIfNeeded()
+        }
+    }
+
+    private func scheduleAsyncTrashUnlink(trashURL: URL, trashName: String, trashKey: String) {
+        let bgLogger = self.logger
+        Self.asyncDeleteQueue.async {
+            defer {
+                Self.finishAsyncDeleteSlot(trashKey: trashKey)
+            }
+            if let hook = Self.asyncDeleteBeforeUnlinkHookForTesting {
+                hook(trashURL)
+            }
+            do {
+                if FileManager.default.fileExists(atPath: trashURL.path) {
+                    try FileManager.default.removeItem(at: trashURL)
+                }
+            } catch {
+                bgLogger?.debug("Async trash cleanup error for \(trashName): \(error.localizedDescription)")
+            }
+        }
     }
 
     public func delete(id: String) -> Bool {
@@ -6458,7 +7497,7 @@ import UIKit
             return
         }
         do {
-            try fileManager.removeItem(at: cacheFolder)
+            try self.removeDirectoryAsync(cacheFolder, trashParent: cacheFolder.deletingLastPathComponent())
             logger.info("Cleaned up delta cache folder")
         } catch {
             logger.error("Failed to cleanup delta cache")
@@ -6500,7 +7539,7 @@ import UIKit
                 }
 
                 do {
-                    try fileManager.removeItem(at: url)
+                    try self.removeDirectoryAsync(url, trashParent: self.bundleTrashParentDirectory())
                     if fileManager.fileExists(atPath: url.path) {
                         logger.error("Orphan bundle directory still present after delete")
                         logger.debug("Bundle ID: \(id)")
@@ -6557,42 +7596,21 @@ import UIKit
     }
 
     public func cleanupOrphanedTempFolders(threadToCheck: Thread?) {
-        let fileManager = FileManager.default
-
-        do {
-            let contents = try fileManager.contentsOfDirectory(at: libraryDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
-
-            for url in contents {
-                // Check if thread was cancelled
-                if let thread = threadToCheck, thread.isCancelled {
-                    logger.warn("cleanupOrphanedTempFolders was cancelled")
-                    return
-                }
-
-                let resourceValues = try url.resourceValues(forKeys: [.isDirectoryKey])
-                if resourceValues.isDirectory != true {
-                    continue
-                }
-
-                let folderName = url.lastPathComponent
-
-                // Only delete folders with the temp unzip prefix
-                if !folderName.hasPrefix(TEMP_UNZIP_PREFIX) {
-                    continue
-                }
-
-                do {
-                    try fileManager.removeItem(at: url)
-                    logger.info("Deleted orphaned temp unzip folder")
-                    logger.debug("Folder: \(folderName)")
-                } catch {
-                    logger.error("Failed to delete orphaned temp folder")
-                    logger.debug("Folder: \(folderName), Error: \(error.localizedDescription)")
-                }
+        // Temp unzip folders live in Library; trash only ever lives in updater-owned `capgo_trash` directories.
+        var sweepRoots: [(directory: URL, allowTempUnzip: Bool)] = [(libraryDir, true)]
+        for parent in [bundleTrashParentDirectory(), cacheFolder.deletingLastPathComponent()] {
+            Self.removeStaleTrashStaging(in: parent)
+            if let ownedRoot = Self.ownedTrashRoot(in: parent, createIfNeeded: false) {
+                sweepRoots.append((ownedRoot, false))
             }
-        } catch {
-            logger.error("Failed to enumerate library directory for temp folder cleanup")
-            logger.debug("Error: \(error.localizedDescription)")
+        }
+
+        for root in sweepRoots {
+            if let thread = threadToCheck, thread.isCancelled {
+                logger.warn("cleanupOrphanedTempFolders was cancelled")
+                return
+            }
+            sweepOrphanedFolders(in: root.directory, allowTempUnzip: root.allowTempUnzip, threadToCheck: threadToCheck)
         }
 
         if let thread = threadToCheck, thread.isCancelled {
@@ -6603,6 +7621,79 @@ import UIKit
         // Also cleanup old download temp files (package_*.tmp and update_*.dat)
         cleanupOldDownloadTempFiles(threadToCheck: threadToCheck)
         pruneZipPartials(keeping: Self.maxZipPartials)
+    }
+
+    private func sweepOrphanedFolders(in directory: URL, allowTempUnzip: Bool, threadToCheck: Thread?) {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: directory.path) else {
+            return
+        }
+        do {
+            let contents = try fileManager.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            )
+            for url in contents {
+                if let thread = threadToCheck, thread.isCancelled {
+                    logger.warn("cleanupOrphanedTempFolders was cancelled")
+                    return
+                }
+                guard let kind = orphanedFolderKind(at: url, allowTempUnzip: allowTempUnzip) else {
+                    continue
+                }
+                do {
+                    try fileManager.removeItem(at: url)
+                    logger.info(kind == .trash ? "Deleted orphaned async trash folder" : "Deleted orphaned temp unzip folder")
+                    logger.debug("Folder: \(url.lastPathComponent)")
+                } catch {
+                    if kind == .trash && Self.isMissingFileError(error) {
+                        logger.debug("Orphaned async trash folder already removed concurrently: \(url.lastPathComponent)")
+                        continue
+                    }
+                    logger.error("Failed to delete orphaned temp folder")
+                    logger.debug("Folder: \(url.lastPathComponent), Error: \(error.localizedDescription)")
+                }
+            }
+        } catch {
+            logger.error("Failed to enumerate directory for temp folder cleanup")
+            logger.debug("Directory: \(directory.path), Error: \(error.localizedDescription)")
+        }
+    }
+
+    internal static func isMissingFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isMissingFileError(underlying)
+        }
+        return false
+    }
+
+    private enum OrphanedFolderKind {
+        case tempUnzip
+        case trash
+    }
+
+    private func orphanedFolderKind(at url: URL, allowTempUnzip: Bool) -> OrphanedFolderKind? {
+        guard let resourceValues = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              resourceValues.isDirectory == true,
+              resourceValues.isSymbolicLink != true else {
+            return nil
+        }
+        let folderName = url.lastPathComponent
+        if url.deletingLastPathComponent().lastPathComponent == Self.trashDirectoryName, Self.isUpdaterTrashFolderName(folderName) {
+            return Self.isTrashPathInFlight(url) ? nil : .trash
+        }
+        if allowTempUnzip && folderName.hasPrefix(TEMP_UNZIP_PREFIX) {
+            return .tempUnzip
+        }
+        return nil
     }
 
     private struct TempCleanupTarget {
@@ -6900,8 +7991,31 @@ import UIKit
         guard !version.isEmpty, !bundle.isBuiltin() else {
             return
         }
+        Self.failedActivationLock.lock()
+        defer { Self.failedActivationLock.unlock() }
         UserDefaults.standard.set([version, bundle.getChecksum()], forKey: Self.failedActivationKey)
+        UserDefaults.standard.set(self.failedActivationGeneration() + 1, forKey: Self.failedActivationGenerationKey)
         UserDefaults.standard.synchronize()
+    }
+
+    /// Bumped on every recorded failure so an in-flight up_to_date check cannot erase a newer one.
+    static let failedActivationGenerationKey = "capgo_failed_activation_generation"
+    private static let failedActivationLock = NSLock()
+
+    func failedActivationGeneration() -> Int {
+        UserDefaults.standard.integer(forKey: Self.failedActivationGenerationKey)
+    }
+
+    /// Snapshot taken before an update check; pass it to `clearFailedActivationOnUpToDate`. It changes when a
+    /// failure is recorded or the running bundle changes (e.g. a rollback) while the check is in flight.
+    func failedActivationSnapshot() -> String {
+        Self.failedActivationLock.lock()
+        defer { Self.failedActivationLock.unlock() }
+        return self.unlockedFailedActivationSnapshot()
+    }
+
+    private func unlockedFailedActivationSnapshot() -> String {
+        "\(self.failedActivationGeneration()):\(self.getCurrentBundle().getId())"
     }
 
     /// True when the automatic offer is the exact bundle that already failed activation. Any other offer
@@ -6917,6 +8031,24 @@ import UIKit
         }
         self.clearFailedActivation()
         return false
+    }
+
+    static let channelPausedError = "channel_paused"
+
+    /// An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
+    /// download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
+    func clearFailedActivationOnUpToDate(error: String?, snapshotAtCheckStart: String, statusCode: Int) {
+        // A non-2xx status is a failed check: the channel did not move. 0 means unknown.
+        if error == Self.channelPausedError || statusCode >= 300 {
+            return
+        }
+        Self.failedActivationLock.lock()
+        defer { Self.failedActivationLock.unlock() }
+        // A failure recorded, or a rollback done, while the check was in flight is newer than this answer: keep it.
+        guard self.unlockedFailedActivationSnapshot() == snapshotAtCheckStart else {
+            return
+        }
+        self.clearFailedActivation()
     }
 
     func clearFailedActivation() {
@@ -7859,14 +8991,42 @@ import UIKit
     }
 
     func restorePendingStats() {
-        let fileURL = pendingStatsFileURL()
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let data = try? Data(contentsOf: fileURL),
+        statsPersistLock.lock()
+        let rootDir = pendingStatsRootDirectory()
+        let fileURL = rootDir.appendingPathComponent(pendingStatsFileName)
+        let filePath = fileURL.path
+        CapgoUpdater.pendingStatsFileWriteLock.lock()
+        let fileExists = FileManager.default.fileExists(atPath: filePath)
+        let writeGen = CapgoUpdater.pendingStatsWriteGeneration
+        // Keep the stamp only if the file did not change while it was read.
+        let stampBefore = fileExists
+            ? CapgoUpdater.readPendingStatsFileStamp(directory: rootDir, path: filePath, writeGeneration: writeGen)
+            : nil
+        let rawData = fileExists ? (try? Data(contentsOf: fileURL)) : nil
+        afterPendingStatsReadForTests?()
+        let stampAfter = rawData != nil
+            ? CapgoUpdater.readPendingStatsFileStamp(directory: rootDir, path: filePath, writeGeneration: writeGen)
+            : nil
+        let stamp = stampBefore == stampAfter ? stampAfter : nil
+        CapgoUpdater.pendingStatsFileWriteLock.unlock()
+
+        guard fileExists else {
+            statsQueueLock.lock()
+            if statsInFlight.isEmpty && statsQueue.isEmpty && !statsUnsaved {
+                pendingStatsDiskState = .cleanEmpty(stamp: nil, content: nil)
+            }
+            statsQueueLock.unlock()
+            statsPersistLock.unlock()
+            return
+        }
+        guard let data = rawData,
               let events = try? JSONDecoder().decode([StatsEvent].self, from: data) else {
+            statsPersistLock.unlock()
             return
         }
 
         statsQueueLock.lock()
+        let wasEmpty = statsInFlight.isEmpty && statsQueue.isEmpty
         for event in events {
             if statsQueue.count >= CapgoUpdater.maxPendingStats {
                 break
@@ -7874,11 +9034,39 @@ import UIKit
             statsQueue.append(QueuedStatsEvent(event: event, onSent: nil))
         }
         let restoredCount = statsQueue.count
+        updatePendingStatsDiskStateAfterRestore(
+            wasEmpty: wasEmpty,
+            restoredEventCount: events.count,
+            stamp: stamp,
+            content: data
+        )
         statsQueueLock.unlock()
+        statsPersistLock.unlock()
 
         if restoredCount > 0 {
             logger.info("Restored \(restoredCount) pending stats events")
             ensureStatsTimerStarted()
+        }
+    }
+
+    /// Caller must hold both statsPersistLock and statsQueueLock.
+    private func updatePendingStatsDiskStateAfterRestore(
+        wasEmpty: Bool,
+        restoredEventCount: Int,
+        stamp: PendingStatsFileStamp?,
+        content: Data
+    ) {
+        if wasEmpty && !statsUnsaved {
+            if restoredEventCount == 0 {
+                pendingStatsDiskState = stamp.map { .cleanEmpty(stamp: $0, content: content) } ?? .unknown
+            } else if restoredEventCount <= CapgoUpdater.maxPendingStats, let stamp {
+                pendingStatsDiskState = .cleanNonEmpty(stamp, content: content)
+            } else {
+                pendingStatsDiskState = .unknown
+            }
+        } else if restoredEventCount > 0 {
+            statsUnsaved = true
+            pendingStatsDiskState = .unknown
         }
     }
 
@@ -7890,29 +9078,43 @@ import UIKit
         pendingStatsDirectoryOverride ?? libraryDir
     }
 
-    private func pendingStatsFileURL() -> URL {
-        pendingStatsRootDirectory().appendingPathComponent(pendingStatsFileName)
-    }
-
-    private func writePendingStatsFile(events: [StatsEvent]) -> Bool {
-        let fileURL = pendingStatsFileURL()
-        let root = pendingStatsRootDirectory()
+    /// Caller must hold statsPersistLock.
+    private func writePendingStatsFile(
+        events: [StatsEvent],
+        root: URL
+    ) -> (stamp: PendingStatsFileStamp?, content: Data?, succeeded: Bool) {
+        let fileURL = root.appendingPathComponent(pendingStatsFileName)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(events)
+            let data = try statsJSONEncoder.encode(events)
             let temp = root.appendingPathComponent("\(pendingStatsFileName).\(UUID().uuidString).tmp")
             defer { self.removeFileIfPresent(at: temp) }
             try data.write(to: temp)
-            try replaceItemAtomically(at: fileURL, withItemAt: temp)
-            var resourceURL = fileURL
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try resourceURL.setResourceValues(values)
-            return true
+
+            CapgoUpdater.pendingStatsFileWriteLock.lock()
+            defer { CapgoUpdater.pendingStatsFileWriteLock.unlock() }
+            do {
+                try replaceItemAtomically(at: fileURL, withItemAt: temp)
+                var resourceURL = fileURL
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try resourceURL.setResourceValues(values)
+                CapgoUpdater.pendingStatsWriteGeneration &+= 1
+                let writeGen = CapgoUpdater.pendingStatsWriteGeneration
+                let stamp = CapgoUpdater.readPendingStatsFileStamp(
+                    directory: root,
+                    path: fileURL.path,
+                    writeGeneration: writeGen
+                )
+                return (stamp, data, true)
+            } catch {
+                CapgoUpdater.pendingStatsWriteGeneration &+= 1
+                throw error
+            }
         } catch {
             logger.error("Failed to persist stats queue")
             logger.debug("Error: \(error.localizedDescription)")
-            return false
+            return (nil, nil, false)
         }
     }
 
@@ -7930,8 +9132,87 @@ import UIKit
         }
     }
 
+    /// Returns true if on-disk state matches a clean empty queue (caller holds statsPersistLock).
+    private func canSkipCleanEmptyPendingStats(rootDir: URL, cachedState: PendingStatsDiskState) -> Bool {
+        let cachedStamp: PendingStatsFileStamp?
+        let cachedContent: Data?
+        if case let .cleanEmpty(stamp, content) = cachedState, stamp?.directory == rootDir {
+            cachedStamp = stamp
+            cachedContent = content
+        } else {
+            cachedStamp = nil
+            cachedContent = nil
+        }
+        let filePath = cachedStamp?.path ?? rootDir.appendingPathComponent(pendingStatsFileName).path
+        CapgoUpdater.pendingStatsFileWriteLock.lock()
+        let currentGen = CapgoUpdater.pendingStatsWriteGeneration
+        let diskStamp = CapgoUpdater.readPendingStatsFileStamp(
+            directory: rootDir,
+            path: filePath,
+            writeGeneration: currentGen
+        )
+        let matchesDisk = diskStamp == nil || (
+            cachedStamp != nil && cachedStamp?.writeGeneration == currentGen && diskStamp == cachedStamp &&
+                CapgoUpdater.pendingStatsFileContentMatches(path: filePath, expected: cachedContent)
+        )
+        CapgoUpdater.pendingStatsFileWriteLock.unlock()
+        guard matchesDisk else {
+            return false
+        }
+        statsQueueLock.lock()
+        let stillCleanEmpty = statsInFlight.isEmpty && statsQueue.isEmpty && !statsUnsaved
+        if stillCleanEmpty && diskStamp == nil {
+            pendingStatsDiskState = .cleanEmpty(stamp: nil, content: nil)
+        }
+        statsQueueLock.unlock()
+        return stillCleanEmpty
+    }
+
+    /// Returns true if on-disk state already matches the clean in-memory queue (caller holds statsPersistLock).
+    private func canSkipCleanPendingStatsPersist(rootDir: URL) -> Bool {
+        statsQueueLock.lock()
+        guard !statsUnsaved else {
+            statsQueueLock.unlock()
+            return false
+        }
+        let isEmpty = statsInFlight.isEmpty && statsQueue.isEmpty
+        let cachedState = pendingStatsDiskState
+        statsQueueLock.unlock()
+
+        if isEmpty {
+            return canSkipCleanEmptyPendingStats(rootDir: rootDir, cachedState: cachedState)
+        }
+
+        guard case let .cleanNonEmpty(stamp, content) = cachedState, stamp.directory == rootDir else {
+            return false
+        }
+        CapgoUpdater.pendingStatsFileWriteLock.lock()
+        let currentGen = CapgoUpdater.pendingStatsWriteGeneration
+        let matchesDisk = stamp.writeGeneration == currentGen &&
+            CapgoUpdater.readPendingStatsFileStamp(
+                directory: rootDir,
+                path: stamp.path,
+                writeGeneration: currentGen
+            ) == stamp &&
+            CapgoUpdater.pendingStatsFileContentMatches(path: stamp.path, expected: content)
+        CapgoUpdater.pendingStatsFileWriteLock.unlock()
+        guard matchesDisk else {
+            return false
+        }
+        statsQueueLock.lock()
+        let stillCleanNonEmpty = !statsUnsaved && !(statsInFlight.isEmpty && statsQueue.isEmpty)
+        statsQueueLock.unlock()
+        return stillCleanNonEmpty
+    }
+
     /// Caller must hold statsPersistLock, including for the final shutdown snapshot.
     private func persistStatsQueueLocked() {
+        let rootDir = pendingStatsRootDirectory()
+        if canSkipCleanPendingStatsPersist(rootDir: rootDir) {
+            return
+        }
+
+        pendingStatsDiskState = .unknown
         statsQueueLock.lock()
         var events = statsInFlight.map(\.event) + statsQueue.map(\.event)
         statsUnsaved = false
@@ -7940,7 +9221,17 @@ import UIKit
             events = Array(events.suffix(CapgoUpdater.maxPendingStats))
         }
 
-        if !writePendingStatsFile(events: events) {
+        let result = writePendingStatsFile(events: events, root: rootDir)
+        if result.succeeded {
+            if events.isEmpty {
+                pendingStatsDiskState = result.stamp.map { .cleanEmpty(stamp: $0, content: result.content) } ?? .unknown
+            } else if let stamp = result.stamp, let content = result.content {
+                pendingStatsDiskState = .cleanNonEmpty(stamp, content: content)
+            } else {
+                pendingStatsDiskState = .unknown
+            }
+        } else {
+            pendingStatsDiskState = .unknown
             statsQueueLock.lock()
             statsUnsaved = true
             statsQueueLock.unlock()
@@ -8129,6 +9420,7 @@ import UIKit
         statsQueue.insert(contentsOf: events, at: 0)
         if statsQueue.count > CapgoUpdater.maxPendingStats {
             statsQueue.removeFirst(statsQueue.count - CapgoUpdater.maxPendingStats)
+            statsUnsaved = true
         }
         statsQueueLock.unlock()
         persistStatsQueueAsync()
@@ -8138,10 +9430,14 @@ import UIKit
     private func clearStatsInFlight() {
         statsQueueLock.lock()
         let stopped = statsStopped
+        let hadInFlight = !statsInFlight.isEmpty
         statsFailedAttempts = 0
         statsInFlight.removeAll()
+        if hadInFlight {
+            statsUnsaved = true
+        }
         statsQueueLock.unlock()
-        if !stopped {
+        if !stopped && hadInFlight {
             persistStatsQueueAsync()
         }
     }
@@ -8274,8 +9570,13 @@ import UIKit
         if (bundlePath).isEmpty {
             return BundleInfo.ID_BUILTIN
         }
-        let bundleID: String = bundlePath.components(separatedBy: "/").last ?? bundlePath
-        return bundleID
+        // Split on the last UTF-8 `/` so an id that starts with a combining mark stays one component.
+        // A trailing slash still yields the empty last component, matching `components(separatedBy:)`.
+        let utf8 = bundlePath.utf8
+        if let lastSlash = utf8.lastIndex(of: 0x2F) {
+            return String(bundlePath[utf8.index(after: lastSlash)...])
+        }
+        return bundlePath
     }
 
     public func isUsingBuiltin() -> Bool {
@@ -8487,4 +9788,9 @@ import UIKit
         self.notifyListeners("setNext", ["bundle": newBundle.toJSON()])
         return true
     }
+}
+
+private enum CurrentBundleParentVerdict {
+    case rejected
+    case allowed(descriptor: Int32, device: dev_t, inode: ino_t)
 }

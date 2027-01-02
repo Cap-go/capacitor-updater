@@ -7217,6 +7217,8 @@ public class AndroidPluginHardeningTest {
                 );
                 assertEquals("valid-q", malformedStore.get("nextVersion"));
             } finally {
+                // Async rename-aside unlinks may still be running; let them finish before deleting the tree.
+                CapgoUpdater.drainPendingBundleDeletions(10_000L);
                 try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(tempDocsDir.toPath())) {
                     walk.sorted(java.util.Comparator.reverseOrder()).forEach((p) -> p.toFile().delete());
                 }

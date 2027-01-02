@@ -485,6 +485,7 @@ jobs:
           - shard: rest-a
             parallel_testing: '0'
             select: >-
+              -only-testing:CapacitorUpdaterPluginTests/AsyncBundleDeletionTests
               -only-testing:CapacitorUpdaterPluginTests/BuiltinHashesTests
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
               -only-testing:CapacitorUpdaterPluginTests/BundleInfoCacheTests
@@ -492,6 +493,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
               -only-testing:CapacitorUpdaterPluginTests/DeviceIdHelperFastPathTests
+              -only-testing:CapacitorUpdaterPluginTests/ManifestLookupFastPathTests
           - shard: rest-b
             parallel_testing: '0'
             select: >-
@@ -500,6 +502,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ListChannelsTests
               -only-testing:CapacitorUpdaterPluginTests/LoggerSecurityTests
               -only-testing:CapacitorUpdaterPluginTests/ManifestCacheCleanupTests
+              -only-testing:CapacitorUpdaterPluginTests/ManifestHashSingleflightTests
               -only-testing:CapacitorUpdaterPluginTests/PendingDeleteStoreTests
               -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
           - shard: rest-c
