@@ -3456,11 +3456,11 @@ import UIKit
                 if isSymlink { sawSymlink = true }
                 if resourceValues?.isDirectory == true { return }
 
-                let resolvedFilePath = (sawSymlink || isSymlink || !fileURL.path.hasPrefix(normalizedBundleDirPrefix))
+                let resolvedFilePath = (sawSymlink || isSymlink || !Self.pathHasUTF8Prefix(fileURL.path, prefix: normalizedBundleDirPrefix))
                     ? fileURL.resolvingSymlinksInPath().path
                     : fileURL.path
-                guard resolvedFilePath.hasPrefix(normalizedBundleDirPrefix) else { return }
-                let relativePath = String(resolvedFilePath.dropFirst(normalizedBundleDirPrefix.count))
+                guard Self.pathHasUTF8Prefix(resolvedFilePath, prefix: normalizedBundleDirPrefix) else { return }
+                let relativePath = String(decoding: resolvedFilePath.utf8.dropFirst(normalizedBundleDirPrefix.utf8.count), as: UTF8.self)
                 let knownEntry = knownEntries[relativePath]
                 let idx = candidateURLs.count
                 candidateURLs.append(fileURL)
