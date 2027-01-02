@@ -3375,14 +3375,13 @@ import UIKit
         if let data = try? Data(contentsOf: tableURL),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let files = json["files"] as? [String: Any] {
-            for (key, value) in files {
+            hashes = files.compactMapValues { value in
                 if let hash = value as? String, Self.isSha256Hex(hash) {
-                    hashes[key] = BuiltinHashEntry(hash: hash, size: nil)
-                    continue
+                    return BuiltinHashEntry(hash: hash, size: nil)
                 }
                 guard let obj = value as? [String: Any],
                       let hash = obj["sha256"] as? String,
-                      Self.isSha256Hex(hash) else { continue }
+                      Self.isSha256Hex(hash) else { return nil }
                 let sizeValue: Int64?
                 if obj["size"] == nil || obj["size"] is NSNull {
                     sizeValue = nil
@@ -3392,9 +3391,9 @@ import UIKit
                           exact >= 0 {
                     sizeValue = exact
                 } else {
-                    continue
+                    return nil
                 }
-                hashes[key] = BuiltinHashEntry(hash: hash, size: sizeValue)
+                return BuiltinHashEntry(hash: hash, size: sizeValue)
             }
         }
         cachedBuiltinHashes = hashes
