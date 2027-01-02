@@ -403,6 +403,12 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 }
 
 private final class LifecyclePlugin: CapacitorUpdaterPlugin {
+    // Logging every info line made the random splashscreen test take up to 3 minutes on slow CI runners.
+    override init() {
+        super.init()
+        useQuietTestLogger()
+    }
+
     private(set) var events: [String] = []
     private(set) var payloads: [String: [String: Any]] = [:]
     private(set) var readyMessages: [String] = []
