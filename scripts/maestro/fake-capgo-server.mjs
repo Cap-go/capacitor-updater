@@ -956,12 +956,188 @@ async function handleChannel(request, requestUrl, method) {
   return null;
 }
 
+// Driverless E2E channel. The example app (VITE_CAPGO_MAESTRO_BUILD) posts its rendered state here
+// and long-polls for commands, so the runner drives it with no UI automation driver on the device.
+// One app runs against one server, so this state is global and reset by the runner per scenario.
+const e2eLeaseMs = 3000;
+const e2eCommandWaitMs = Number(process.env.CAPGO_E2E_COMMAND_WAIT_MS ?? 20000);
+const e2eChannel = {
+  report: { seq: 0, boot: null, text: '', snapshot: null, receivedAtMs: 0 },
+  boots: [],
+  commands: [],
+  nextCommandId: 1,
+  waiters: new Set(),
+};
+
+function notifyE2EWaiters() {
+  for (const waiter of e2eChannel.waiters) {
+    waiter();
+  }
+}
+
+function resetE2EChannel() {
+  e2eChannel.report = { seq: 0, boot: null, text: '', snapshot: null, receivedAtMs: 0 };
+  e2eChannel.boots = [];
+  e2eChannel.commands = [];
+  notifyE2EWaiters();
+}
+
+// Commands go only to the newest WebView (the last boot id to report for the first time); a late report
+// from a page that is already gone does not make it current again. A page that died (reload, kill, reinstall)
+// can leave its long poll open through adb reverse; it must never take a command meant for the
+// live page. A command leased to a page that has since been replaced goes back to pending.
+function takeE2ECommand(boot) {
+  if (!boot || boot !== e2eChannel.boots.at(-1)) {
+    return null;
+  }
+  const now = Date.now();
+  const command = e2eChannel.commands.find(
+    (entry) =>
+      entry.state === 'pending' ||
+      (entry.state === 'leased' && (entry.boot !== boot || now - entry.leasedAtMs > e2eLeaseMs)),
+  );
+  if (!command) {
+    return null;
+  }
+  command.state = 'leased';
+  command.leasedAtMs = now;
+  command.boot = boot;
+  setTimeout(notifyE2EWaiters, e2eLeaseMs + 10).unref?.();
+  return command;
+}
+
+function hasE2ECommandFor(boot) {
+  if (!boot || boot !== e2eChannel.boots.at(-1)) {
+    return false;
+  }
+  const now = Date.now();
+  return e2eChannel.commands.some(
+    (entry) =>
+      entry.state === 'pending' ||
+      (entry.state === 'leased' && (entry.boot !== boot || now - entry.leasedAtMs > e2eLeaseMs)),
+  );
+}
+
+function noContent() {
+  return new Response(null, { headers: baseHeaders, status: 204 });
+}
+
+async function readE2EPayload(request) {
+  return JSON.parse((await request.text()) || '{}');
+}
+
+function findE2ECommand(requestUrl) {
+  const id = Number(requestUrl.searchParams.get('id'));
+  return { id, command: e2eChannel.commands.find((entry) => entry.id === id) };
+}
+
+async function handleE2EReport(request) {
+  const payload = await readE2EPayload(request);
+  if (payload.boot && !e2eChannel.boots.includes(payload.boot)) {
+    e2eChannel.boots.push(payload.boot);
+  }
+  e2eChannel.report = {
+    seq: e2eChannel.report.seq + 1,
+    boot: payload.boot ?? null,
+    text: String(payload.text ?? ''),
+    snapshot: payload.snapshot ?? null,
+    receivedAtMs: Date.now(),
+  };
+  notifyE2EWaiters();
+  return noContent();
+}
+
+async function handleE2EQueueCommand(request) {
+  const payload = await readE2EPayload(request);
+  const command = {
+    id: e2eChannel.nextCommandId,
+    kind: String(payload.kind ?? ''),
+    value: String(payload.value ?? ''),
+    state: 'pending',
+    leasedAtMs: 0,
+    boot: null,
+  };
+  e2eChannel.nextCommandId += 1;
+  e2eChannel.commands.push(command);
+  notifyE2EWaiters();
+  return jsonResponse({ id: command.id });
+}
+
+function waitForE2ECommand(boot) {
+  return new Promise((resolve) => {
+    const waiter = () => {
+      if (hasE2ECommandFor(boot)) {
+        done();
+      }
+    };
+    const timer = setTimeout(done, e2eCommandWaitMs);
+    function done() {
+      clearTimeout(timer);
+      e2eChannel.waiters.delete(waiter);
+      resolve();
+    }
+    e2eChannel.waiters.add(waiter);
+  });
+}
+
+async function handleE2EPollCommand(requestUrl) {
+  const boot = requestUrl.searchParams.get('boot') ?? '';
+  let command = takeE2ECommand(boot);
+  if (!command) {
+    await waitForE2ECommand(boot);
+    command = takeE2ECommand(boot);
+  }
+  if (!command) {
+    return noContent();
+  }
+  return jsonResponse({ id: command.id, kind: command.kind, value: command.value });
+}
+
+function handleE2EAck(requestUrl) {
+  const { command } = findE2ECommand(requestUrl);
+  if (command) {
+    command.state = 'acked';
+    notifyE2EWaiters();
+  }
+  return noContent();
+}
+
+function handleE2ECommandState(requestUrl) {
+  const { id, command } = findE2ECommand(requestUrl);
+  return jsonResponse({ id, state: command?.state ?? 'unknown' });
+}
+
+const e2eRoutes = {
+  'POST /api/control/e2e/reset': () => {
+    resetE2EChannel();
+    return jsonResponse({ ok: true });
+  },
+  'POST /api/control/e2e/report': (request) => handleE2EReport(request),
+  'GET /api/control/e2e/report': () => jsonResponse({ ...e2eChannel.report, boots: e2eChannel.boots }),
+  'POST /api/control/e2e/command': (request) => handleE2EQueueCommand(request),
+  'GET /api/control/e2e/command': (_request, requestUrl) => handleE2EPollCommand(requestUrl),
+  'POST /api/control/e2e/ack': (_request, requestUrl) => handleE2EAck(requestUrl),
+  'GET /api/control/e2e/command-state': (_request, requestUrl) => handleE2ECommandState(requestUrl),
+};
+
+async function handleE2ERoute(request, requestUrl, method, pathname) {
+  const handler = e2eRoutes[`${method} ${pathname}`];
+  return handler ? handler(request, requestUrl) : null;
+}
+
 async function handleExactRoute(request, requestUrl, method, pathname) {
   if (method === 'OPTIONS') {
     return new Response(null, {
       headers: baseHeaders,
       status: 204,
     });
+  }
+
+  if (pathname.startsWith('/api/control/e2e/')) {
+    const e2eResponse = await handleE2ERoute(request, requestUrl, method, pathname);
+    if (e2eResponse) {
+      return e2eResponse;
+    }
   }
 
   const routeKey = `${method} ${pathname}`;
