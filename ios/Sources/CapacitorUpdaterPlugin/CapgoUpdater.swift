@@ -2946,6 +2946,12 @@ import UIKit
     ) -> DownloadRequestResult {
         let inactivityTimeout = downloadInactivityTimeoutOverride ?? max(self.timeout + 5, 10)
         let overallTimeout = plan.overallTimeout ?? self.streamOverallTimeout
+        if overallTimeout <= 0 {
+            logger.error("Request timed out for \(label)")
+            return DownloadRequestResult(
+                fileURL: nil, response: nil, error: nil, timedOut: true, resumeData: nil
+            )
+        }
         let outcome = BlockingResult<DownloadRequestResult>()
         let resumedBytes = Self.rangeRequestStartBytes(request)
         let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
@@ -6903,6 +6909,15 @@ import UIKit
                 logger.warn("Could not resume the bundle download, restarting it from zero")
                 removeFileIfPresent(at: partial)
                 // Both requests share one attempt's time limit. If it runs out, the next attempt continues the clean bytes.
+                if remainingOverallTimeout() <= 0 {
+                    transfer.error = NSError(
+                        domain: NSURLErrorDomain,
+                        code: NSURLErrorTimedOut,
+                        userInfo: [NSLocalizedDescriptionKey: "Timed out downloading bundle from \(url.absoluteString)"]
+                    )
+                    transfer.keepsPartial = false
+                    break
+                }
                 transfer = runTransfer(useRemainingBudget: true)
                 continue
             }

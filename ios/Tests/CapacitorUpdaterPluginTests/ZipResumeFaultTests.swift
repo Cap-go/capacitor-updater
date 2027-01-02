@@ -495,6 +495,33 @@ extension ZipResumeFaultTests {
         XCTAssertEqual(kept, Data(archive.prefix(kept.count)), "only clean bytes are left for the next attempt")
     }
 
+    /// A 416 that arrives as the overall limit expires must not start a clean GET on a zero budget.
+    func testRejectedResumeDoesNotStartCleanGetAfterOverallTimeout() throws {
+        let archive = Data(repeating: 3, count: 200_000)
+        let version = UUID().uuidString
+        let checksum = CryptoCipher.sha256Hex(archive)
+        let partial = cacheFolder.appendingPathComponent(CapgoUpdater.zipPartialFileName(url: url, version: version, wireSha256: checksum))
+        try Data(repeating: 9, count: 80_000).write(to: partial)
+        server.respond { request in
+            if request.headers["range"] != nil {
+                return .init(
+                    status: 416, body: Data(), headers: ["Content-Range": "bytes */200000"],
+                    waitBeforeContinuingBody: { false }, waitBeforeContinuingBodyTimeout: 5
+                )
+            }
+            return .init(status: 200, body: archive)
+        }
+        let updater = makeUpdater()
+        defer { forget(version, updater) }
+        updater.downloadOverallTimeoutOverride = 1
+        XCTAssertThrowsError(try updater.downloadVerified(url: url, version: version, sessionKey: "", expectedChecksum: checksum)) {
+            XCTAssertEqual(($0 as NSError).code, NSURLErrorTimedOut)
+        }
+        XCTAssertEqual(server.requests.map { $0.headers["range"] }, ["bytes=80000-"])
+        XCTAssertTrue(partials().isEmpty, "the rejected partial must be dropped for the next attempt")
+        XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
+    }
+
     /// Manifest transfers share the streaming code but still drop the unwritten block when a timeout cuts them off.
     func testOnlyZipPartialsFlushPendingBytesOnTimeout() throws {
         let sent = 300_000
