@@ -7048,6 +7048,8 @@ public class CapgoUpdater {
                 finalizedOnDiskIds.add(item.id);
             }
         } finally {
+            // SharedPreferences.commit() clears a pending interrupt. Preserve it across phase 3.
+            final boolean interrupted = Thread.interrupted();
             // Phase 3: Clear registry + pendingDeleteIds for confirmed removals in ONE commit(),
             // repair any overwritten DELETING markers on failed items, and release activeBundleDeletes.
             deleteLock.lock();
@@ -7118,6 +7120,9 @@ public class CapgoUpdater {
                 }
             } finally {
                 deleteLock.unlock();
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
 
