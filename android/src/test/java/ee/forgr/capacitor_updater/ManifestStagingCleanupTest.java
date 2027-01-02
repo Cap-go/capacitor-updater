@@ -9,6 +9,9 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
@@ -142,6 +145,65 @@ public class ManifestStagingCleanupTest {
     private static void markDownloadingManifestDest(final PrefsHarness harness, final String bundleId, final String dest) {
         harness.store.put(bundleId + "_info", new BundleInfo(bundleId, "1.0.0", BundleStatus.DOWNLOADING, new Date(), "").toString());
         harness.store.put(bundleId + CapgoUpdater.MANIFEST_DEST_SUFFIX, dest);
+    }
+
+    @Rule
+    public final org.junit.rules.TemporaryFolder stagingRoot = new org.junit.rules.TemporaryFolder();
+
+    @Test
+    public void stagingSweepSkipsHistoryWithoutCandidateDirectoriesOrWhenCancelled() throws Exception {
+        final Path root = stagingRoot.newFolder().toPath();
+        final PrefsHarness harness = updaterWithPrefs(root);
+        Files.createDirectory(root.resolve("versions"));
+        Files.createFile(root.resolve(stagingDest("modernFile")));
+        Files.createFile(root.resolve("legacyFile"));
+        harness.updater.cleanupOrphanedManifestStagingFolders(null);
+
+        for (int i = 0; i < 1000; i++) {
+            final String id = "b" + (100000000 + i);
+            harness.store.put(id + "_info", new BundleInfo(id, "1.0.0", BundleStatus.DELETED, new Date(), "").toString());
+        }
+        harness.updater.cleanupOrphanedManifestStagingFolders(null);
+        final Path orphan = Files.createDirectory(root.resolve(stagingDest("orphan0001")));
+        final Thread cancelled = mock(Thread.class);
+        when(cancelled.isInterrupted()).thenReturn(true);
+        harness.updater.cleanupOrphanedManifestStagingFolders(cancelled);
+        assertTrue(Files.exists(orphan));
+        verify(harness.updater.prefs, never()).getAll();
+    }
+
+    private static Path oldStagingFolder(final Path root, final String name) throws Exception {
+        final Path folder = Files.createDirectory(root.resolve(name));
+        Files.createFile(folder.resolve("index.html"));
+        return Files.setLastModifiedTime(folder, FileTime.from(Instant.now().minusSeconds(25 * 3600)));
+    }
+
+    @Test
+    public void stagingSweepSharesOneFreshHistoryReadAcrossBothFolderFormats() throws Exception {
+        final Path root = stagingRoot.newFolder().toPath();
+        final PrefsHarness harness = updaterWithPrefs(root);
+        final Path legacy = oldStagingFolder(root, "legacy0001");
+        final Path orphan = oldStagingFolder(root, "legacy0002");
+        markDownloadingManifestDest(harness, "download01", legacy.getFileName().toString());
+        harness.updater.cleanupOrphanedManifestStagingFolders(null);
+        assertTrue(Files.exists(legacy));
+        assertFalse(Files.exists(orphan));
+        verify(harness.updater.prefs).getAll();
+
+        final Path modern = oldStagingFolder(root, stagingDest("modern0001"));
+        final Path modernOrphan = oldStagingFolder(root, stagingDest("modern0002"));
+        markDownloadingManifestDest(harness, "download02", modern.getFileName().toString());
+        harness.updater.cleanupOrphanedManifestStagingFolders(null);
+        assertTrue(Files.exists(legacy));
+        assertTrue(Files.exists(modern));
+        assertFalse(Files.exists(modernOrphan));
+        verify(harness.updater.prefs, times(2)).getAll();
+
+        harness.store.clear();
+        harness.updater.cleanupOrphanedManifestStagingFolders(null);
+        assertFalse(Files.exists(legacy));
+        assertFalse(Files.exists(modern));
+        verify(harness.updater.prefs, times(3)).getAll();
     }
 
     @Test
