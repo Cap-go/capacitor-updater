@@ -2896,6 +2896,10 @@ public class CapgoUpdater {
             if (path == null) {
                 continue;
             }
+            if (isExcludedFlattenedHashPath(path)) {
+                // Flatten ignores __MACOSX / hidden entries; keep the inline hashes for the installed root.
+                continue;
+            }
             if (!path.startsWith(prefix)) {
                 // Mixed-case or leftover roots cannot be remapped safely; scan the installed tree.
                 return null;
@@ -2906,6 +2910,23 @@ public class CapgoUpdater {
             return null;
         }
         return remapped;
+    }
+
+    static boolean isExcludedFlattenedHashPath(final String relativePath) {
+        int start = 0;
+        final int length = relativePath.length();
+        while (start < length) {
+            final int slash = relativePath.indexOf('/', start);
+            final String segment = slash < 0 ? relativePath.substring(start) : relativePath.substring(start, slash);
+            if (!segment.isEmpty() && (segment.startsWith("__MACOSX") || segment.startsWith("."))) {
+                return true;
+            }
+            if (slash < 0) {
+                break;
+            }
+            start = slash + 1;
+        }
+        return false;
     }
 
     private boolean isExcludedByFilter(final String relativePath) {

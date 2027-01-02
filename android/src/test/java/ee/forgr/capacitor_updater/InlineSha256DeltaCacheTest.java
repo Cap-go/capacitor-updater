@@ -185,6 +185,16 @@ public class InlineSha256DeltaCacheTest {
         final Map<String, String> sameRootRemapped = CapgoUpdater.remapFlattenedHashes(sameRoot, "Root");
         assertNotNull(sameRootRemapped);
         assertEquals(2, sameRootRemapped.size());
+        final Map<String, String> finderZip = new HashMap<>();
+        finderZip.put("dist/index.html", "aaa");
+        finderZip.put("dist/app.js", "bbb");
+        finderZip.put("__MACOSX/dist/._index.html", "ccc");
+        finderZip.put(".DS_Store", "ddd");
+        final Map<String, String> finderRemapped = CapgoUpdater.remapFlattenedHashes(finderZip, "dist");
+        assertNotNull(finderRemapped);
+        assertEquals(2, finderRemapped.size());
+        assertEquals("aaa", finderRemapped.get("index.html"));
+        assertEquals("bbb", finderRemapped.get("app.js"));
 
         updater.cacheBundleFiles("parallel-id", remapped);
         final File downloadsDir = new File(cacheDir, "capgo_downloads");
