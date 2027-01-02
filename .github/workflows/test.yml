@@ -493,6 +493,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
               -only-testing:CapacitorUpdaterPluginTests/MissingBundleFilesParallelTests
               -only-testing:CapacitorUpdaterPluginTests/DeviceIdHelperFastPathTests
+              -only-testing:CapacitorUpdaterPluginTests/ManifestLookupFastPathTests
           - shard: rest-b
             parallel_testing: '0'
             select: >-

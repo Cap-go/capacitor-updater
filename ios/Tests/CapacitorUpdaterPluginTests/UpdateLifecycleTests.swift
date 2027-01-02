@@ -17,6 +17,8 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     var downloadError: Error?
     var onDownloadTransfer: (() -> Void)?
     var latestResponse = AppVersion()
+    /// Runs once while the next getLatest is in flight, before its response is returned.
+    var duringLatest: (() -> Void)?
     var getLatestCalls = 0
     var downloadCalls = 0
     var setErrorCalls = 0
@@ -40,6 +42,9 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 
     override func getLatest(url: URL, channel: String?, appIdOverride: String? = nil) -> AppVersion {
         getLatestCalls += 1
+        let whileInFlight = duringLatest
+        duringLatest = nil
+        whileInFlight?()
         return latestResponse
     }
 
@@ -2320,7 +2325,8 @@ final class UpdateLifecycleTests: XCTestCase {
         for cycle in 0..<20 where brokenCycle(plugin, updater, id: String(format: "brk%07d", cycle)) {
             rollbacks += 1
         }
-        print("[10WH] ios broken bundle, 20 cycles: downloads=\(updater.downloadCalls) rollbacks=\(rollbacks) bytes=\(updater.downloadCalls * Self.bundleBytes)")
+        let bytes = updater.downloadCalls * Self.bundleBytes
+        print("[10WH] ios broken bundle, 20 cycles: downloads=\(updater.downloadCalls) rollbacks=\(rollbacks) bytes=\(bytes)")
         XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(rollbacks, 1)
         XCTAssertEqual(plugin.readyMessages.last, "Latest version already failed to activate")
@@ -2381,6 +2387,116 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.latestResponse = latest(version: "2.0.0")
         XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000002"))
         XCTAssertEqual(updater.downloadCalls, 2)
+    }
+
+    func testUpToDateResponseClearsFailedActivationButFailedCheckKeepsIt() {
+        updater.markFailedActivation(bundle: pendingBundle())
+        let failed = AppVersion()
+        failed.kind = "failed"
+        failed.error = "timeout"
+        updater.latestResponse = failed
+        plugin.backgroundDownload()
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        let upToDate = AppVersion()
+        upToDate.kind = "up_to_date"
+        upToDate.error = "no_new_version_available"
+        updater.latestResponse = upToDate
+        plugin.backgroundDownload()
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        // A periodic check that sees up_to_date clears it too.
+        updater.markFailedActivation(bundle: pendingBundle())
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        // A paused channel still targets the failed bundle: neither path clears it.
+        updater.markFailedActivation(bundle: pendingBundle())
+        let paused = AppVersion()
+        paused.kind = "up_to_date"
+        paused.error = "channel_paused"
+        updater.latestResponse = paused
+        plugin.backgroundDownload()
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        // A non-2xx status tagged up_to_date is a failed check: keep the record.
+        let serverError = AppVersion()
+        serverError.kind = "up_to_date"
+        serverError.error = "no_new_version_available"
+        serverError.statusCode = 503
+        updater.latestResponse = serverError
+        plugin.backgroundDownload()
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+    }
+
+    func testSlowUpToDateResponseKeepsFailureRecordedDuringTheCheck() {
+        updater.clearFailedActivation()
+        let upToDate = AppVersion()
+        upToDate.kind = "up_to_date"
+        upToDate.error = "no_new_version_available"
+        updater.latestResponse = upToDate
+        let failing = pendingBundle()
+
+        // The readiness watchdog records the failure while the background check waits on the network.
+        updater.duringLatest = { [updater] in updater.markFailedActivation(bundle: failing) }
+        plugin.backgroundDownload()
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        // Same race on the periodic check, with an older failure already recorded.
+        updater.duringLatest = { [updater] in updater.markFailedActivation(bundle: failing) }
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        // A failure recorded before the check started is still cleared by up_to_date.
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        // The check reported the failed bundle, then rollback finished before its up_to_date answer: keep the record.
+        updater.markFailedActivation(bundle: failing)
+        let rolledBackTo = updater.currentBundleValue
+        updater.currentBundleValue = failing
+        updater.duringLatest = { [updater] in updater.currentBundleValue = rolledBackTo }
+        plugin.runPeriodicUpdateCheck(url: URL(string: "https://updates.example.com/latest")!)
+        XCTAssertEqual(updater.currentBundleValue.getId(), rolledBackTo.getId())
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+        updater.currentBundleValue = failing
+        updater.duringLatest = { [updater] in updater.currentBundleValue = rolledBackTo }
+        plugin.backgroundDownload()
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+    }
+
+    func testStaleUpToDateKeepsRecordAfterRollbackOrFailedStatus() {
+        let url = URL(string: "https://updates.example.com/latest")!
+        let upToDate = AppVersion()
+        upToDate.kind = "up_to_date"
+        upToDate.error = "no_new_version_available"
+        updater.latestResponse = upToDate
+        let failing = pendingBundle()
+        let previous = updater.currentBundleValue
+
+        // The check reported the failed bundle, then rollback finished before its up_to_date answer.
+        updater.currentBundleValue = failing
+        updater.markFailedActivation(bundle: failing)
+        updater.duringLatest = { [updater] in updater.currentBundleValue = previous }
+        plugin.runPeriodicUpdateCheck(url: url)
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        updater.currentBundleValue = failing
+        updater.duringLatest = { [updater] in updater.currentBundleValue = previous }
+        plugin.backgroundDownload()
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        // A non-2xx status tagged up_to_date is a failed check.
+        let serverError = AppVersion()
+        serverError.kind = "up_to_date"
+        serverError.error = "no_new_version_available"
+        serverError.statusCode = 503
+        updater.latestResponse = serverError
+        plugin.runPeriodicUpdateCheck(url: url)
+        plugin.backgroundDownload()
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
     }
 
     func testFailedActivationMatchingRules() {

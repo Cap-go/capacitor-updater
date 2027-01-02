@@ -148,6 +148,8 @@ public class FailedActivationLoopTest {
     private static final class RecordingUpdater extends CapgoUpdater {
 
         final AtomicReference<Map<String, Object>> latestResponse = new AtomicReference<>(new HashMap<>());
+        /** Runs once while the next getLatest is in flight, before its response is delivered. */
+        final AtomicReference<Runnable> duringLatest = new AtomicReference<>();
         final AtomicInteger downloads = new AtomicInteger();
         final List<String> stats = Collections.synchronizedList(new ArrayList<>());
         CapacitorUpdaterPlugin ownerPlugin;
@@ -167,6 +169,10 @@ public class FailedActivationLoopTest {
 
         @Override
         public void getLatest(final String updateUrl, final String channel, final Callback callback) {
+            final Runnable whileInFlight = duringLatest.getAndSet(null);
+            if (whileInFlight != null) {
+                whileInFlight.run();
+            }
             callback.callback(new HashMap<>(latestResponse.get()));
         }
 
@@ -497,6 +503,121 @@ public class FailedActivationLoopTest {
     }
 
     @Test
+    public void upToDateOrRunningVersionResponsesClearTheRecord() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        updater.latestResponse.set(offer("1.5.0", "good"));
+        assertEquals(1, cycle(plugin, updater, false));
+        rollBackOnce(plugin, updater, "2.0.0", "brokenchecksum");
+        assertEquals("1.5.0", updater.getCurrentBundle().getVersionName());
+
+        // The channel points back at the running version.
+        updater.latestResponse.set(offer("1.5.0", "good"));
+        invokeBackgroundDownload(plugin);
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        // Capgo cloud answers an up-to-date device with kind up_to_date and no version.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        final Map<String, Object> upToDate = new HashMap<>();
+        upToDate.put("kind", "up_to_date");
+        upToDate.put("error", "no_new_version_available");
+        updater.latestResponse.set(upToDate);
+        invokeBackgroundDownload(plugin);
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        // A periodic check that sees up_to_date clears it too.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        plugin.runPeriodicUpdateCheck();
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        // A paused channel still targets the failed bundle: neither path clears it.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        final Map<String, Object> paused = new HashMap<>();
+        paused.put("kind", "up_to_date");
+        paused.put("error", "channel_paused");
+        updater.latestResponse.set(paused);
+        invokeBackgroundDownload(plugin);
+        plugin.runPeriodicUpdateCheck();
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+
+        // A failed check keeps it.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        final Map<String, Object> failed = new HashMap<>();
+        failed.put("kind", "failed");
+        failed.put("error", "timeout");
+        updater.latestResponse.set(failed);
+        invokeBackgroundDownload(plugin);
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+
+        // HTTP 429 is a failed check even if the body is tagged up_to_date.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        final Map<String, Object> rateLimited = new HashMap<>();
+        rateLimited.put("kind", "up_to_date");
+        rateLimited.put("error", "too_many_requests");
+        rateLimited.put("statusCode", 429);
+        updater.latestResponse.set(rateLimited);
+        invokeBackgroundDownload(plugin);
+        plugin.runPeriodicUpdateCheck();
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+
+        // Any other non-2xx status tagged up_to_date is a failed check too.
+        final Map<String, Object> serverError = new HashMap<>();
+        serverError.put("kind", "up_to_date");
+        serverError.put("error", "no_new_version_available");
+        serverError.put("statusCode", 503);
+        updater.latestResponse.set(serverError);
+        invokeBackgroundDownload(plugin);
+        plugin.runPeriodicUpdateCheck();
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+    }
+
+    @Test
+    public void slowUpToDateResponseKeepsFailureRecordedDuringTheCheck() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        final BundleInfo broken = new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum");
+        final Map<String, Object> upToDate = new HashMap<>();
+        upToDate.put("kind", "up_to_date");
+        upToDate.put("error", "no_new_version_available");
+        updater.latestResponse.set(upToDate);
+
+        // The readiness watchdog records the failure while the background check waits on the network.
+        updater.duringLatest.set(() -> updater.markFailedActivation(broken));
+        invokeBackgroundDownload(plugin);
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+
+        // Same race on the periodic check.
+        updater.clearFailedActivation();
+        updater.duringLatest.set(() -> updater.markFailedActivation(broken));
+        plugin.runPeriodicUpdateCheck();
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+
+        // A failure recorded before the check started is still cleared by up_to_date.
+        invokeBackgroundDownload(plugin);
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        // A newer failure replacing an older one during the check is kept too.
+        updater.markFailedActivation(broken);
+        updater.duringLatest.set(() -> updater.markFailedActivation(broken));
+        plugin.runPeriodicUpdateCheck();
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+        // The check reported the failed bundle, then rollback finished before its up_to_date answer: keep the record.
+        final String rolledBackTo = updater.getCurrentBundle().getId();
+        final BundleInfo failed = updater.download("https://updates.example.com/3.0.0.zip", "3.0.0", "", "rollbackchecksum");
+        assertTrue(updater.set(failed));
+        updater.markFailedActivation(failed);
+        updater.latestResponse.set(upToDate);
+        updater.duringLatest.set(() -> updater.set(rolledBackTo));
+        plugin.runPeriodicUpdateCheck();
+        assertEquals(rolledBackTo, updater.getCurrentBundle().getId());
+        assertTrue(updater.isFailedActivationOffer("3.0.0", "rollbackchecksum"));
+        updater.set(failed);
+        updater.duringLatest.set(() -> updater.set(rolledBackTo));
+        invokeBackgroundDownload(plugin);
+        assertTrue(updater.isFailedActivationOffer("3.0.0", "rollbackchecksum"));
+    }
+
+    @Test
     public void recordMatchingRules() {
         final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
         assertFalse(updater.isFailedActivationOffer("2.0.0", "abc"));
@@ -507,7 +628,7 @@ public class FailedActivationLoopTest {
         assertTrue("builtin is never recorded", updater.isFailedActivationOffer("2.0.0", "abc"));
         updater.markFailedActivation(new BundleInfo("bundle2", "3.0.0", BundleStatus.ERROR, new Date(), ""));
         assertTrue("an empty recorded checksum matches on version", updater.isFailedActivationOffer("3.0.0", "anything"));
-        assertEquals(1, countFailedActivationKeys());
+        assertEquals("one record plus one generation counter, however many failures", 2, countFailedActivationKeys());
     }
 
     private int countFailedActivationKeys() {
@@ -597,6 +718,7 @@ public class FailedActivationLoopTest {
         deleteRecursively(new File(headlessFilesDir, "versions"));
 
         final AtomicReference<String> offeredVersion = new AtomicReference<>("2.0.0");
+        final AtomicReference<Runnable> duringRequest = new AtomicReference<>();
         final ServerSocket serverSocket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
         final int port = serverSocket.getLocalPort();
         final Thread httpThread = new Thread(() -> {
@@ -607,17 +729,27 @@ public class FailedActivationLoopTest {
                     );
                     String line;
                     while ((line = reader.readLine()) != null && !line.isEmpty()) {}
-                    final String json =
-                        "{\"version\":\"" +
-                        offeredVersion.get() +
-                        "\",\"url\":\"http://127.0.0.1:" +
-                        port +
-                        "/bundle.zip\",\"checksum\":\"" +
-                        zipSha +
-                        "\"}";
+                    final Runnable whileInFlight = duringRequest.getAndSet(null);
+                    if (whileInFlight != null) {
+                        whileInFlight.run();
+                    }
+                    final String offered = offeredVersion.get();
+                    final boolean rateLimited = offered.startsWith("429:");
+                    final String json = rateLimited
+                        ? "{\"kind\":\"up_to_date\",\"error\":\"" + offered.substring(4) + "\",\"message\":\"none\"}"
+                        : offered.startsWith("kind:")
+                          ? "{\"kind\":\"up_to_date\",\"error\":\"" + offered.substring(5) + "\",\"message\":\"none\"}"
+                          : "{\"version\":\"" +
+                            offeredVersion.get() +
+                            "\",\"url\":\"http://127.0.0.1:" +
+                            port +
+                            "/bundle.zip\",\"checksum\":\"" +
+                            zipSha +
+                            "\"}";
                     final byte[] body = json.getBytes(StandardCharsets.UTF_8);
                     final String headers =
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                        (rateLimited ? "HTTP/1.1 429 Too Many Requests\r\n" : "HTTP/1.1 200 OK\r\n") +
+                        "Content-Type: application/json\r\nContent-Length: " +
                         body.length +
                         "\r\nConnection: close\r\n\r\n";
                     final OutputStream os = client.getOutputStream();
@@ -784,6 +916,36 @@ public class FailedActivationLoopTest {
                 assertEquals(0, launchUpdater.incompleteDownloadRetryCount("2.0.0"));
 
                 // Shipping fixed version 2.0.1 immediately recovers via headless worker.
+                // A paused channel still targets the failed bundle: the headless worker keeps the record.
+                offeredVersion.set("kind:channel_paused");
+                assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
+                assertNotNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+                // The UI records a newer failure while the headless request waits: the slow up_to_date keeps it.
+                offeredVersion.set("kind:no_new_version_available");
+                final long generationBefore = launchUpdater.failedActivationGeneration();
+                duringRequest.set(() ->
+                    launchUpdater.markFailedActivation(
+                        new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum")
+                    )
+                );
+                assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
+                assertEquals(generationBefore + 1, launchUpdater.failedActivationGeneration());
+                assertNotNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+                // HTTP 429 tagged up_to_date is still a failed check: keep the record.
+                offeredVersion.set("429:too_many_requests");
+                assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
+                assertNotNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+                final Field blockedUntil = CapgoUpdater.class.getDeclaredField("rateLimitBlockedUntilMs");
+                blockedUntil.setAccessible(true);
+                blockedUntil.setLong(null, 0L);
+
+                // Capgo answers an up-to-date device with kind up_to_date and no version: the headless worker clears it.
+                offeredVersion.set("kind:no_new_version_available");
+                assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
+                assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
                 offeredVersion.set("2.0.1");
                 final String recoveryStatus = HeadlessUpdateWorker.run(appContext, quietLogger);
                 assertEquals("installed", recoveryStatus);

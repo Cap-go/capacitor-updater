@@ -8121,6 +8121,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
                 return;
             }
+            final String failedActivationSnapshot = this.implementation.failedActivationSnapshot();
             this.implementation.getLatest(this.updateUrl, null, (res) -> {
                 if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
                     return;
@@ -8141,6 +8142,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         logger.info("Update check blocked with error: " + error);
                     } else {
                         logger.info("No new version available");
+                        if ("up_to_date".equals(kind)) {
+                            this.implementation.clearFailedActivationOnUpToDate(error, failedActivationSnapshot, statusCode);
+                        }
                     }
                 } else if (jsRes.has("version")) {
                     String newVersion = jsRes.getString("version");
@@ -10305,6 +10309,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             logger.info("Check for update via: " + CapacitorUpdaterPlugin.this.updateUrl);
             try {
+                final String failedActivationSnapshot = CapacitorUpdaterPlugin.this.implementation.failedActivationSnapshot();
                 CapacitorUpdaterPlugin.this.implementation.getLatest(CapacitorUpdaterPlugin.this.updateUrl, null, (res) -> {
                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                         return;
@@ -10344,6 +10349,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                         if ("up_to_date".equals(kind)) {
                             logger.info("No new version available");
+                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivationOnUpToDate(
+                                error,
+                                failedActivationSnapshot,
+                                statusCode
+                            );
                         } else if ("blocked".equals(kind)) {
                             logger.info("Update check blocked with error: " + error);
                         } else {
