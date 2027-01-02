@@ -788,6 +788,30 @@ describe('src/history.ts', () => {
     });
   }
 
+  it('arms physical tracking when the iOS authorization retry finds saved history', async () => {
+    const stored = { stack: ['/start', '/saved'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/saved', readyState: 'loading', stored });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    await loadHistoryFresh();
+    getCallback()!({ enabled: true });
+    env.history.pushState({}, '', '/next');
+
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+    expect(env.browserStack).toEqual(['/start', '/saved', '/next']);
+    expect(env.browserStack[env.browserIndex]).toBe('/next');
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/saved', '/next'],
+      index: 2,
+    });
+  });
+
   it('seeds stored history when sessionStorage is empty', async () => {
     const env = installMockBrowser({
       initialPath: '/start?tab=1#hero',

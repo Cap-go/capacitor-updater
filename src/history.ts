@@ -1709,6 +1709,25 @@ if (isBrowser) {
       }
     };
 
+    // Saved history will be replayed: track startup metadata and the physical origin so the replay
+    // can rewind any navigation made before restoration instead of duplicating browser entries.
+    const armSavedHistoryTracking = (saved: StoredHistory, initial: string | null | undefined) => {
+      initStartupMetadata(saved.stack.length, saved.index, history.state);
+      const initialStateSnapshot = startupStates[saved.index]?.state;
+      trackPhysicalUntilRestore = true;
+      physicalNavStartIndex = getNavigationEntryIndex(win);
+      physicalOriginUrl = initial || null;
+      physicalOriginState = initialStateSnapshot;
+      physicalOriginStateFingerprint = UNCOMPUTED_FINGERPRINT;
+      physicalStack = [initial ?? ''];
+      physicalStates = [initialStateSnapshot];
+      physicalStateFingerprints = [UNCOMPUTED_FINGERPRINT];
+      physicalEntryIds = [logicalEntryIds[saved.index] ?? 0];
+      physicalIndex = 0;
+      physicalBaseOffset = 0;
+      physicalOffsetAmbiguous = false;
+    };
+
     const applyKeepUrlPathFlag = (nextEnabled: boolean) => {
       const wasPending = pendingNativeFlag;
       const hadSaved = pendingHadSavedHistory;
@@ -1730,7 +1749,12 @@ if (isBrowser) {
             clearPhysicalTracking();
             // A failed startup read cannot authorize replacing a saved stack. Only commit
             // the URL buffer if storage was empty or a retry now confirms it is empty.
-            if (bufferedHistory.stack.length > 0 && (hadSaved === false || readStored()?.stack.length === 0)) {
+            const retried = hadSaved === null ? readStored() : null;
+            if (retried && retried.stack.length > 0 && !touched) {
+              // The retry found saved history before any startup navigation: replay it like a
+              // successful initial read, with physical tracking for navigation before restore.
+              armSavedHistoryTracking(clampHistoryIndex(retried), currentRelativeUrl());
+            } else if (bufferedHistory.stack.length > 0 && (hadSaved === false || retried?.stack.length === 0)) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
               hasRestored = true;
             } else if (touched) {
@@ -1878,20 +1902,7 @@ if (isBrowser) {
       }
       pendingTouched = false;
       if (existing && existing.stack.length > 0) {
-        initStartupMetadata(pendingHistory.stack.length, pendingHistory.index, history.state);
-        const initialStateSnapshot = startupStates[pendingHistory.index]?.state;
-        trackPhysicalUntilRestore = true;
-        physicalNavStartIndex = getNavigationEntryIndex(win);
-        physicalOriginUrl = initial || null;
-        physicalOriginState = initialStateSnapshot;
-        physicalOriginStateFingerprint = UNCOMPUTED_FINGERPRINT;
-        physicalStack = [initial ?? ''];
-        physicalStates = [initialStateSnapshot];
-        physicalStateFingerprints = [UNCOMPUTED_FINGERPRINT];
-        physicalEntryIds = [logicalEntryIds[pendingHistory.index] ?? 0];
-        physicalIndex = 0;
-        physicalBaseOffset = 0;
-        physicalOffsetAmbiguous = false;
+        armSavedHistoryTracking(pendingHistory, initial);
       }
       patchHistory();
     } else {
