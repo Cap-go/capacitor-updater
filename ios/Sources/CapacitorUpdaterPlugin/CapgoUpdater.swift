@@ -6,6 +6,7 @@
 
 import Foundation
 import Darwin
+import CommonCrypto
 import Compression
 import UIKit
 
@@ -52,6 +53,8 @@ import UIKit
     /// 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
     /// capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
     static let manifestMaxConcurrentFiles = 32
+    /// Raised cap once the host answers over HTTP/2 or HTTP/3; see ManifestConcurrencyPolicy for why it stops at 64.
+    static let manifestMultiplexedConcurrentFiles = 64
     /// Cap concurrent CPU/RAM-heavy AES/Brotli decoding while keeping HTTP downloads concurrent.
     static let manifestMaxConcurrentDecodes = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount))
     private let manifestDecodeSemaphore = DispatchSemaphore(value: CapgoUpdater.manifestMaxConcurrentDecodes)
@@ -80,6 +83,10 @@ import UIKit
     internal var currentBundleAfterHashHookForTesting: (() -> Void)?
     static let manifestInlineMaxBytes = 512 * 1024
     static let streamBlockBytes = 256 * 1024
+    /// Largest buffer one manifest transfer holds: the inline body, or a hashing writer's two blocks.
+    static let manifestTransferBufferBytes = max(manifestInlineMaxBytes, 2 * streamBlockBytes)
+    /// Block size of the writer a transfer uses when the memory budget is spent.
+    static let manifestLeanBlockBytes = 16 * 1024
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deleteLock = NSLock()
     private let bundleInfoCache = BundleInfoCache()
@@ -188,6 +195,8 @@ import UIKit
     private var statsRetryAt: TimeInterval = 0
     /// Monotonic clock for the retry backoff, so wall clock changes cannot stretch it. Replaced in unit tests only.
     internal var statsBackoffClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Runs between the pending stats restore read and its second stamp. Unit tests only.
+    internal var afterPendingStatsReadForTests: (() -> Void)?
     // Replaced in unit tests only.
     internal var manifestRetryClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     internal var manifestRetryPause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
@@ -200,6 +209,60 @@ import UIKit
     internal var pendingStatsDirectoryOverride: URL?
     /// When set, ZIP extraction stages under this directory instead of `libraryDir` (unit tests only).
     internal var unzipStagingRootOverride: URL?
+    // Guarded by statsPersistLock.
+    private var pendingStatsDiskState: PendingStatsDiskState = .unknown
+    private let statsJSONEncoder = JSONEncoder()
+
+    private struct PendingStatsFileStamp: Equatable {
+        let directory: URL
+        let path: String
+        let writeGeneration: UInt64
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private enum PendingStatsDiskState {
+        case unknown
+        // content holds the bytes behind the stamp. Metadata alone misses in-place edits that keep size and mtime.
+        case cleanEmpty(stamp: PendingStatsFileStamp?, content: Data?)
+        case cleanNonEmpty(PendingStatsFileStamp, content: Data)
+    }
+
+    /// Caller must hold pendingStatsFileWriteLock.
+    private static func pendingStatsFileContentMatches(path: String, expected: Data?) -> Bool {
+        guard let expected else { return false }
+        return (try? Data(contentsOf: URL(fileURLWithPath: path))) == expected
+    }
+
+    // Leaf lock shared across all CapgoUpdater instances in the process to serialize
+    // pending-stats file replacement, generation updates, and stamp reads.
+    // Lock order: statsPersistLock -> pendingStatsFileWriteLock (never acquire instance locks inside).
+    private static let pendingStatsFileWriteLock = NSLock()
+    private static var pendingStatsWriteGeneration: UInt64 = 0
+
+    private static func readPendingStatsFileStamp(
+        directory: URL,
+        path: String,
+        writeGeneration: UInt64
+    ) -> PendingStatsFileStamp? {
+        var fileStat = stat()
+        guard stat(path, &fileStat) == 0 else {
+            return nil
+        }
+        return PendingStatsFileStamp(
+            directory: directory,
+            path: path,
+            writeGeneration: writeGeneration,
+            device: fileStat.st_dev,
+            inode: fileStat.st_ino,
+            size: fileStat.st_size,
+            mtimeSec: fileStat.st_mtimespec.tv_sec,
+            mtimeNsec: fileStat.st_mtimespec.tv_nsec
+        )
+    }
 
     private struct QueuedStatsEvent {
         let event: StatsEvent
@@ -503,11 +566,13 @@ import UIKit
 
     /// Tracks active URLSessionTasks for a manifest download so sibling tasks are cancelled on error.
     final class ActiveDownloadTaskTracker {
+        let runID = UUID().uuidString
         private let lock = NSLock()
         private var tasks: [ObjectIdentifier: URLSessionTask] = [:]
         private var cancelled = false
 
         func register(_ task: URLSessionTask) {
+            task.taskDescription = runID
             lock.lock()
             let alreadyCancelled = cancelled
             if !alreadyCancelled {
@@ -569,7 +634,7 @@ import UIKit
         return seenTargets.insert(targetFile.standardizedFileURL.path.lowercased()).inserted
     }
 
-    private struct ManifestDownloadTask {
+    struct ManifestDownloadTask {
         let fileName: String
         let downloadUrl: String
         let finalFileHash: String
@@ -581,6 +646,84 @@ import UIKit
         let builtinFilePath: URL
         let cacheFilePath: URL?
         let legacyCacheFilePath: URL?
+    }
+
+    /// Content-addressed singleflight key for coalescing duplicate manifest entries within a run.
+    /// Coalescing requires an exact 64-hex SHA-256 hash, byte-exact UTF-8 download URL and session key,
+    /// signed ciphertext hash (when encrypted), and Brotli mode.
+    struct ManifestSingleflightKey: Hashable {
+        let normalizedHash: String
+        let downloadUrlUTF8: Data
+        let sessionKeyUTF8: Data
+        let ciphertextHash: String
+        let isBrotli: Bool
+
+        static func make(
+            task: ManifestDownloadTask,
+            sessionKey: String,
+            isEncrypted: Bool
+        ) -> ManifestSingleflightKey? {
+            if isEncrypted && !CryptoCipher.isValidSessionKey(sessionKey) {
+                return nil
+            }
+            return make(
+                expectedHash: task.finalFileHash,
+                downloadUrl: task.downloadUrl,
+                sessionKey: sessionKey,
+                ciphertextHash: task.ciphertextHash,
+                isBrotli: task.isBrotli
+            )
+        }
+
+        static func make(
+            expectedHash: String,
+            downloadUrl: String,
+            sessionKey: String,
+            ciphertextHash: String?,
+            isBrotli: Bool
+        ) -> ManifestSingleflightKey? {
+            guard expectedHash.count == 64, CapgoUpdater.isSafeCacheHash(expectedHash) else {
+                return nil
+            }
+            guard !downloadUrl.isEmpty else {
+                return nil
+            }
+            return ManifestSingleflightKey(
+                normalizedHash: expectedHash.lowercased(),
+                downloadUrlUTF8: Data(downloadUrl.utf8),
+                sessionKeyUTF8: Data(sessionKey.utf8),
+                ciphertextHash: ciphertextHash?.lowercased() ?? "",
+                isBrotli: isBrotli
+            )
+        }
+    }
+
+    static func groupManifestTasks(
+        _ tasks: [ManifestDownloadTask],
+        sessionKey: String,
+        isEncrypted: Bool
+    ) -> [[ManifestDownloadTask]] {
+        var groups: [[ManifestDownloadTask]] = []
+        groups.reserveCapacity(tasks.count)
+        var groupIndexByKey: [ManifestSingleflightKey: Int] = [:]
+        groupIndexByKey.reserveCapacity(tasks.count)
+        for task in tasks {
+            guard let key = ManifestSingleflightKey.make(
+                task: task,
+                sessionKey: sessionKey,
+                isEncrypted: isEncrypted
+            ) else {
+                groups.append([task])
+                continue
+            }
+            if let existingIndex = groupIndexByKey[key] {
+                groups[existingIndex].append(task)
+            } else {
+                groupIndexByKey[key] = groups.count
+                groups.append([task])
+            }
+        }
+        return groups
     }
 
     private func isTimedOutError(_ error: Error?) -> Bool {
@@ -655,8 +798,10 @@ import UIKit
                 return
             }
             let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+            let negotiated = Self.networkProtocol(of: metrics)
+            self?.manifestConcurrency.observe(protocolName: negotiated, runID: task.taskDescription)
             self?.logger?.debug(
-                "Download protocol \(Self.networkProtocol(of: metrics) ?? "unknown") (HTTP \(status)) \(url.host ?? "")\(url.path)"
+                "Download protocol \(negotiated ?? "unknown") (HTTP \(status)) \(url.host ?? "")\(url.path)"
             )
         }
         let session = URLSession(configuration: configuration, delegate: redirectPolicy, delegateQueue: nil)
@@ -666,7 +811,7 @@ import UIKit
 
     /// Owned separately from `CapgoUpdater` because URLSession retains its delegate strongly.
     private let redirectPolicy = RedirectPolicyDelegate()
-    /// Task delegate set only on https download tasks, to log the negotiated protocol (see `DownloadMetricsDelegate`).
+    /// Collect protocol metrics for all manifest tasks and for HTTPS bundles.
     private let downloadMetricsDelegate = DownloadMetricsDelegate()
 
     /// Follow redirects from HTTPS to plain HTTP. Off by default so a redirect can never downgrade updater traffic.
@@ -786,7 +931,7 @@ import UIKit
     /// through a low-QoS queue first is a priority inversion: a semaphore does not donate the blocked caller's
     /// priority, so under CPU pressure the hop could be starved for seconds after the bytes arrived and trip
     /// the request timeout even though the server already answered.
-    private final class BlockingResult<Value> {
+    final class BlockingResult<Value> {
         private let lock = NSLock()
         private let semaphore = DispatchSemaphore(value: 0)
         private var stored: Value?
@@ -914,6 +1059,11 @@ import UIKit
             logger.error("\(label) timed out after \(Int(request.timeoutInterval))s")
         }
         return RequestResult(data: responseData, response: httpResponse, error: requestError, timedOut: timedOut)
+    }
+
+    static func shouldCollectDownloadMetrics(for url: URL?, manifest: Bool) -> Bool {
+        // A plain HTTP manifest response must also be able to return the shared queue to its base width.
+        manifest || isHTTPS(url)
     }
 
     static func isHTTPS(_ url: URL?) -> Bool {
@@ -1071,7 +1221,7 @@ import UIKit
 
     final class StreamingTransferPlan {
         let directFileURL: URL
-        let inlineMaxBytes: Int
+        private(set) var inlineMaxBytes: Int
         let hashWireBytes: Bool
         var inlineData: Data?
         var wroteDirectFile = false
@@ -1086,15 +1236,40 @@ import UIKit
         var resumedFile = false
         /// True when a `206` did not continue the bytes on disk. Nothing was written.
         var resumeRejected = false
+        /// Manifest files only: a body reserves its buffer here before holding it in memory.
+        var memoryBudget: ManifestMemoryBudget?
+        private let reservationLock = NSLock()
+        private var reservedBytes = 0
 
         init(directFileURL: URL, inlineMaxBytes: Int, hashWireBytes: Bool) {
             self.directFileURL = directFileURL
             self.inlineMaxBytes = inlineMaxBytes
             self.hashWireBytes = hashWireBytes
         }
+
+        /// True when no budget applies or `bytes` were reserved; the caller then may hold that much in memory.
+        func reserveMemory(_ bytes: Int) -> Bool {
+            guard let budget = memoryBudget else { return true }
+            guard budget.tryReserve(bytes) else { return false }
+            reservationLock.lock()
+            reservedBytes += bytes
+            // URLSession can deliver more decoded bytes than Content-Length. Spill before exceeding the reservation.
+            inlineMaxBytes = min(inlineMaxBytes, reservedBytes)
+            reservationLock.unlock()
+            return true
+        }
+
+        /// Called once the transfer and every use of its in-memory body are over.
+        func releaseMemory() {
+            reservationLock.lock()
+            let held = reservedBytes
+            reservedBytes = 0
+            reservationLock.unlock()
+            memoryBudget?.release(held)
+        }
     }
 
-    private final class StreamingDataTransferDelegate: NSObject, URLSessionDataDelegate {
+    final class StreamingDataTransferDelegate: NSObject, URLSessionDataDelegate {
         private let plan: StreamingTransferPlan
         private let outcome: BlockingResult<DownloadRequestResult>
         private let onActivity: () -> Void
@@ -1111,6 +1286,8 @@ import UIKit
         private var receivedBytes: Int64 = 0
         private var failedIO: Error?
         private var ignoreBody = false
+        /// Lean blocks when the memory budget did not cover a full writer for this body.
+        private var writerBlockBytes = CapgoUpdater.streamBlockBytes
 
         init(
             plan: StreamingTransferPlan,
@@ -1144,6 +1321,20 @@ import UIKit
             cleanupLock.unlock()
         }
 
+        private func prepareBodyBuffer(status: Int, expected: Int64, response: HTTPURLResponse?) -> Bool {
+            let canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
+            guard plan.memoryBudget != nil else { return canInline }
+            let fullBuffer = CapgoUpdater.manifestTransferBufferBytes
+            let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
+            let cost = canInline && expected >= 0 && encoding == "identity" ? max(1, Int(expected)) : fullBuffer
+            let reserved = plan.reserveMemory(cost)
+            // An unreserved body or an overflow beyond the declared length spills through small blocks.
+            if !reserved || cost < fullBuffer {
+                writerBlockBytes = CapgoUpdater.manifestLeanBlockBytes
+            }
+            return reserved && canInline
+        }
+
         func urlSession(
             _: URLSession,
             dataTask _: URLSessionDataTask,
@@ -1171,8 +1362,7 @@ import UIKit
                 disposition = .cancel
             } else {
                 let expected = http?.expectedContentLength ?? -1
-                let canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
-                if canInline {
+                if prepareBodyBuffer(status: status, expected: expected, response: http) {
                     if expected > 0 {
                         memoryBuffer.reserveCapacity(Int(expected))
                     }
@@ -1189,7 +1379,8 @@ import UIKit
                         blockWriter = try StreamBlockWriter(
                             path: plan.directFileURL,
                             append: append,
-                            hash: plan.hashWireBytes && !append && status == 200
+                            hash: plan.hashWireBytes && !append && status == 200,
+                            blockSize: writerBlockBytes
                         )
                         plan.startedWritingFile = true
                         plan.resumedFile = append
@@ -1232,7 +1423,8 @@ import UIKit
                     let writer = try StreamBlockWriter(
                         path: plan.directFileURL,
                         append: false,
-                        hash: plan.hashWireBytes
+                        hash: plan.hashWireBytes,
+                        blockSize: writerBlockBytes
                     )
                     plan.startedWritingFile = true
                     if !memoryBuffer.isEmpty {
@@ -1488,15 +1680,13 @@ import UIKit
                 try? FileManager.default.removeItem(at: movedFileURL)
             }
         }
-        // Plain http keeps exactly the previous path: no HTTP/3 hint and no metrics delegate.
-        let secureDownload = Self.isHTTPS(request.url)
-        let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
+        let request = Self.preferHTTP3(request, enabled: self.http3Enabled)
+        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         let downloadTask = resumeData.map { self.urlSession.downloadTask(withResumeData: $0, completionHandler: completion) }
             ?? self.urlSession.downloadTask(with: request, completionHandler: completion)
-        if secureDownload {
+        if Self.shouldCollectDownloadMetrics(for: request.url, manifest: taskTracker != nil) {
             downloadTask.delegate = self.downloadMetricsDelegate
         }
-        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         taskTracker?.register(downloadTask)
         defer {
             taskTracker?.unregister(downloadTask)
@@ -1948,10 +2138,10 @@ import UIKit
         manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval = missingFilesCountLimit
     ) -> (missing: Int, bytes: Int64, copied: Set<String>) {
         let deadline = ProcessInfo.processInfo.systemUptime + limit
+        let checkContext = makeMissingFilesCheckContext(manifestCount: manifest.count)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.missingFilesHashBufferBytes, alignment: 64)
+        defer { buffer.deallocate() }
         let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
-        let standardizedBuiltinBasePath = Self.standardizedBasePath(self.builtinFolderURL())
-        let cacheSnapshot = ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifest.count)
-        let currentBundleResolver = currentBundleRoot().flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
         var missing = 0
         var copiedBytes: Int64 = 0
         var copied: Set<String> = []
@@ -1961,9 +2151,8 @@ import UIKit
                       isManifestEntryAvailableLocally(
                         entry: entry,
                         fileHash: resolvedHashes[index],
-                        standardizedBuiltinBasePath: standardizedBuiltinBasePath,
-                        cacheSnapshot: cacheSnapshot,
-                        currentBundleResolver: currentBundleResolver,
+                        context: checkContext,
+                        hashBuffer: buffer,
                         onBuiltinMatch: {
                             copiedBytes += Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                             if let fileName = entry.file_name { copied.insert(fileName) }
@@ -2803,10 +2992,11 @@ import UIKit
         let outcome = BlockingResult<DownloadRequestResult>()
         let resumedBytes = Self.rangeRequestStartBytes(request)
         let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
-        let secureDownload = Self.isHTTPS(request.url)
-        let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
+        let request = Self.preferHTTP3(request, enabled: self.http3Enabled)
+        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         let dataTask = self.urlSession.dataTask(with: request)
-        let metricsHandler = secureDownload ? self.downloadMetricsDelegate.onMetrics : nil
+        let collectMetrics = Self.shouldCollectDownloadMetrics(for: request.url, manifest: taskTracker != nil)
+        let metricsHandler = collectMetrics ? self.downloadMetricsDelegate.onMetrics : nil
         let delegate = StreamingDataTransferDelegate(
             plan: plan,
             outcome: outcome,
@@ -2816,7 +3006,6 @@ import UIKit
             onMetrics: metricsHandler
         )
         dataTask.delegate = delegate
-        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         taskTracker?.register(dataTask)
         defer {
             taskTracker?.unregister(dataTask)
@@ -3891,7 +4080,14 @@ import UIKit
         builtinFileMatches(builtinFilePath, expectedHash: expectedHash, hashes: nil)
     }
 
-    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]?) -> Bool {
+    /// `hashBuffer` (`missingFilesHashBufferBytes` long, caller-owned) switches the fallback hash to the
+    /// allocation-free POSIX path. Builtin assets live in the signed app bundle, so symlinks there are followed.
+    private func builtinFileMatches(
+        _ builtinFilePath: URL,
+        expectedHash: String,
+        hashes: [String: BuiltinHashEntry]?,
+        hashBuffer: UnsafeMutableRawPointer? = nil
+    ) -> Bool {
         let basePrefix = normalizedBuiltinBasePrefix()
         let filePath = Self.standardizedPathFast(builtinFilePath)
         if filePath.utf8.starts(with: basePrefix.utf8) {
@@ -3905,6 +4101,15 @@ import UIKit
             ) {
                 return verdict
             }
+        }
+        if let hashBuffer {
+            return Self.verifyRegularFileChecksum(
+                file: builtinFilePath,
+                expectedHash: expectedHash,
+                buffer: hashBuffer,
+                bufferSize: Self.missingFilesHashBufferBytes,
+                followSymlinks: true
+            )
         }
         return FileManager.default.fileExists(atPath: builtinFilePath.path) &&
             verifyChecksum(file: builtinFilePath, expectedHash: expectedHash)
@@ -4708,12 +4913,215 @@ import UIKit
         return installed
     }
 
+    static let missingFilesParallelThreshold = 64
+    private static let missingFilesMaxWorkers = 4
+    private static let missingFilesHashBufferBytes = 64 * 1024
+
+    static func missingFilesWorkerCount() -> Int {
+        return max(1, min(missingFilesMaxWorkers, ProcessInfo.processInfo.activeProcessorCount))
+    }
+
+    @inline(__always)
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x61...0x66: return byte - 0x61 + 10
+        case 0x41...0x46: return byte - 0x41 + 10
+        default: return nil
+        }
+    }
+
+    private static func digestMatchesExpectedHex(_ digest: [UInt8], expectedHash: String) -> Bool {
+        let utf8 = expectedHash.utf8
+        guard utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        var iterator = utf8.makeIterator()
+        for byte in digest {
+            guard let hiChar = iterator.next(),
+                  let loChar = iterator.next(),
+                  let highNibble = hexNibble(hiChar),
+                  let lowNibble = hexNibble(loChar),
+                  ((highNibble << 4) | lowNibble) == byte else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Streams a regular file into a caller-owned scratch buffer using POSIX `O_NOFOLLOW` + `fstat`
+    /// and CommonCrypto SHA-256, avoiding per-file `FileHandle`/`Data` churn while deterministically
+    /// closing the file descriptor.
+    /// Pass `followSymlinks: true` only for trusted read-only sources such as the signed app bundle,
+    /// where builtin symlinks are valid reuse sources.
+    static func verifyRegularFileChecksum(
+        file: URL,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int,
+        followSymlinks: Bool = false
+    ) -> Bool {
+        guard expectedHash.utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followSymlinks ? 0 : O_NOFOLLOW)
+        let fileDescriptor = Darwin.open(file.path, flags)
+        return verifyOpenRegularFileChecksum(
+            fileDescriptor: fileDescriptor,
+            expectedHash: expectedHash,
+            buffer: buffer,
+            bufferSize: bufferSize
+        )
+    }
+
+    /// Opens a normalized relative path anchored at `directoryFd` with `O_NOFOLLOW_ANY` so any file
+    /// or intermediate directory symlink inside the bundle is rejected atomically while hard-linked
+    /// regular files (such as delta-cache links) remain valid under concurrent lookups.
+    static func verifyRegularFileChecksum(
+        relativePath: String,
+        inDirectoryFd directoryFd: Int32,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int
+    ) -> Bool {
+        guard directoryFd >= 0, expectedHash.utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        let fileDescriptor = Darwin.openat(
+            directoryFd,
+            relativePath,
+            O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC
+        )
+        return verifyOpenRegularFileChecksum(
+            fileDescriptor: fileDescriptor,
+            expectedHash: expectedHash,
+            buffer: buffer,
+            bufferSize: bufferSize
+        )
+    }
+
+    private static func verifyOpenRegularFileChecksum(
+        fileDescriptor: Int32,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int
+    ) -> Bool {
+        guard fileDescriptor >= 0 else {
+            return false
+        }
+        defer { _ = Darwin.close(fileDescriptor) }
+
+        var info = Darwin.stat()
+        guard Darwin.fstat(fileDescriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+
+        var ctx = CC_SHA256_CTX()
+        CC_SHA256_Init(&ctx)
+        while true {
+            let bytesRead = Darwin.read(fileDescriptor, buffer, bufferSize)
+            if bytesRead > 0 {
+                CC_SHA256_Update(&ctx, buffer, CC_LONG(bytesRead))
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256_Final(&digest, &ctx)
+        return digestMatchesExpectedHex(digest, expectedHash: expectedHash)
+    }
+
+    /// Lexically normalized manifest path (`.br` stripped) or nil; same rules as `normalizeManifestRelativePath`.
+    static func normalizedRelativeManifestPath(_ fileName: String) -> String? {
+        try? normalizeManifestRelativePath(fileName)
+    }
+
+    private static func openDirectoryDescriptor(_ url: URL?) -> Int32 {
+        guard let url else {
+            return -1
+        }
+        return Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    }
+
+    /// Read-only lookup state shared by the missing-files workers. `ManifestCacheSnapshot` is immutable after
+    /// init, `CurrentBundleFileResolver` locks its parent cache and the builtin hash table is a value copy, so one
+    /// context can be read from every worker concurrently. Hash buffers are per worker, never shared.
+    private final class MissingFilesCheckContext {
+        let standardizedBuiltinBasePath: String
+        let builtinHashes: [String: BuiltinHashEntry]
+        let cacheSnapshot: ManifestCacheSnapshot
+        let currentBundleResolver: CurrentBundleFileResolver?
+        /// Installed bundle root, opened once so each hash is an `openat(..., O_NOFOLLOW_ANY)` below it.
+        let currentBundleDirFd: Int32
+
+        init(
+            standardizedBuiltinBasePath: String,
+            builtinHashes: [String: BuiltinHashEntry],
+            cacheSnapshot: ManifestCacheSnapshot,
+            currentBundleResolver: CurrentBundleFileResolver?,
+            currentBundleDirFd: Int32
+        ) {
+            self.standardizedBuiltinBasePath = standardizedBuiltinBasePath
+            self.builtinHashes = builtinHashes
+            self.cacheSnapshot = cacheSnapshot
+            self.currentBundleResolver = currentBundleResolver
+            self.currentBundleDirFd = currentBundleDirFd
+        }
+
+        deinit {
+            if currentBundleDirFd >= 0 {
+                _ = Darwin.close(currentBundleDirFd)
+            }
+        }
+    }
+
+    private final class MissingFilesBatchCursor {
+        private let lock = NSLock()
+        private var nextIndex = 0
+        private let count: Int
+        private let batchSize: Int
+
+        init(count: Int, batchSize: Int) {
+            self.count = count
+            self.batchSize = max(1, batchSize)
+        }
+
+        deinit {}
+
+        func claimBatch() -> Range<Int>? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard nextIndex < count else {
+                return nil
+            }
+            let start = nextIndex
+            let end = min(start + batchSize, count)
+            nextIndex = end
+            return start..<end
+        }
+    }
+
+    private func makeMissingFilesCheckContext(manifestCount: Int) -> MissingFilesCheckContext {
+        let currentBundle = currentBundleRoot()
+        let resolver = currentBundle.flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
+        return MissingFilesCheckContext(
+            standardizedBuiltinBasePath: Self.standardizedBasePath(self.builtinFolderURL()),
+            builtinHashes: self.builtinHashes(),
+            cacheSnapshot: ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifestCount),
+            currentBundleResolver: resolver,
+            currentBundleDirFd: resolver == nil ? -1 : Self.openDirectoryDescriptor(currentBundle)
+        )
+    }
+
     private func isManifestEntryAvailableLocally(
         entry: ManifestEntry,
         fileHash: String?,
-        standardizedBuiltinBasePath: String,
-        cacheSnapshot: ManifestCacheSnapshot,
-        currentBundleResolver: CurrentBundleFileResolver?,
+        context: MissingFilesCheckContext,
+        hashBuffer: UnsafeMutableRawPointer,
         onBuiltinMatch: ((URL) -> Void)? = nil
     ) -> Bool {
         guard let fileName = entry.file_name,
@@ -4732,26 +5140,42 @@ import UIKit
             // Cache files are named `{hash}_{filename}` and were checksum-verified
             // when written. Re-hashing every hit re-reads the whole bundle and
             // OOMs/janks low-RAM devices during getMissing / delta apply.
-            if cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: cacheBaseName) {
+            if context.cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: cacheBaseName) {
                 return true
             }
 
-            if isBrotli, cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: fileNameWithoutPath) {
+            if isBrotli, context.cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: fileNameWithoutPath) {
                 return true
             }
         }
 
-        let builtinFilePath = URL(fileURLWithPath: standardizedBuiltinBasePath + normalizedRelative, isDirectory: false)
-        if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
+        let builtinFilePath = URL(
+            fileURLWithPath: context.standardizedBuiltinBasePath + normalizedRelative,
+            isDirectory: false
+        )
+        if builtinFileMatches(
+            builtinFilePath,
+            expectedHash: fileHash,
+            hashes: context.builtinHashes,
+            hashBuffer: hashBuffer
+        ) {
             onBuiltinMatch?(builtinFilePath)
             return true
         }
 
         // Same last local source as the download itself, so the reported size matches what is transferred.
-        guard let bundleFile = currentBundleResolver?.resolveNormalized(relativePath: normalizedRelative) else {
+        // The resolver keeps the realpath containment checks; the hash then opens the file below the bundle root
+        // with O_NOFOLLOW_ANY (like the reuse path's lstat walk, no symlink component at all) and fstat S_IFREG.
+        guard context.currentBundleResolver?.resolveNormalized(relativePath: normalizedRelative) != nil else {
             return false
         }
-        return verifyChecksum(file: bundleFile, expectedHash: fileHash)
+        return Self.verifyRegularFileChecksum(
+            relativePath: normalizedRelative,
+            inDirectoryFd: context.currentBundleDirFd,
+            expectedHash: fileHash,
+            buffer: hashBuffer,
+            bufferSize: Self.missingFilesHashBufferBytes
+        )
     }
 
     /// SHA-256 hash-named cache files were verified when written. Existence is
@@ -4788,22 +5212,54 @@ import UIKit
     }
 
     public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
+        let count = manifest.count
+        guard count > 0 else {
+            return []
+        }
+
+        // Decrypt every checksum up front (batched) so the parallel workers only do local lookups.
         let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
-        let standardizedBuiltinBasePath = Self.standardizedBasePath(self.builtinFolderURL())
-        let cacheSnapshot = ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifest.count)
-        let currentBundleResolver = currentBundleRoot().flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
-        var missing: [ManifestEntry] = []
-        for index in 0..<manifest.count {
-            let entry = manifest[index]
-            if !isManifestEntryAvailableLocally(
-                entry: entry,
-                fileHash: resolvedHashes[index],
-                standardizedBuiltinBasePath: standardizedBuiltinBasePath,
-                cacheSnapshot: cacheSnapshot,
-                currentBundleResolver: currentBundleResolver
-            ) {
-                missing.append(entry)
+        let checkContext = makeMissingFilesCheckContext(manifestCount: count)
+        let available = UnsafeMutableBufferPointer<Bool>.allocate(capacity: count)
+        available.initialize(repeating: false)
+        defer { available.deallocate() }
+
+        let workerCount = count >= Self.missingFilesParallelThreshold ? Self.missingFilesWorkerCount() : 1
+        if workerCount <= 1 {
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.missingFilesHashBufferBytes, alignment: 64)
+            defer { buffer.deallocate() }
+            for idx in 0..<count {
+                available[idx] = isManifestEntryAvailableLocally(
+                    entry: manifest[idx],
+                    fileHash: resolvedHashes[idx],
+                    context: checkContext,
+                    hashBuffer: buffer
+                )
             }
+        } else {
+            let batchSize = max(1, min(16, count / (workerCount * 4)))
+            let cursor = MissingFilesBatchCursor(count: count, batchSize: batchSize)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                // Each worker owns its scratch buffer; `available` slots are written by exactly one worker.
+                let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.missingFilesHashBufferBytes, alignment: 64)
+                defer { buffer.deallocate() }
+                while let range = cursor.claimBatch() {
+                    for idx in range {
+                        available[idx] = isManifestEntryAvailableLocally(
+                            entry: manifest[idx],
+                            fileHash: resolvedHashes[idx],
+                            context: checkContext,
+                            hashBuffer: buffer
+                        )
+                    }
+                }
+            }
+        }
+
+        var missing: [ManifestEntry] = []
+        missing.reserveCapacity(count)
+        for idx in 0..<count where !available[idx] {
+            missing.append(manifest[idx])
         }
         return missing
     }
@@ -5263,8 +5719,37 @@ import UIKit
             shouldStop: { [weak self] in hasError.value || (self?.isStatsStopped() ?? true) },
             launchWaiting: isLaunchWaitingForUpdate
         )
+        let taskGroups = Self.groupManifestTasks(
+            tasks,
+            sessionKey: sessionKey,
+            isEncrypted: decryptionSession.isEncrypted
+        )
 
-        for task in tasks {
+        let recordCompletedFile = { [weak self] in
+            guard let self = self else { return }
+            progressLock.lock()
+            completedFiles += 1
+            let percent = self.calcTotalPercent(percent: Int((Double(completedFiles) / Double(totalFiles)) * 100), min: 10, max: 70)
+            if percent > lastProgressPercent {
+                lastProgressPercent = percent
+                self.notifyDownload(id: id, percent: percent, bundle: bundleInfo)
+            }
+            progressLock.unlock()
+        }
+
+        let groupContext = ManifestGroupContext(
+            version: version,
+            bundleId: id,
+            currentBundle: currentBundle,
+            currentBundleRealPath: currentBundleRealPath,
+            decryptionSession: decryptionSession,
+            hasError: hasError,
+            retries: retries,
+            recordCompletedFile: recordCompletedFile,
+            admitDownload: { try admitDownload(builtinCopy: $0) }
+        )
+
+        for group in taskGroups {
             let operation = BlockOperation { [weak self] in
                 guard let self = self else { return }
                 guard !hasError.value else { return } // Skip if error already occurred
@@ -5274,49 +5759,13 @@ import UIKit
                     Thread.current.threadDictionary.removeObject(forKey: Self.manifestTaskTrackerKey)
                 }
 
+                var activeFileName = group[0].fileName
                 do {
-                    // Try cache
-                    if
-                        (task.cacheFilePath != nil &&
-                            self.tryCopyFromCache(from: task.cacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) ||
-                            (task.legacyCacheFilePath != nil &&
-                                self.tryCopyFromCache(from: task.legacyCacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) {
-                        self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
-                    }
-                    // Try builtin
-                    else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
-                        try admitDownload(builtinCopy: task.fileName)
-                        try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
-                        self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
-                    }
-                    // Try the installed bundle
-                    else if self.tryReuseCurrentBundleFile(
-                        bundleRoot: currentBundle,
-                        fileName: task.fileName,
-                        to: task.destFilePath,
-                        expectedHash: task.finalFileHash,
-                        bundleRealPath: currentBundleRealPath,
-                        cacheFilePath: task.cacheFilePath
-                    ) {
-                        self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(id)")
-                    }
-                    // Download
-                    else {
-                        try admitDownload()
-                        try self.downloadManifestFile(
-                            task, version: version, bundleId: id, decryptionSession: decryptionSession, retries: retries
-                        )
-                    }
-
-                    progressLock.lock()
-                    completedFiles += 1
-                    let percent = self.calcTotalPercent(percent: Int((Double(completedFiles) / Double(totalFiles)) * 100), min: 10, max: 70)
-                    if percent > lastProgressPercent {
-                        lastProgressPercent = percent
-                        self.notifyDownload(id: id, percent: percent, bundle: bundleInfo)
-                    }
-                    progressLock.unlock()
-
+                    try self.executeManifestTaskGroup(
+                        group,
+                        activeFileName: &activeFileName,
+                        context: groupContext
+                    )
                 } catch {
                     errorLock.lock()
                     failureStage = "process_file"
@@ -5326,21 +5775,22 @@ import UIKit
                         failedFiles += 1
                     }
                     let nsError = error as NSError
+                    let underlyingDomain = (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain
                     // A rejected resume wraps its checksum error: it discarded resumed bytes, which is not a fresh
                     // response failing verification, so it must not set the version integrity block.
-                    if nsError.domain != Self.manifestResumeErrorDomain && (nsError.domain == "ChecksumError" ||
-                                                                                (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain == "ChecksumError") {
+                    if nsError.domain != Self.manifestResumeErrorDomain
+                        && (nsError.domain == "ChecksumError" || underlyingDomain == "ChecksumError") {
                         hasChecksumError.value = true
                     }
                     if downloadError == nil {
                         downloadError = error
-                        firstFile = task.fileName
+                        firstFile = activeFileName
                     }
                     hasError.value = true
                     errorLock.unlock()
                     taskTracker.cancelAll()
-                    self.logger.error("Manifest file download failed: \(task.fileName)")
-                    self.logger.debug("Bundle: \(id), File: \(task.fileName), Error: \(error.localizedDescription)")
+                    self.logger.error("Manifest file download failed: \(activeFileName)")
+                    self.logger.debug("Bundle: \(id), File: \(activeFileName), Error: \(error.localizedDescription)")
                 }
             }
 
@@ -5348,7 +5798,9 @@ import UIKit
         }
 
         // Execute all operations concurrently and wait for completion
+        manifestConcurrency.beginRun(taskTracker.runID)
         manifestDownloadQueue.addOperations(operations, waitUntilFinished: true)
+        manifestConcurrency.endRun(taskTracker.runID)
 
         if hasError.value {
             let resolvedError = downloadError ?? NSError(
@@ -5403,6 +5855,135 @@ import UIKit
         self.notifyDownload(id: id, percent: 100, bundle: updatedBundle)
         logger.info("downloadManifest done \(id), \(completedFiles) files")
         return updatedBundle
+    }
+
+    private struct ManifestGroupContext {
+        let version: String
+        let bundleId: String
+        let currentBundle: URL?
+        let currentBundleRealPath: String?
+        let decryptionSession: CryptoCipher.DecryptionSession
+        let hasError: AtomicBool
+        let retries: ManifestRetries
+        let recordCompletedFile: () -> Void
+        /// Low-space admission before a builtin copy (file name) or a network download (nil).
+        let admitDownload: (String?) throws -> Void
+    }
+
+    private struct ManifestGroupSource {
+        let index: Int
+        let fromCache: Bool
+        let fromNetwork: Bool
+    }
+
+    private func tryCopyTaskFromCache(_ task: ManifestDownloadTask) -> Bool {
+        if let cachePath = task.cacheFilePath,
+           self.tryCopyFromCache(from: cachePath, to: task.destFilePath, expectedHash: task.finalFileHash) {
+            return true
+        }
+        if let legacyPath = task.legacyCacheFilePath,
+           self.tryCopyFromCache(from: legacyPath, to: task.destFilePath, expectedHash: task.finalFileHash) {
+            return true
+        }
+        return false
+    }
+
+    private func tryResolveManifestGroupLocally(
+        _ group: [ManifestDownloadTask],
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws -> ManifestGroupSource? {
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.tryCopyTaskFromCache(task) {
+                self.logger.debug("downloadManifest \(task.fileName) copy from cache \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: true, fromNetwork: false)
+            }
+        }
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
+                activeFileName = task.fileName
+                try context.admitDownload(task.fileName)
+                try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
+                self.logger.debug("downloadManifest \(task.fileName) using builtin file \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: false, fromNetwork: false)
+            }
+        }
+        for (index, task) in group.enumerated() where !context.hasError.value {
+            if self.tryReuseCurrentBundleFile(
+                bundleRoot: context.currentBundle,
+                fileName: task.fileName,
+                to: task.destFilePath,
+                expectedHash: task.finalFileHash,
+                bundleRealPath: context.currentBundleRealPath,
+                cacheFilePath: task.cacheFilePath
+            ) {
+                self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(context.bundleId)")
+                return ManifestGroupSource(index: index, fromCache: false, fromNetwork: false)
+            }
+        }
+        return nil
+    }
+
+    /// Materializes a singleflight group: resolves one verified source (cache, builtin, current bundle, or one network download)
+    /// and hardlinks/copies any coalesced followers from that verified file.
+    private func executeManifestTaskGroup(
+        _ group: [ManifestDownloadTask],
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws {
+        let source: ManifestGroupSource
+        if let local = try self.tryResolveManifestGroupLocally(group, activeFileName: &activeFileName, context: context) {
+            source = local
+        } else {
+            guard !context.hasError.value else { return }
+            let leader = group[0]
+            activeFileName = leader.fileName
+            try context.admitDownload(nil)
+            try self.downloadManifestFile(
+                leader,
+                version: context.version,
+                bundleId: context.bundleId,
+                decryptionSession: context.decryptionSession,
+                retries: context.retries
+            )
+            source = ManifestGroupSource(index: 0, fromCache: false, fromNetwork: true)
+        }
+
+        context.recordCompletedFile()
+        guard group.count > 1 else { return }
+
+        try self.materializeManifestFollowers(
+            group,
+            source: source,
+            activeFileName: &activeFileName,
+            context: context
+        )
+    }
+
+    private func materializeManifestFollowers(
+        _ group: [ManifestDownloadTask],
+        source: ManifestGroupSource,
+        activeFileName: inout String,
+        context: ManifestGroupContext
+    ) throws {
+        let sourceTask = group[source.index]
+        let populateFollowerCache = source.fromNetwork || source.fromCache
+        var populatedCaches = Set<String>()
+        if populateFollowerCache, let sourceCachePath = sourceTask.cacheFilePath?.path {
+            populatedCaches.insert(sourceCachePath)
+        }
+
+        for (index, follower) in group.enumerated() where index != source.index {
+            guard !context.hasError.value else { return }
+            activeFileName = follower.fileName
+            try self.linkOrCopyImmutableFile(from: sourceTask.destFilePath, to: follower.destFilePath)
+            if populateFollowerCache, let followerCache = follower.cacheFilePath, populatedCaches.insert(followerCache.path).inserted {
+                self.cacheManifestFileIfNeeded(from: follower.destFilePath, to: followerCache)
+            }
+            let mode = source.fromCache ? "copy from cache" : "deduplicated"
+            self.logger.debug("downloadManifest \(follower.fileName) \(mode) \(context.bundleId)")
+            context.recordCompletedFile()
+        }
     }
 
     /// Downloads a single manifest file synchronously
@@ -5525,6 +6106,10 @@ import UIKit
             : nil
         guard retries.remainingProbeTime() != 0 else { throw NSError(domain: ManifestRetries.networkOutageErrorDomain, code: 1) }
         Thread.current.threadDictionary[Self.manifestProbeKey] = retries
+        streamPlan?.memoryBudget = manifestMemoryBudget
+        defer {
+            streamPlan?.releaseMemory()
+        }
         if let streamPlan {
             Thread.current.threadDictionary[Self.streamingTransferPlanKey] = streamPlan
         }
@@ -8290,6 +8875,17 @@ import UIKit
         self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
     }
 
+    func hasListedBundleEntry(id: String) -> Bool {
+        let entry: URL
+        do {
+            entry = try self.getBundleDirectory(id: id)
+        } catch {
+            return false
+        }
+        var entryStat = stat()
+        return lstat(entry.path, &entryStat) == 0
+    }
+
     func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
@@ -8297,18 +8893,17 @@ import UIKit
         } catch {
             return false
         }
-        let indexPersist: URL = destPersist.appendingPathComponent("index.html")
-        let bundleIndo: BundleInfo = self.getBundleInfo(id: id)
-        if
-            destPersist.exist &&
-                destPersist.isDirectory &&
-                !indexPersist.isDirectory &&
-                indexPersist.exist &&
-                !bundleIndo.isDeleted() &&
-                !bundleIndo.isDeleting() {
-            return true
+        var destStat = stat()
+        guard lstat(destPersist.path, &destStat) == 0, (destStat.st_mode & S_IFMT) == S_IFDIR else {
+            return false
         }
-        return false
+        let indexPersist: URL = destPersist.appendingPathComponent("index.html")
+        var indexIsDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: indexPersist.path, isDirectory: &indexIsDir), !indexIsDir.boolValue else {
+            return false
+        }
+        let bundleIndo: BundleInfo = self.getBundleInfo(id: id)
+        return !bundleIndo.isDeleted() && !bundleIndo.isDeleting()
     }
 
     /// Activates a stored bundle only if it meets the native version floor. Builtin reset is always allowed.
@@ -8946,13 +9541,17 @@ import UIKit
 
     private let operationQueue = OperationQueue()
 
-    private let manifestDownloadQueue: OperationQueue = {
-        let queue = OperationQueue()
-        queue.name = "com.capgo.manifestDownload"
-        queue.qualityOfService = .userInitiated
-        queue.maxConcurrentOperationCount = CapgoUpdater.manifestMaxConcurrentFiles
-        return queue
-    }()
+    let manifestConcurrency = ManifestConcurrencyPolicy(
+        baseLimit: CapgoUpdater.manifestMaxConcurrentFiles,
+        rampLimit: CapgoUpdater.manifestMultiplexedConcurrentFiles
+    )
+    let manifestMemoryBudget = ManifestMemoryBudget(
+        capacity: CapgoUpdater.manifestMaxConcurrentFiles * CapgoUpdater.manifestTransferBufferBytes
+    )
+
+    private var manifestDownloadQueue: OperationQueue {
+        manifestConcurrency.queue
+    }
 
     func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
         sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: nil, onSent: nil)
@@ -9034,14 +9633,42 @@ import UIKit
     }
 
     func restorePendingStats() {
-        let fileURL = pendingStatsFileURL()
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let data = try? Data(contentsOf: fileURL),
+        statsPersistLock.lock()
+        let rootDir = pendingStatsRootDirectory()
+        let fileURL = rootDir.appendingPathComponent(pendingStatsFileName)
+        let filePath = fileURL.path
+        CapgoUpdater.pendingStatsFileWriteLock.lock()
+        let fileExists = FileManager.default.fileExists(atPath: filePath)
+        let writeGen = CapgoUpdater.pendingStatsWriteGeneration
+        // Keep the stamp only if the file did not change while it was read.
+        let stampBefore = fileExists
+            ? CapgoUpdater.readPendingStatsFileStamp(directory: rootDir, path: filePath, writeGeneration: writeGen)
+            : nil
+        let rawData = fileExists ? (try? Data(contentsOf: fileURL)) : nil
+        afterPendingStatsReadForTests?()
+        let stampAfter = rawData != nil
+            ? CapgoUpdater.readPendingStatsFileStamp(directory: rootDir, path: filePath, writeGeneration: writeGen)
+            : nil
+        let stamp = stampBefore == stampAfter ? stampAfter : nil
+        CapgoUpdater.pendingStatsFileWriteLock.unlock()
+
+        guard fileExists else {
+            statsQueueLock.lock()
+            if statsInFlight.isEmpty && statsQueue.isEmpty && !statsUnsaved {
+                pendingStatsDiskState = .cleanEmpty(stamp: nil, content: nil)
+            }
+            statsQueueLock.unlock()
+            statsPersistLock.unlock()
+            return
+        }
+        guard let data = rawData,
               let events = try? JSONDecoder().decode([StatsEvent].self, from: data) else {
+            statsPersistLock.unlock()
             return
         }
 
         statsQueueLock.lock()
+        let wasEmpty = statsInFlight.isEmpty && statsQueue.isEmpty
         for event in events {
             if statsQueue.count >= CapgoUpdater.maxPendingStats {
                 break
@@ -9049,11 +9676,39 @@ import UIKit
             statsQueue.append(QueuedStatsEvent(event: event, onSent: nil))
         }
         let restoredCount = statsQueue.count
+        updatePendingStatsDiskStateAfterRestore(
+            wasEmpty: wasEmpty,
+            restoredEventCount: events.count,
+            stamp: stamp,
+            content: data
+        )
         statsQueueLock.unlock()
+        statsPersistLock.unlock()
 
         if restoredCount > 0 {
             logger.info("Restored \(restoredCount) pending stats events")
             ensureStatsTimerStarted()
+        }
+    }
+
+    /// Caller must hold both statsPersistLock and statsQueueLock.
+    private func updatePendingStatsDiskStateAfterRestore(
+        wasEmpty: Bool,
+        restoredEventCount: Int,
+        stamp: PendingStatsFileStamp?,
+        content: Data
+    ) {
+        if wasEmpty && !statsUnsaved {
+            if restoredEventCount == 0 {
+                pendingStatsDiskState = stamp.map { .cleanEmpty(stamp: $0, content: content) } ?? .unknown
+            } else if restoredEventCount <= CapgoUpdater.maxPendingStats, let stamp {
+                pendingStatsDiskState = .cleanNonEmpty(stamp, content: content)
+            } else {
+                pendingStatsDiskState = .unknown
+            }
+        } else if restoredEventCount > 0 {
+            statsUnsaved = true
+            pendingStatsDiskState = .unknown
         }
     }
 
@@ -9065,29 +9720,43 @@ import UIKit
         pendingStatsDirectoryOverride ?? libraryDir
     }
 
-    private func pendingStatsFileURL() -> URL {
-        pendingStatsRootDirectory().appendingPathComponent(pendingStatsFileName)
-    }
-
-    private func writePendingStatsFile(events: [StatsEvent]) -> Bool {
-        let fileURL = pendingStatsFileURL()
-        let root = pendingStatsRootDirectory()
+    /// Caller must hold statsPersistLock.
+    private func writePendingStatsFile(
+        events: [StatsEvent],
+        root: URL
+    ) -> (stamp: PendingStatsFileStamp?, content: Data?, succeeded: Bool) {
+        let fileURL = root.appendingPathComponent(pendingStatsFileName)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(events)
+            let data = try statsJSONEncoder.encode(events)
             let temp = root.appendingPathComponent("\(pendingStatsFileName).\(UUID().uuidString).tmp")
             defer { self.removeFileIfPresent(at: temp) }
             try data.write(to: temp)
-            try replaceItemAtomically(at: fileURL, withItemAt: temp)
-            var resourceURL = fileURL
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try resourceURL.setResourceValues(values)
-            return true
+
+            CapgoUpdater.pendingStatsFileWriteLock.lock()
+            defer { CapgoUpdater.pendingStatsFileWriteLock.unlock() }
+            do {
+                try replaceItemAtomically(at: fileURL, withItemAt: temp)
+                var resourceURL = fileURL
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try resourceURL.setResourceValues(values)
+                CapgoUpdater.pendingStatsWriteGeneration &+= 1
+                let writeGen = CapgoUpdater.pendingStatsWriteGeneration
+                let stamp = CapgoUpdater.readPendingStatsFileStamp(
+                    directory: root,
+                    path: fileURL.path,
+                    writeGeneration: writeGen
+                )
+                return (stamp, data, true)
+            } catch {
+                CapgoUpdater.pendingStatsWriteGeneration &+= 1
+                throw error
+            }
         } catch {
             logger.error("Failed to persist stats queue")
             logger.debug("Error: \(error.localizedDescription)")
-            return false
+            return (nil, nil, false)
         }
     }
 
@@ -9105,8 +9774,87 @@ import UIKit
         }
     }
 
+    /// Returns true if on-disk state matches a clean empty queue (caller holds statsPersistLock).
+    private func canSkipCleanEmptyPendingStats(rootDir: URL, cachedState: PendingStatsDiskState) -> Bool {
+        let cachedStamp: PendingStatsFileStamp?
+        let cachedContent: Data?
+        if case let .cleanEmpty(stamp, content) = cachedState, stamp?.directory == rootDir {
+            cachedStamp = stamp
+            cachedContent = content
+        } else {
+            cachedStamp = nil
+            cachedContent = nil
+        }
+        let filePath = cachedStamp?.path ?? rootDir.appendingPathComponent(pendingStatsFileName).path
+        CapgoUpdater.pendingStatsFileWriteLock.lock()
+        let currentGen = CapgoUpdater.pendingStatsWriteGeneration
+        let diskStamp = CapgoUpdater.readPendingStatsFileStamp(
+            directory: rootDir,
+            path: filePath,
+            writeGeneration: currentGen
+        )
+        let matchesDisk = diskStamp == nil || (
+            cachedStamp != nil && cachedStamp?.writeGeneration == currentGen && diskStamp == cachedStamp &&
+                CapgoUpdater.pendingStatsFileContentMatches(path: filePath, expected: cachedContent)
+        )
+        CapgoUpdater.pendingStatsFileWriteLock.unlock()
+        guard matchesDisk else {
+            return false
+        }
+        statsQueueLock.lock()
+        let stillCleanEmpty = statsInFlight.isEmpty && statsQueue.isEmpty && !statsUnsaved
+        if stillCleanEmpty && diskStamp == nil {
+            pendingStatsDiskState = .cleanEmpty(stamp: nil, content: nil)
+        }
+        statsQueueLock.unlock()
+        return stillCleanEmpty
+    }
+
+    /// Returns true if on-disk state already matches the clean in-memory queue (caller holds statsPersistLock).
+    private func canSkipCleanPendingStatsPersist(rootDir: URL) -> Bool {
+        statsQueueLock.lock()
+        guard !statsUnsaved else {
+            statsQueueLock.unlock()
+            return false
+        }
+        let isEmpty = statsInFlight.isEmpty && statsQueue.isEmpty
+        let cachedState = pendingStatsDiskState
+        statsQueueLock.unlock()
+
+        if isEmpty {
+            return canSkipCleanEmptyPendingStats(rootDir: rootDir, cachedState: cachedState)
+        }
+
+        guard case let .cleanNonEmpty(stamp, content) = cachedState, stamp.directory == rootDir else {
+            return false
+        }
+        CapgoUpdater.pendingStatsFileWriteLock.lock()
+        let currentGen = CapgoUpdater.pendingStatsWriteGeneration
+        let matchesDisk = stamp.writeGeneration == currentGen &&
+            CapgoUpdater.readPendingStatsFileStamp(
+                directory: rootDir,
+                path: stamp.path,
+                writeGeneration: currentGen
+            ) == stamp &&
+            CapgoUpdater.pendingStatsFileContentMatches(path: stamp.path, expected: content)
+        CapgoUpdater.pendingStatsFileWriteLock.unlock()
+        guard matchesDisk else {
+            return false
+        }
+        statsQueueLock.lock()
+        let stillCleanNonEmpty = !statsUnsaved && !(statsInFlight.isEmpty && statsQueue.isEmpty)
+        statsQueueLock.unlock()
+        return stillCleanNonEmpty
+    }
+
     /// Caller must hold statsPersistLock, including for the final shutdown snapshot.
     private func persistStatsQueueLocked() {
+        let rootDir = pendingStatsRootDirectory()
+        if canSkipCleanPendingStatsPersist(rootDir: rootDir) {
+            return
+        }
+
+        pendingStatsDiskState = .unknown
         statsQueueLock.lock()
         var events = statsInFlight.map(\.event) + statsQueue.map(\.event)
         statsUnsaved = false
@@ -9115,7 +9863,17 @@ import UIKit
             events = Array(events.suffix(CapgoUpdater.maxPendingStats))
         }
 
-        if !writePendingStatsFile(events: events) {
+        let result = writePendingStatsFile(events: events, root: rootDir)
+        if result.succeeded {
+            if events.isEmpty {
+                pendingStatsDiskState = result.stamp.map { .cleanEmpty(stamp: $0, content: result.content) } ?? .unknown
+            } else if let stamp = result.stamp, let content = result.content {
+                pendingStatsDiskState = .cleanNonEmpty(stamp, content: content)
+            } else {
+                pendingStatsDiskState = .unknown
+            }
+        } else {
+            pendingStatsDiskState = .unknown
             statsQueueLock.lock()
             statsUnsaved = true
             statsQueueLock.unlock()
@@ -9304,6 +10062,7 @@ import UIKit
         statsQueue.insert(contentsOf: events, at: 0)
         if statsQueue.count > CapgoUpdater.maxPendingStats {
             statsQueue.removeFirst(statsQueue.count - CapgoUpdater.maxPendingStats)
+            statsUnsaved = true
         }
         statsQueueLock.unlock()
         persistStatsQueueAsync()
@@ -9313,10 +10072,14 @@ import UIKit
     private func clearStatsInFlight() {
         statsQueueLock.lock()
         let stopped = statsStopped
+        let hadInFlight = !statsInFlight.isEmpty
         statsFailedAttempts = 0
         statsInFlight.removeAll()
+        if hadInFlight {
+            statsUnsaved = true
+        }
         statsQueueLock.unlock()
-        if !stopped {
+        if !stopped && hadInFlight {
             persistStatsQueueAsync()
         }
     }

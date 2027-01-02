@@ -142,13 +142,7 @@ final class HttpEngineTransport implements Http3.Transport {
     @NonNull
     @Override
     public Response execute(@NonNull Request request, int connectTimeoutMs, int readTimeoutMs, @Nullable Call call) throws IOException {
-        EngineCall engineCall = new EngineCall(
-            request.url().toString(),
-            call,
-            liveness,
-            Http3.STALL_MS,
-            request.tag(DownloadService.ManifestTransport.class)
-        );
+        EngineCall engineCall = new EngineCall(request.url().toString(), call, liveness, Http3.STALL_MS, request);
         UrlRequest.Builder builder = engine.newUrlRequestBuilder(request.url().toString(), callbackExecutor, engineCall);
         builder.setHttpMethod("GET");
         Headers headers = request.headers();
@@ -362,6 +356,7 @@ final class HttpEngineTransport implements Http3.Transport {
         private final Liveness liveness;
         private final long stallNanos;
         private final DownloadService.ManifestTransport policy;
+        private final ManifestConcurrency concurrency;
 
         EngineCall(String url, @Nullable Call call) {
             this(url, call, new Liveness(), Http3.STALL_MS);
@@ -371,14 +366,9 @@ final class HttpEngineTransport implements Http3.Transport {
             this(url, call, liveness, stallMs, null);
         }
 
-        EngineCall(
-            String url,
-            @Nullable Call call,
-            @NonNull Liveness liveness,
-            long stallMs,
-            @Nullable DownloadService.ManifestTransport policy
-        ) {
-            this.policy = policy;
+        EngineCall(String url, @Nullable Call call, @NonNull Liveness liveness, long stallMs, @Nullable Request original) {
+            this.policy = original == null ? null : original.tag(DownloadService.ManifestTransport.class);
+            this.concurrency = original == null ? null : original.tag(ManifestConcurrency.class);
             this.url = url;
             this.currentUrl = url;
             this.currentConnection = Http3.connectionKey(url);
@@ -394,6 +384,8 @@ final class HttpEngineTransport implements Http3.Transport {
 
         @Override
         public void onRedirectReceived(@NonNull UrlRequest urlRequest, @NonNull UrlResponseInfo info, @NonNull String newLocationUrl) {
+            // HttpEngine exposes only the final protocol. Pin before following, even if OkHttp later retries.
+            if (concurrency != null) concurrency.observe(null);
             // Same monitor as the stall check, so it never sees a host mark without the matching global mark.
             synchronized (liveness) {
                 liveness.mark(currentConnection);

@@ -254,6 +254,21 @@ public class HeadlessUpdateTest {
     }
 
     @Test
+    public void configureUsesPackageFallbackForBlankAppIdAndTrimsPluginOverrides() throws Exception {
+        final Logger logger = new Logger("headless-app-id");
+        final CapgoUpdater updater = new CapgoUpdater(logger);
+        final var constructor = PluginConfig.class.getDeclaredConstructor(JSONObject.class);
+        constructor.setAccessible(true);
+        final PluginConfig blank = constructor.newInstance(new JSONObject().put("appId", "   "));
+        invokeHeadlessConfigureWith("headless-app-id", blank, logger, updater);
+        assertEquals(RuntimeEnvironment.getApplication().getPackageName(), updater.appId);
+
+        final PluginConfig override = constructor.newInstance(new JSONObject().put("appId", "  com.example.plugin  "));
+        invokeHeadlessConfigureWith("headless-app-id", override, logger, updater);
+        assertEquals("com.example.plugin", updater.appId);
+    }
+
+    @Test
     public void configureDefaultsBuiltinMinimumOffForPreviewContainerApps() throws Exception {
         final PluginConfig config = mockHeadlessPluginConfig();
         when(config.getBoolean("allowPreview", false)).thenReturn(true);
@@ -349,7 +364,7 @@ public class HeadlessUpdateTest {
         when(config.getBoolean("persistCustomId", true)).thenReturn(false);
         when(config.getInt("responseTimeout", 20)).thenReturn(20);
         when(config.getString("version", "2.0.0")).thenReturn("2.0.0");
-        when(config.getString("appId", "app")).thenReturn("app");
+        when(config.getString("appId")).thenReturn("app");
         return config;
     }
 }
