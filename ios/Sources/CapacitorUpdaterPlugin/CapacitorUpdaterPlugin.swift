@@ -2036,14 +2036,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let firstStructuralError: Error?
     }
 
-    private func validateManifestEntryStructure(_ manifestEntries: [ManifestEntry]) -> ValidatedManifestStructure {
+    private func validateManifestEntryStructure(
+        _ manifestEntries: [ManifestEntry],
+        firstInvalidURLIndex: Int?
+    ) -> ValidatedManifestStructure {
         var seenTargets = Set<String>()
         var resolvedTargetPaths: [String] = []
         resolvedTargetPaths.reserveCapacity(manifestEntries.count)
         var rawHashes: [String] = []
         rawHashes.reserveCapacity(manifestEntries.count)
 
-        for entry in manifestEntries {
+        for (index, entry) in manifestEntries.enumerated() {
             guard let fileName = entry.file_name,
                   let downloadUrl = entry.download_url else {
                 let error = NSError(
@@ -2053,7 +2056,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 )
                 return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
-            guard URL(string: downloadUrl) != nil else {
+            // The scheme pass already parsed every URL; reuse its first malformed index.
+            guard index != firstInvalidURLIndex else {
                 let error = NSError(
                     domain: "ManifestDownloadError",
                     code: 1,
@@ -2126,13 +2130,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     ]
                 )
             }
-            for entry in manifestEntries {
-                if let downloadUrl = entry.download_url, let entryUrl = URL(string: downloadUrl) {
+            // Scheme errors take priority across the entire manifest. Defer malformed URLs to entry order.
+            var firstInvalidURLIndex: Int?
+            for (index, entry) in manifestEntries.enumerated() {
+                guard let downloadUrl = entry.download_url else { continue }
+                if let entryUrl = URL(string: downloadUrl) {
                     try self.implementation.assertAllowedScheme(entryUrl)
+                } else if firstInvalidURLIndex == nil {
+                    firstInvalidURLIndex = index
                 }
             }
 
-            let structure = validateManifestEntryStructure(manifestEntries)
+            let structure = validateManifestEntryStructure(manifestEntries, firstInvalidURLIndex: firstInvalidURLIndex)
             let publicKey = self.implementation.publicKey
             let decryptedChecksums: [CryptoCipher.BundleChecksum]
             if !publicKey.isEmpty {
