@@ -709,7 +709,6 @@ describe('src/history.ts', () => {
       const get = env.sessionStorage.getItem.bind(env.sessionStorage);
       const failNextRead = () => {
         env.sessionStorage.getItem = () => {
-          env.sessionStorage.getItem = get;
           throw new Error('SecurityError');
         };
       };
@@ -732,12 +731,10 @@ describe('src/history.ts', () => {
       env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
 
       expect((env.window.location as { href: string }).href).toBe(expectedHref);
-      // The saved entries survive and the cursor follows the live route instead of replaying the stale one.
-      const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as typeof stored;
-      expect(after.stack.slice(0, 2)).toEqual(action === 'replace' ? ['/start', '/next'] : stored.stack);
-      if (action !== 'back') {
-        expect(after.stack[after.index]).toBe('/next');
-      }
+      // Unreadable navigations never overwrite saved data, and the stale cursor is not replayed.
+      expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(
+        action === 'back' ? { stack: ['/start', '/saved', '/next'], index: 2 } : stored,
+      );
     });
   }
 
