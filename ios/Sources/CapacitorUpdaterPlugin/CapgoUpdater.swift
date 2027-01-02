@@ -53,6 +53,8 @@ import UIKit
     /// 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
     /// capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
     static let manifestMaxConcurrentFiles = 32
+    /// Raised cap once the host answers over HTTP/2 or HTTP/3; see ManifestConcurrencyPolicy for why it stops at 64.
+    static let manifestMultiplexedConcurrentFiles = 64
     /// Cap concurrent CPU/RAM-heavy AES/Brotli decoding while keeping HTTP downloads concurrent.
     static let manifestMaxConcurrentDecodes = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount))
     private let manifestDecodeSemaphore = DispatchSemaphore(value: CapgoUpdater.manifestMaxConcurrentDecodes)
@@ -81,6 +83,10 @@ import UIKit
     internal var currentBundleAfterHashHookForTesting: (() -> Void)?
     static let manifestInlineMaxBytes = 512 * 1024
     static let streamBlockBytes = 256 * 1024
+    /// Largest buffer one manifest transfer holds: the inline body, or a hashing writer's two blocks.
+    static let manifestTransferBufferBytes = max(manifestInlineMaxBytes, 2 * streamBlockBytes)
+    /// Block size of the writer a transfer uses when the memory budget is spent.
+    static let manifestLeanBlockBytes = 16 * 1024
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deleteLock = NSLock()
     private let bundleInfoCache = BundleInfoCache()
@@ -560,11 +566,13 @@ import UIKit
 
     /// Tracks active URLSessionTasks for a manifest download so sibling tasks are cancelled on error.
     final class ActiveDownloadTaskTracker {
+        let runID = UUID().uuidString
         private let lock = NSLock()
         private var tasks: [ObjectIdentifier: URLSessionTask] = [:]
         private var cancelled = false
 
         func register(_ task: URLSessionTask) {
+            task.taskDescription = runID
             lock.lock()
             let alreadyCancelled = cancelled
             if !alreadyCancelled {
@@ -790,8 +798,10 @@ import UIKit
                 return
             }
             let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+            let negotiated = Self.networkProtocol(of: metrics)
+            self?.manifestConcurrency.observe(protocolName: negotiated, runID: task.taskDescription)
             self?.logger?.debug(
-                "Download protocol \(Self.networkProtocol(of: metrics) ?? "unknown") (HTTP \(status)) \(url.host ?? "")\(url.path)"
+                "Download protocol \(negotiated ?? "unknown") (HTTP \(status)) \(url.host ?? "")\(url.path)"
             )
         }
         let session = URLSession(configuration: configuration, delegate: redirectPolicy, delegateQueue: nil)
@@ -801,7 +811,7 @@ import UIKit
 
     /// Owned separately from `CapgoUpdater` because URLSession retains its delegate strongly.
     private let redirectPolicy = RedirectPolicyDelegate()
-    /// Task delegate set only on https download tasks, to log the negotiated protocol (see `DownloadMetricsDelegate`).
+    /// Collect protocol metrics for all manifest tasks and for HTTPS bundles.
     private let downloadMetricsDelegate = DownloadMetricsDelegate()
 
     /// Follow redirects from HTTPS to plain HTTP. Off by default so a redirect can never downgrade updater traffic.
@@ -921,7 +931,7 @@ import UIKit
     /// through a low-QoS queue first is a priority inversion: a semaphore does not donate the blocked caller's
     /// priority, so under CPU pressure the hop could be starved for seconds after the bytes arrived and trip
     /// the request timeout even though the server already answered.
-    private final class BlockingResult<Value> {
+    final class BlockingResult<Value> {
         private let lock = NSLock()
         private let semaphore = DispatchSemaphore(value: 0)
         private var stored: Value?
@@ -1049,6 +1059,11 @@ import UIKit
             logger.error("\(label) timed out after \(Int(request.timeoutInterval))s")
         }
         return RequestResult(data: responseData, response: httpResponse, error: requestError, timedOut: timedOut)
+    }
+
+    static func shouldCollectDownloadMetrics(for url: URL?, manifest: Bool) -> Bool {
+        // A plain HTTP manifest response must also be able to return the shared queue to its base width.
+        manifest || isHTTPS(url)
     }
 
     static func isHTTPS(_ url: URL?) -> Bool {
@@ -1206,7 +1221,7 @@ import UIKit
 
     final class StreamingTransferPlan {
         let directFileURL: URL
-        let inlineMaxBytes: Int
+        private(set) var inlineMaxBytes: Int
         let hashWireBytes: Bool
         var inlineData: Data?
         var wroteDirectFile = false
@@ -1221,15 +1236,40 @@ import UIKit
         var resumedFile = false
         /// True when a `206` did not continue the bytes on disk. Nothing was written.
         var resumeRejected = false
+        /// Manifest files only: a body reserves its buffer here before holding it in memory.
+        var memoryBudget: ManifestMemoryBudget?
+        private let reservationLock = NSLock()
+        private var reservedBytes = 0
 
         init(directFileURL: URL, inlineMaxBytes: Int, hashWireBytes: Bool) {
             self.directFileURL = directFileURL
             self.inlineMaxBytes = inlineMaxBytes
             self.hashWireBytes = hashWireBytes
         }
+
+        /// True when no budget applies or `bytes` were reserved; the caller then may hold that much in memory.
+        func reserveMemory(_ bytes: Int) -> Bool {
+            guard let budget = memoryBudget else { return true }
+            guard budget.tryReserve(bytes) else { return false }
+            reservationLock.lock()
+            reservedBytes += bytes
+            // URLSession can deliver more decoded bytes than Content-Length. Spill before exceeding the reservation.
+            inlineMaxBytes = min(inlineMaxBytes, reservedBytes)
+            reservationLock.unlock()
+            return true
+        }
+
+        /// Called once the transfer and every use of its in-memory body are over.
+        func releaseMemory() {
+            reservationLock.lock()
+            let held = reservedBytes
+            reservedBytes = 0
+            reservationLock.unlock()
+            memoryBudget?.release(held)
+        }
     }
 
-    private final class StreamingDataTransferDelegate: NSObject, URLSessionDataDelegate {
+    final class StreamingDataTransferDelegate: NSObject, URLSessionDataDelegate {
         private let plan: StreamingTransferPlan
         private let outcome: BlockingResult<DownloadRequestResult>
         private let onActivity: () -> Void
@@ -1246,6 +1286,8 @@ import UIKit
         private var receivedBytes: Int64 = 0
         private var failedIO: Error?
         private var ignoreBody = false
+        /// Lean blocks when the memory budget did not cover a full writer for this body.
+        private var writerBlockBytes = CapgoUpdater.streamBlockBytes
 
         init(
             plan: StreamingTransferPlan,
@@ -1279,6 +1321,20 @@ import UIKit
             cleanupLock.unlock()
         }
 
+        private func prepareBodyBuffer(status: Int, expected: Int64, response: HTTPURLResponse?) -> Bool {
+            let canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
+            guard plan.memoryBudget != nil else { return canInline }
+            let fullBuffer = CapgoUpdater.manifestTransferBufferBytes
+            let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
+            let cost = canInline && expected >= 0 && encoding == "identity" ? max(1, Int(expected)) : fullBuffer
+            let reserved = plan.reserveMemory(cost)
+            // An unreserved body or an overflow beyond the declared length spills through small blocks.
+            if !reserved || cost < fullBuffer {
+                writerBlockBytes = CapgoUpdater.manifestLeanBlockBytes
+            }
+            return reserved && canInline
+        }
+
         func urlSession(
             _: URLSession,
             dataTask _: URLSessionDataTask,
@@ -1306,8 +1362,7 @@ import UIKit
                 disposition = .cancel
             } else {
                 let expected = http?.expectedContentLength ?? -1
-                let canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
-                if canInline {
+                if prepareBodyBuffer(status: status, expected: expected, response: http) {
                     if expected > 0 {
                         memoryBuffer.reserveCapacity(Int(expected))
                     }
@@ -1324,7 +1379,8 @@ import UIKit
                         blockWriter = try StreamBlockWriter(
                             path: plan.directFileURL,
                             append: append,
-                            hash: plan.hashWireBytes && !append && status == 200
+                            hash: plan.hashWireBytes && !append && status == 200,
+                            blockSize: writerBlockBytes
                         )
                         plan.startedWritingFile = true
                         plan.resumedFile = append
@@ -1367,7 +1423,8 @@ import UIKit
                     let writer = try StreamBlockWriter(
                         path: plan.directFileURL,
                         append: false,
-                        hash: plan.hashWireBytes
+                        hash: plan.hashWireBytes,
+                        blockSize: writerBlockBytes
                     )
                     plan.startedWritingFile = true
                     if !memoryBuffer.isEmpty {
@@ -1623,15 +1680,13 @@ import UIKit
                 try? FileManager.default.removeItem(at: movedFileURL)
             }
         }
-        // Plain http keeps exactly the previous path: no HTTP/3 hint and no metrics delegate.
-        let secureDownload = Self.isHTTPS(request.url)
-        let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
+        let request = Self.preferHTTP3(request, enabled: self.http3Enabled)
+        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         let downloadTask = resumeData.map { self.urlSession.downloadTask(withResumeData: $0, completionHandler: completion) }
             ?? self.urlSession.downloadTask(with: request, completionHandler: completion)
-        if secureDownload {
+        if Self.shouldCollectDownloadMetrics(for: request.url, manifest: taskTracker != nil) {
             downloadTask.delegate = self.downloadMetricsDelegate
         }
-        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         taskTracker?.register(downloadTask)
         defer {
             taskTracker?.unregister(downloadTask)
@@ -2884,10 +2939,11 @@ import UIKit
         let outcome = BlockingResult<DownloadRequestResult>()
         let resumedBytes = Self.rangeRequestStartBytes(request)
         let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
-        let secureDownload = Self.isHTTPS(request.url)
-        let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
+        let request = Self.preferHTTP3(request, enabled: self.http3Enabled)
+        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         let dataTask = self.urlSession.dataTask(with: request)
-        let metricsHandler = secureDownload ? self.downloadMetricsDelegate.onMetrics : nil
+        let collectMetrics = Self.shouldCollectDownloadMetrics(for: request.url, manifest: taskTracker != nil)
+        let metricsHandler = collectMetrics ? self.downloadMetricsDelegate.onMetrics : nil
         let delegate = StreamingDataTransferDelegate(
             plan: plan,
             outcome: outcome,
@@ -2897,7 +2953,6 @@ import UIKit
             onMetrics: metricsHandler
         )
         dataTask.delegate = delegate
-        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         taskTracker?.register(dataTask)
         defer {
             taskTracker?.unregister(dataTask)
@@ -5384,7 +5439,9 @@ import UIKit
         }
 
         // Execute all operations concurrently and wait for completion
+        manifestConcurrency.beginRun(taskTracker.runID)
         manifestDownloadQueue.addOperations(operations, waitUntilFinished: true)
+        manifestConcurrency.endRun(taskTracker.runID)
 
         if hasError.value {
             let resolvedError = downloadError ?? NSError(
@@ -5690,6 +5747,10 @@ import UIKit
             : nil
         guard retries.remainingProbeTime() != 0 else { throw NSError(domain: ManifestRetries.networkOutageErrorDomain, code: 1) }
         Thread.current.threadDictionary[Self.manifestProbeKey] = retries
+        streamPlan?.memoryBudget = manifestMemoryBudget
+        defer {
+            streamPlan?.releaseMemory()
+        }
         if let streamPlan {
             Thread.current.threadDictionary[Self.streamingTransferPlanKey] = streamPlan
         }
@@ -9115,13 +9176,17 @@ import UIKit
 
     private let operationQueue = OperationQueue()
 
-    private let manifestDownloadQueue: OperationQueue = {
-        let queue = OperationQueue()
-        queue.name = "com.capgo.manifestDownload"
-        queue.qualityOfService = .userInitiated
-        queue.maxConcurrentOperationCount = CapgoUpdater.manifestMaxConcurrentFiles
-        return queue
-    }()
+    let manifestConcurrency = ManifestConcurrencyPolicy(
+        baseLimit: CapgoUpdater.manifestMaxConcurrentFiles,
+        rampLimit: CapgoUpdater.manifestMultiplexedConcurrentFiles
+    )
+    let manifestMemoryBudget = ManifestMemoryBudget(
+        capacity: CapgoUpdater.manifestMaxConcurrentFiles * CapgoUpdater.manifestTransferBufferBytes
+    )
+
+    private var manifestDownloadQueue: OperationQueue {
+        manifestConcurrency.queue
+    }
 
     func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
         sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: nil, onSent: nil)
