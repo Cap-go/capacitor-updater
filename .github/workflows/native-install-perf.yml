@@ -48,7 +48,9 @@ jobs:
   ios:
     needs: changes
     if: needs.changes.outputs.ios != 'false'
-    runs-on: macos-latest
+    # Same-repo pull requests use the Namespace macOS profile from NAMESPACE_MACOS_RUNNER.
+    # Forks, or an empty variable, keep the GitHub-hosted runner. See test.yml.
+    runs-on: ${{ (vars.NAMESPACE_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
