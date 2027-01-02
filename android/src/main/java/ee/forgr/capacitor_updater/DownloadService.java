@@ -1269,16 +1269,7 @@ public class DownloadService extends Worker {
     }
 
     static boolean isSha256Hex(final String value) {
-        if (value == null || value.length() != 64) {
-            return false;
-        }
-        for (int i = 0; i < 64; i++) {
-            final char c = value.charAt(i);
-            if ((c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F')) {
-                return false;
-            }
-        }
-        return true;
+        return CryptoCipher.isSha256Hex(value);
     }
 
     static Map<String, BuiltinHashEntry> builtinHashes(final AssetManager assets) {
