@@ -714,6 +714,38 @@ describe('src/history.ts', () => {
     expect(fresh.browserStack[fresh.browserIndex]).toBe('/c');
   });
 
+  it.each(['push', 'replace', 'back'])('applies skipped pushes before a readable %s', async (action) => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    await loadHistoryFresh();
+    const { sessionStorage } = env;
+    const get = sessionStorage.getItem.bind(sessionStorage);
+    sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    env.history.pushState({}, '', '/c');
+    env.history.pushState({}, '', '/c2');
+    sessionStorage.getItem = get;
+    if (action === 'back') {
+      env.history.go(-1);
+    } else {
+      env.history[action === 'push' ? 'pushState' : 'replaceState']({}, '', '/d');
+    }
+    const stack = [...env.browserStack];
+    const index = env.browserIndex;
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({ stack, index });
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserStack).toEqual(stack);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe(stack[index - 1]);
+  });
+
   it('keeps a buffered replace when a listener pushes at the rewind destination', async () => {
     const env = installMockBrowser({
       initialPath: '/b',

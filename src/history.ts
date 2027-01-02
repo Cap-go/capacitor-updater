@@ -991,6 +991,16 @@ if (isBrowser) {
       return next;
     };
 
+    // The first readable navigation must see all accepted operations before preflight
+    // moves the cursor or a write clears them. Rewinds have their own stateful buffer.
+    const readForNavigation = () => {
+      if (!replayRepairs && cursorRepairs?.length && unreadableRewindNavigations.length === 0) {
+        replayRepairs = true;
+        invalidateStoredCache();
+      }
+      return readStored();
+    };
+
     const record = (replace: boolean) => {
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
@@ -1035,7 +1045,7 @@ if (isBrowser) {
         }
         return;
       }
-      let stored = readStored();
+      let stored = readForNavigation();
       if (!stored) {
         markCursorStale(normalized, replace);
         return;
@@ -1558,7 +1568,7 @@ if (isBrowser) {
         if (unreadableRewindNavigations.length > 0) {
           return false;
         }
-        const stored = readStored();
+        const stored = readForNavigation();
         if (!stored) {
           return false;
         }
@@ -1697,7 +1707,7 @@ if (isBrowser) {
       }
       restoredEntryCount = 0;
       const previous = cachedStored;
-      const stored = readStored();
+      const stored = readForNavigation();
       if (!stored) {
         markCursorStale(normalized, undefined, previous);
         return;
