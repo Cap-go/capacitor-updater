@@ -1787,7 +1787,11 @@ public class AndroidCoreHardeningTest {
 
         try (
             TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
-                if (headers.get("range") != null) {
+                if ("bytes=10-".equals(headers.get("range"))) {
+                    // Defer the retry without rejecting the new partial, so its metadata must survive.
+                    String response = "HTTP/1.1 503 Busy\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    out.write(response.getBytes(StandardCharsets.US_ASCII));
+                } else if (headers.get("range") != null) {
                     String response =
                         "HTTP/1.1 416 Range Not Satisfiable\r\n" +
                         "Content-Range: bytes */500\r\n" +

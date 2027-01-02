@@ -1126,11 +1126,9 @@ run_edge_case_once() {
   wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
   assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
 
-  if [[ "$edge_case_id" == "edge-network-drop" ]]; then
-    # Restore the bundle endpoint before the recovery flow so the deferred download can finish
-    # inside the Maestro flow timeout (same timing as the Android edge-network-drop path).
-    set_server_fault "$app_scenario" bundle none || return 1
-  elif [[ "$edge_case_id" == "edge-offline-check" ]]; then
+  # Keep the network drop active until Maestro verifies the empty queue. Clearing
+  # it here lets an inline retry finish before the first UI assertion.
+  if [[ "$edge_case_id" == "edge-offline-check" ]]; then
     # Match Android: bring the update endpoint back before recovery, while the Maestro flow still
     # proves the builtin state from the failed check.
     set_server_fault "$app_scenario" update none || return 1

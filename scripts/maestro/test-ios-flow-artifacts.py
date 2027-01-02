@@ -280,6 +280,32 @@ echo unexpected
         self.assertEqual(result.returncode, 19, result.stdout)
         self.assertNotIn('Installed iOS app', result.stdout)
 
+    def test_deferred_drop_stays_active_until_maestro_observes_builtin(self):
+        result = self.run_shell(FLOW_FIXTURE + runner_function('run_edge_case_once') + r'''
+ROOT_DIR=/fake
+HOST_SERVER_URL=http://localhost
+ASSERT_SOURCE_BUILTIN=builtin
+ASSERT_SOURCE_DOWNLOADED=downloaded
+CAPGO_MAESTRO_SUMMARY_WAIT_MS=100
+IOS_DRIVER_USED_BY_FLOW=0
+edge_case_app_scenario() { echo edge-deferred; }
+load_scenario_config() { printf 'builtin\t1\t2\n'; }
+control_server() { :; }
+apply_edge_case_fault() { echo drop; }
+reinstall_example_app() { :; }
+launch_example_app() { :; }
+wait_for_edge_case_fault_hit() { echo dropped; }
+assert_edge_case_failure_contained() { :; }
+set_server_fault() { echo premature-clear; }
+edge_summary_pattern() { echo summary; }
+regex_escape_for_maestro() { echo "$1"; }
+run_flow() { echo "$*" | grep -q 'BUILTIN_PATTERN=summaryNext bundle version: none' && echo flow; }
+assert_edge_case_recovered() { echo recovered; }
+run_edge_case_once edge-network-drop || exit $?
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['drop', 'dropped', 'flow', 'recovered'])
+
     def test_edge_install_failure_stops_before_launch(self):
         result = self.run_shell(
             FLOW_FIXTURE + runner_function('reinstall_example_app') + runner_function('run_edge_case_once') + r'''

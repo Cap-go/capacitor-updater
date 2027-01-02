@@ -64,6 +64,10 @@ import UIKit
     internal var downloadActivityClockOverride: (() -> TimeInterval)?
     internal var downloadOverallTimeoutOverride: TimeInterval?
     internal var statsRequestWaitTimeoutOverride: TimeInterval?
+    static let defaultZipInlineRetryMaxRetries = 2
+    static let defaultZipInlineRetryBaseDelay: TimeInterval = 0.25
+    internal var zipInlineRetryMaxRetries: Int = CapgoUpdater.defaultZipInlineRetryMaxRetries
+    internal var zipInlineRetryDelayOverride: ((Int) -> TimeInterval)?
     /// Upper bounds for ZIP and Brotli decompression to defend against decompression bombs.
     static let maxZipEntryCount = 50_000
     static let maxZipTotalUncompressedBytes: UInt64 = 1024 * 1024 * 1024
@@ -1307,6 +1311,12 @@ import UIKit
 
         func urlSession(_: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
             onMetrics?(task, metrics)
+        }
+
+        func responseSnapshot() -> HTTPURLResponse? {
+            cleanupLock.lock()
+            defer { cleanupLock.unlock() }
+            return httpResponse
         }
 
         func waitForCompletionOrRevokeFileAccess(timeout: TimeInterval) {
@@ -2936,6 +2946,12 @@ import UIKit
     ) -> DownloadRequestResult {
         let inactivityTimeout = downloadInactivityTimeoutOverride ?? max(self.timeout + 5, 10)
         let overallTimeout = plan.overallTimeout ?? self.streamOverallTimeout
+        if overallTimeout <= 0 {
+            logger.error("Request timed out for \(label)")
+            return DownloadRequestResult(
+                fileURL: nil, response: nil, error: nil, timedOut: true, resumeData: nil
+            )
+        }
         let outcome = BlockingResult<DownloadRequestResult>()
         let resumedBytes = Self.rangeRequestStartBytes(request)
         let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
@@ -2970,7 +2986,9 @@ import UIKit
             let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - monitor.startUptime)
             delegate.waitForCompletionOrRevokeFileAccess(timeout: min(2.0, max(0.05, remainingOverall)))
             logger.error("Request timed out for \(label)")
-            return DownloadRequestResult(fileURL: nil, response: nil, error: nil, timedOut: true, resumeData: nil)
+            return DownloadRequestResult(
+                fileURL: nil, response: delegate.responseSnapshot(), error: nil, timedOut: true, resumeData: nil
+            )
         }
         let timedOut = completed.timedOut || isTimedOutError(completed.error)
         if timedOut {
@@ -6841,11 +6859,15 @@ import UIKit
         var resumeRejected = false
         /// The bytes on disk are worth continuing in a later attempt.
         var keepsPartial = false
+        /// HTTP exclusions still apply if reading the response body fails.
+        var blocksInlineRetry = false
+        var deferCleanRestart = false
     }
 
     /// Downloads a zip to `privatePath`, continuing what an earlier attempt at the same bytes left on disk.
     /// A resumed file is hashed in full here. If it is wrong, it is discarded and downloaded once from zero, so
     /// the caller only ever judges a file that is verified or came from a single response.
+    /// Transient transport/server failures perform bounded inline Range retries within the remaining attempt budget.
     private func fetchZip(
         _ request: URLRequest,
         version: String,
@@ -6859,22 +6881,77 @@ import UIKit
         }
         defer { releaseZipPartial(partial) }
         let startUptime = ProcessInfo.processInfo.systemUptime
-        let plan = makeZipPlan(partial)
-        plan.isZipPartial = true
+        let maxInlineRetries = max(0, zipInlineRetryMaxRetries)
+        var inlineRetriesUsed = 0
+        var didCleanRestart = false
 
-        var transfer = transferZip(request, version: version, to: partial, plan: plan, onProgress: onProgress)
-        if transfer.error == nil && transfer.resumed {
-            transfer.sha256 = CryptoCipher.calcChecksum(filePath: partial)
-            transfer.resumeRejected = transfer.sha256?.lowercased() != wireSha256.lowercased()
+        func remainingOverallTimeout() -> TimeInterval {
+            max(0, streamOverallTimeout - (ProcessInfo.processInfo.systemUptime - startUptime))
+        }
+
+        func runTransfer(useRemainingBudget: Bool) -> ZipTransfer {
+            let plan = makeZipPlan(partial)
+            plan.isZipPartial = true
+            if useRemainingBudget {
+                plan.overallTimeout = remainingOverallTimeout()
+            }
+            return transferZip(request, version: version, to: partial, plan: plan, onProgress: onProgress)
+        }
+
+        var transfer = runTransfer(useRemainingBudget: false)
+        while true {
+            if transfer.error == nil && transfer.resumed {
+                transfer.sha256 = CryptoCipher.calcChecksum(filePath: partial)
+                transfer.resumeRejected = transfer.sha256?.lowercased() != wireSha256.lowercased()
+            }
+            if transfer.resumeRejected && !didCleanRestart && !transfer.deferCleanRestart && !isZipTransferCancelled {
+                didCleanRestart = true
+                logger.warn("Could not resume the bundle download, restarting it from zero")
+                removeFileIfPresent(at: partial)
+                // Both requests share one attempt's time limit.
+                // If none is left, the next attempt starts from zero.
+                // If it runs out during the clean GET, the next attempt continues those bytes.
+                if remainingOverallTimeout() <= 0 {
+                    transfer.error = NSError(
+                        domain: NSURLErrorDomain,
+                        code: NSURLErrorTimedOut,
+                        userInfo: [NSLocalizedDescriptionKey: "Timed out downloading bundle from \(url.absoluteString)"]
+                    )
+                    transfer.keepsPartial = false
+                    break
+                }
+                transfer = runTransfer(useRemainingBudget: true)
+                continue
+            }
+            if let error = transfer.error,
+               transfer.keepsPartial,
+               !transfer.resumeRejected,
+               !transfer.blocksInlineRetry,
+               inlineRetriesUsed < maxInlineRetries,
+               !isZipTransferCancelled,
+               Self.isRetryableZipTransferError(error) {
+                let nextRetry = inlineRetriesUsed + 1
+                let remaining = remainingOverallTimeout()
+                if sleepZipInlineBackoff(retryAttempt: nextRetry, remainingTimeout: remaining) {
+                    inlineRetriesUsed = nextRetry
+                    logger.info("Retrying bundle download inline (attempt \(inlineRetriesUsed + 1)/\(maxInlineRetries + 1))")
+                    transfer = runTransfer(useRemainingBudget: true)
+                    continue
+                }
+            }
+            break
         }
         if transfer.resumeRejected {
-            logger.warn("Could not resume the bundle download, restarting it from zero")
-            removeFileIfPresent(at: partial)
-            let cleanPlan = makeZipPlan(partial)
-            cleanPlan.isZipPartial = true
-            // Both requests share one attempt's time limit. If it runs out, the next attempt continues the clean bytes.
-            cleanPlan.overallTimeout = max(0, streamOverallTimeout - (ProcessInfo.processInfo.systemUptime - startUptime))
-            transfer = transferZip(request, version: version, to: partial, plan: cleanPlan, onProgress: onProgress)
+            // Still a file of several responses or an unusable continuation: not evidence against the version.
+            // Discard the partial so the next attempt starts clean.
+            transfer.keepsPartial = false
+            if transfer.error == nil {
+                transfer.error = NSError(
+                    domain: "DownloadError",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Resumed bundle download does not match its checksum"]
+                )
+            }
         }
 
         if transfer.error == nil {
@@ -6887,6 +6964,66 @@ import UIKit
             removeFileIfPresent(at: partial)
         }
         return transfer
+    }
+
+    private var isZipTransferCancelled: Bool {
+        if Thread.current.isCancelled {
+            return true
+        }
+        statsQueueLock.lock()
+        let stopped = statsStopped
+        statsQueueLock.unlock()
+        return stopped
+    }
+
+    static func hasRetryAfterHeader(_ response: HTTPURLResponse?) -> Bool {
+        guard let value = response?.value(forHTTPHeaderField: "Retry-After") else {
+            return false
+        }
+        return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func computeZipInlineRetryDelay(baseDelay: TimeInterval, retryAttempt: Int) -> TimeInterval {
+        guard baseDelay > 0, retryAttempt > 0 else {
+            return 0
+        }
+        let nominal = baseDelay * Double(retryAttempt)
+        // Bounded +/-20% jitter so devices do not synchronize retries during transient blips.
+        let factor = Double.random(in: 0.8...1.2)
+        return max(0.001, nominal * factor)
+    }
+
+    private func sleepZipInlineBackoff(retryAttempt: Int, remainingTimeout: TimeInterval) -> Bool {
+        let delay: TimeInterval
+        if let override = zipInlineRetryDelayOverride {
+            delay = max(0, override(retryAttempt))
+        } else {
+            delay = Self.computeZipInlineRetryDelay(baseDelay: Self.defaultZipInlineRetryBaseDelay, retryAttempt: retryAttempt)
+        }
+        guard remainingTimeout > delay + 0.05 else {
+            return false
+        }
+        if delay <= 0 {
+            return !isZipTransferCancelled
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + delay
+        while true {
+            if isZipTransferCancelled {
+                return false
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                return true
+            }
+            Thread.sleep(forTimeInterval: min(0.05, remaining))
+        }
+    }
+
+    static func isRetryableZipTransferError(_ error: NSError) -> Bool {
+        if error.domain == "DownloadError" {
+            return error.code == 408 || (500...599).contains(error.code)
+        }
+        return isRetryableManifestError(error)
     }
 
     private func makeZipPlan(_ path: URL) -> StreamingTransferPlan {
@@ -6924,8 +7061,37 @@ import UIKit
         }
 
         var transfer = ZipTransfer(resumed: plan.resumedFile, resumeRejected: plan.resumeRejected)
+        if let response = result.response, !(200..<300).contains(response.statusCode) {
+            let code = response.statusCode
+            transfer.blocksInlineRetry = Self.hasRetryAfterHeader(response) || (code != 408 && !(500...599).contains(code))
+        } else if result.timedOut && result.response == nil {
+            // URLSession may defer delivering the status and Retry-After until more body bytes arrive.
+            transfer.blocksInlineRetry = true
+        }
+        // A 416 rejects the requested offset even when its error body never finishes.
+        if let response = result.response, response.statusCode == 416, existingBytes > 0 {
+            transfer.deferCleanRestart = Self.hasRetryAfterHeader(response)
+            let total = Self.parseContentRange(response.value(forHTTPHeaderField: "Content-Range"))?.total
+            if total == existingBytes {
+                // All bytes may already be on disk. The caller still verifies the full checksum.
+                transfer.resumed = true
+            } else {
+                transfer.resumeRejected = true
+                transfer.error = NSError(
+                    domain: "DownloadError",
+                    code: 416,
+                    userInfo: [NSLocalizedDescriptionKey: "Download request failed with status code 416"]
+                )
+            }
+            return transfer
+        }
+        // A stalled or dropped error body must not keep bytes a completed terminal 4xx would discard.
+        // Without response headers the partial may still be useful.
+        let terminalClientError = result.response.map {
+            (400..<500).contains($0.statusCode) && !Self.isTemporaryHTTPFailure($0.statusCode)
+        } ?? false
         if result.timedOut {
-            transfer.keepsPartial = true
+            transfer.keepsPartial = !terminalClientError
             transfer.error = NSError(
                 domain: NSURLErrorDomain,
                 code: NSURLErrorTimedOut,
@@ -6934,18 +7100,9 @@ import UIKit
         } else if let error = result.error {
             logger.error("Download failed")
             // A local write error (such as a full disk) is not worth keeping the file for.
-            transfer.keepsPartial = !(error is POSIXError)
+            transfer.keepsPartial = !terminalClientError && !(error is POSIXError)
             transfer.error = error as NSError
         } else if let statusCode = result.response?.statusCode, statusCode < 200 || statusCode >= 300 {
-            if statusCode == 416 && existingBytes > 0 {
-                let total = Self.parseContentRange(result.response?.value(forHTTPHeaderField: "Content-Range"))?.total
-                if total == existingBytes {
-                    // Every byte had already arrived before the last attempt ended; the caller's checksum decides.
-                    transfer.resumed = true
-                    return transfer
-                }
-                transfer.resumeRejected = true
-            }
             logger.error("Download failed")
             transfer.keepsPartial = Self.isTemporaryHTTPFailure(statusCode)
             transfer.error = NSError(

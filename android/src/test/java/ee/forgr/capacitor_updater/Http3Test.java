@@ -273,10 +273,13 @@ public class Http3Test {
     public void aZipRetryAfterAnEngineBodyFailureStaysOnOkHttp() throws Exception {
         initWith(34, 0);
         HttpUrl zip = HttpUrl.get("https://cdn.example.com/bundle.zip");
-        assertTrue(Http3.shouldUseEngine(DownloadService.zipRequest(zip, 42, true)));
-        Request fallback = DownloadService.zipRequest(zip, 42, false);
-        assertFalse("the resumed Range request skips the engine", Http3.shouldUseEngine(fallback));
-        assertEquals("bytes=42-", fallback.header("Range"));
+        assertTrue(Http3.shouldUseEngine(DownloadService.zipRequest(zip, 0, true)));
+        Request fallback = DownloadService.zipRequest(zip, 0, false);
+        assertFalse("an OkHttp fallback retry skips the engine", Http3.shouldUseEngine(fallback));
+        Request resumed = DownloadService.zipRequest(zip, 42, true);
+        assertFalse("a resumed Range request requires identity encoding and skips the engine", Http3.shouldUseEngine(resumed));
+        assertEquals("bytes=42-", resumed.header("Range"));
+        assertEquals("identity", resumed.header("Accept-Encoding"));
         assertFalse("no process-wide cooldown is needed for this", Http3.isSuspended(System.nanoTime()));
 
         // The progress file keeps the version on its first line and the fallback on the next one.
@@ -305,12 +308,12 @@ public class Http3Test {
     @Test
     public void zipAndManifestRequestsOnTheSharedClientReachTheEngine() throws Exception {
         FakeTransport fake = initWith(34, 0);
-        try (Response response = DownloadService.executeZipRequest(HttpUrl.get("https://cdn.example.com/bundle.zip"), 42)) {
+        try (Response response = DownloadService.executeZipRequest(HttpUrl.get("https://cdn.example.com/bundle.zip"), 0)) {
             assertEquals("engine", response.body().string());
         }
         assertEquals(1, fake.requests.size());
         Request sent = fake.requests.get(0);
-        assertEquals("bytes=42-", sent.header("Range"));
+        assertNull(sent.header("Range"));
         assertTrue(sent.header("User-Agent").startsWith("CapacitorUpdater/"));
         // The zip client keeps its 60s floor.
         assertTrue(fake.readTimeoutMs >= 60_000);

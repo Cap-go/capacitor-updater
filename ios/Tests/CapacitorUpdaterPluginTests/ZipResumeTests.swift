@@ -93,7 +93,7 @@ final class ZipResumeTests: XCTestCase {
     private var checksum = ""
     private var statsDir = FileManager.default.temporaryDirectory
     private let cacheFolder = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-        ?? FileManager.default.temporaryDirectory).appendingPathComponent("capgo_downloads")
+                                ?? FileManager.default.temporaryDirectory).appendingPathComponent("capgo_downloads")
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -203,6 +203,8 @@ final class ZipResumeTests: XCTestCase {
     }
 
     func testRepeatedDropsContinueWhereTheyStopped() throws {
+        // Disable inline retries so this test explicitly verifies cross-attempt resume across separate calls.
+        updater.zipInlineRetryMaxRetries = 0
         files.entityTag = "\"v1\""
         files.dropAt = [files.body.count / 2, files.body.count * 8 / 10]
         var offsets = [0]
@@ -316,6 +318,82 @@ final class ZipResumeTests: XCTestCase {
         }
     }
 
+    func testInterruptedRangeRejectionsRestartOnceFromZero() throws {
+        updater.downloadInactivityTimeoutOverride = 1
+        let body = files.body
+        let headers = ["Content-Range": "bytes */1000", "Content-Type": "application/octet-stream"]
+        let errorBody = Data(repeating: 1, count: 32_768)
+        let responses: [LoopbackHTTPServer.Response] = [
+            .init(status: 416, body: errorBody, headers: headers, truncateBodyAt: 16_384),
+            .init(status: 416, body: errorBody, headers: headers, chunkSize: 16_384, chunkDelay: 3)
+        ]
+        for response in responses {
+            let before = server.requests.count
+            server.respond { $0.headers["range"] == nil ? .init(status: 200, body: body) : response }
+            try plantPartial(body.prefix(1_500_000))
+            assertInstalled(try download())
+            XCTAssertEqual(Array(sentRanges().dropFirst(before)), ["bytes=1500000-", nil])
+        }
+    }
+
+    func testInterruptedSecond416DiscardsPartialAndDefersCleanDownload() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        let body = files.body
+        try plantPartial(body.prefix(1_500_000))
+        server.respond { request in
+            guard let range = request.headers["range"] else {
+                return .init(status: 200, body: body, truncateBodyAt: 524_288, chunkSize: 64 * 1024, chunkDelay: 0.002)
+            }
+            return .init(
+                status: 416, body: Data(repeating: 1, count: 32_768),
+                headers: ["Content-Range": "bytes */1000", "Content-Type": "application/octet-stream"],
+                truncateBodyAt: range == "bytes=1500000-" ? nil : 16_384
+            )
+        }
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 416) }
+        XCTAssertEqual(sentRanges(), ["bytes=1500000-", nil, "bytes=524288-"])
+        XCTAssertTrue(partials().isEmpty)
+        XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
+        serve(body)
+        assertInstalled(try download())
+        XCTAssertNil(server.requests.last?.headers["range"])
+    }
+
+    func testShutdownAtBackoffStopsRetryAndKeepsPartial() throws {
+        try plantPartial(files.body.prefix(1_000_000))
+        server.respond { _ in .init(status: 503, body: Data("busy".utf8)) }
+        var retries: [Int] = []
+        updater.zipInlineRetryDelayOverride = { [weak updater] attempt in
+            retries.append(attempt)
+            updater?.shutdown()
+            return 0.25
+        }
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 503) }
+        XCTAssertEqual(retries, [1])
+        XCTAssertEqual(sentRanges(), ["bytes=1000000-"])
+        XCTAssertEqual(partials().map { size($0) }, [1_000_000])
+    }
+
+    func testTimeoutBeforeHeadersDefersRetryAndKeepsPartial() throws {
+        updater.downloadInactivityTimeoutOverride = 1
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        try plantPartial(files.body.prefix(1_000_000))
+        server.respond { _ in
+            .init(status: 416, body: Data(), waitBeforeResponse: { false }, waitBeforeResponseTimeout: 3)
+        }
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, NSURLErrorTimedOut) }
+        XCTAssertEqual(sentRanges(), ["bytes=1000000-"])
+        XCTAssertEqual(partials().map { size($0) }, [1_000_000])
+    }
+
+    func testRejectedRangeWithRetryAfterDiscardsPartialWithoutRestart() throws {
+        try plantPartial(files.body.prefix(1_500_000))
+        server.respond { _ in .init(status: 416, body: Data(), headers: ["Retry-After": "120"]) }
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 416) }
+        XCTAssertEqual(sentRanges(), ["bytes=1500000-"])
+        XCTAssertTrue(partials().isEmpty)
+    }
+
     func testMalformedContentRangesRestartOnce() throws {
         let body = files.body
         let end = body.count - 1
@@ -353,11 +431,14 @@ final class ZipResumeTests: XCTestCase {
     }
 
     func testHttpErrorsKeepThePartialOnlyWhenTheyAreTemporary() throws {
-        for (status, kept) in [(404, false), (410, false), (403, false), (429, true), (503, true)] {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        for (status, kept, expectedRequests) in [(404, false, 1), (410, false, 1), (403, false, 1), (429, true, 1), (503, true, 3)] {
+            let before = server.requests.count
             try plantPartial(files.body.prefix(1_500_000))
             server.respond { _ in .init(status: status, body: Data("error".utf8)) }
             XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, status) }
             XCTAssertEqual(partials().map { size($0) }, kept ? [1_500_000] : [], "HTTP \(status)")
+            XCTAssertEqual(server.requests.count - before, expectedRequests, "HTTP \(status)")
         }
     }
 
@@ -403,7 +484,8 @@ final class ZipResumeTests: XCTestCase {
         for index in 0..<4 {
             _ = try plant("other\(index)", age: Double(index))
         }
-        files.dropAt = [files.body.count / 2]
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        files.dropAt = [files.body.count / 2, files.body.count * 2 / 3, files.body.count * 3 / 4]
         XCTAssertThrowsError(try download())
         XCTAssertEqual(partials().count, CapgoUpdater.maxZipPartials)
     }
@@ -429,6 +511,7 @@ final class ZipResumeTests: XCTestCase {
         }
         let versions = [version + "-a", version + "-b"]
         let updaters = [makeUpdater(), makeUpdater()]
+        updaters.forEach { $0.zipInlineRetryMaxRetries = 0 }
         defer {
             for (updater, version) in zip(updaters, versions) {
                 updater.resetIncompleteDownloadRetryCount(version: version)
@@ -524,6 +607,201 @@ final class ZipResumeTests: XCTestCase {
         let damaged = Array("\"unterminated".utf8)
         XCTAssertEqual(setxattr(file.path, "app.capgo.etag", damaged, damaged.count, 0, 0), 0)
         XCTAssertNil(CapgoUpdater.loadEntityTag(at: file), "a damaged stored tag is never sent")
+    }
+
+    func testInlineRetryRecoversSingleAndDoubleDropsOnFirstCall() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        files.entityTag = "\"v-inline\""
+        files.dropAt = [files.body.count / 3, files.body.count * 4 / 5]
+
+        assertInstalled(try downloadInBackground())
+        XCTAssertEqual(server.requests.count, 3)
+        XCTAssertNil(server.requests[0].headers["range"])
+        XCTAssertNotNil(server.requests[1].headers["range"])
+        XCTAssertEqual(server.requests[1].headers["if-range"], "\"v-inline\"")
+        XCTAssertEqual(server.requests[1].headers["accept-encoding"], "identity")
+        XCTAssertNotNil(server.requests[2].headers["range"])
+        XCTAssertEqual(server.requests[2].headers["if-range"], "\"v-inline\"")
+        XCTAssertEqual(updater.count("download_zip_start"), 1)
+        XCTAssertEqual(updater.count("download_zip_complete"), 1)
+        let errors = updater.list(raw: true).filter { $0.getVersionName() == version && $0.isErrorStatus() }
+        XCTAssertTrue(errors.isEmpty, "inline recovery must not record an ERROR bundle")
+    }
+
+    func testInlineRetryExhaustionPreservesPartialForNextAttempt() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        files.entityTag = "\"v-exhaust\""
+        files.dropAt = [files.body.count / 3, files.body.count / 2, files.body.count * 4 / 5]
+
+        XCTAssertThrowsError(try download()) { XCTAssertFalse($0 is ObjectSavableError, "\($0)") }
+        XCTAssertEqual(server.requests.count, 3)
+        XCTAssertEqual(partials().count, 1)
+        let preserved = size(partials().first)
+        XCTAssertGreaterThan(preserved, files.body.count / 2)
+
+        assertInstalled(try download())
+        XCTAssertEqual(server.requests.count, 4)
+        XCTAssertEqual(server.requests[3].headers["range"], "bytes=\(preserved)-")
+        XCTAssertEqual(server.requests[3].headers["if-range"], "\"v-exhaust\"")
+    }
+
+    func testInlineRetryRecoversTransient503() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        let body = files.body
+        let lock = NSLock()
+        var attempts = 0
+        server.respond { _ in
+            lock.lock()
+            attempts += 1
+            let current = attempts
+            lock.unlock()
+            return current == 1 ? .init(status: 503, body: Data("busy".utf8)) : .init(status: 200, body: body)
+        }
+        assertInstalled(try download())
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertEqual(updater.count("download_zip_start"), 1)
+    }
+
+    func testInlineRetrySkips503WithRetryAfterAndPreservesPartial() throws {
+        let withSeconds = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: ["Retry-After": "30"])
+        let withDate = HTTPURLResponse(
+            url: url,
+            statusCode: 503,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"]
+        )
+        let withBlank = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: ["Retry-After": "   "])
+        let withoutHeader = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)
+        XCTAssertTrue(CapgoUpdater.hasRetryAfterHeader(withSeconds))
+        XCTAssertTrue(CapgoUpdater.hasRetryAfterHeader(withDate))
+        XCTAssertFalse(CapgoUpdater.hasRetryAfterHeader(withBlank))
+        XCTAssertFalse(CapgoUpdater.hasRetryAfterHeader(withoutHeader))
+        XCTAssertFalse(CapgoUpdater.hasRetryAfterHeader(nil))
+
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        try plantPartial(files.body.prefix(1_000_000))
+        server.respond { _ in .init(status: 503, body: Data("busy".utf8), headers: ["Retry-After": "30"]) }
+
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 503) }
+        XCTAssertEqual(server.requests.count, 1, "503 with Retry-After must skip inline retries")
+        XCTAssertEqual(partials().map { size($0) }, [1_000_000], "503 with Retry-After must preserve the partial")
+    }
+
+    func testInterruptedErrorBodiesRespectPartialRetentionAfterHeaders() throws {
+        updater.downloadInactivityTimeoutOverride = 1
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        let body = Data(repeating: 1, count: 32_768)
+        for (status, stalled, keep) in [(404, true, false), (410, false, false), (429, true, true), (408, false, true), (503, false, true)] {
+            let before = server.requests.count
+            try plantPartial(files.body.prefix(1_000_000))
+            server.respond { _ in
+                .init(
+                    status: status, body: body,
+                    headers: ["Content-Type": "application/octet-stream", "Retry-After": "120"],
+                    truncateBodyAt: stalled ? nil : 16_384, chunkSize: 16_384, chunkDelay: 3
+                )
+            }
+            XCTAssertThrowsError(try download()) { error in
+                if stalled {
+                    XCTAssertEqual((error as NSError).code, NSURLErrorTimedOut)
+                }
+            }
+            XCTAssertEqual(server.requests.count - before, 1, "HTTP \(status)")
+            XCTAssertEqual(partials().map { size($0) }, keep ? [1_000_000] : [], "HTTP \(status)")
+        }
+    }
+
+    func testStalledErrorBodiesRespectHTTPRetryExclusions() throws {
+        try assertStalledErrorBodiesDoNotRetry(headers: [:])
+    }
+
+    func testStalledJSONErrorBodiesRespectHTTPRetryExclusions() throws {
+        try assertStalledErrorBodiesDoNotRetry(headers: ["Content-Type": "application/json"])
+    }
+
+    private func assertStalledErrorBodiesDoNotRetry(headers: [String: String]) throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        updater.downloadInactivityTimeoutOverride = 1
+        for status in [503, 429, 404] {
+            let before = server.requests.count
+            let fields = status == 503 ? headers.merging(["Retry-After": "120"]) { _, new in new } : headers
+            server.respond { _ in
+                .init(
+                    status: status, body: Data("busy".utf8),
+                    headers: fields,
+                    chunkSize: 1, chunkDelay: 3
+                )
+            }
+            XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, NSURLErrorTimedOut) }
+            XCTAssertEqual(server.requests.count - before, 1, "Stalled HTTP \(status) must not retry inline")
+        }
+    }
+
+    func testInlineRetryBackoffDelayAppliesBoundedJitter() {
+        XCTAssertEqual(CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0, retryAttempt: 1), 0)
+        XCTAssertEqual(CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0.25, retryAttempt: 0), 0)
+
+        var attempt1Values = Set<Int>()
+        var attempt2Values = Set<Int>()
+        for _ in 0..<64 {
+            let delay1 = CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0.25, retryAttempt: 1)
+            XCTAssertGreaterThanOrEqual(delay1, 0.20)
+            XCTAssertLessThanOrEqual(delay1, 0.30)
+            attempt1Values.insert(Int((delay1 * 10_000).rounded()))
+
+            let delay2 = CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0.25, retryAttempt: 2)
+            XCTAssertGreaterThanOrEqual(delay2, 0.40)
+            XCTAssertLessThanOrEqual(delay2, 0.60)
+            attempt2Values.insert(Int((delay2 * 10_000).rounded()))
+        }
+        XCTAssertGreaterThan(attempt1Values.count, 1)
+        XCTAssertGreaterThan(attempt2Values.count, 1)
+    }
+
+    func testInlineRetrySkipsWhenRemainingOverallTimeoutCannotFitBackoff() throws {
+        files.dropAt = [files.body.count / 2]
+        updater.downloadOverallTimeoutOverride = 1.0
+        updater.zipInlineRetryDelayOverride = { _ in 2.0 }
+        let started = ProcessInfo.processInfo.systemUptime
+        XCTAssertThrowsError(try download())
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 1.5)
+        XCTAssertEqual(server.requests.count, 1)
+        XCTAssertEqual(partials().count, 1)
+    }
+
+    func testSecondBadResumeInOneAttemptDoesNotBlockTheVersion() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        let body = files.body
+        let half = body.count / 2
+        let tail = Data(repeating: 9, count: body.count - half)
+        let lock = NSLock()
+        var count = 0
+        server.respond { request in
+            lock.lock()
+            count += 1
+            let current = count
+            lock.unlock()
+            switch current {
+            case 1, 3:
+                let start = Int(request.headers["range"]?.dropFirst(6).dropLast() ?? "0") ?? 0
+                return .init(
+                    status: 206, body: current == 1 ? Data(body.dropFirst(start)) : Data(tail.suffix(body.count - start)),
+                    headers: ["Content-Range": "bytes \(start)-\(body.count - 1)/\(body.count)"]
+                )
+            case 2:
+                return .init(status: 200, body: body, truncateBodyAt: half, chunkSize: 64 * 1024, chunkDelay: 0.002)
+            default:
+                return .init(status: 200, body: body)
+            }
+        }
+        try plantPartial(Data(repeating: 1, count: half))
+        XCTAssertThrowsError(try download()) { XCTAssertFalse($0 is ObjectSavableError, "\($0)") }
+        XCTAssertEqual(server.requests.count, 3)
+        XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
+        XCTAssertEqual(updater.count("checksum_fail"), 0)
+        XCTAssertTrue(partials().isEmpty)
+        assertInstalled(try download())
+        XCTAssertNil(server.requests[3].headers["range"])
     }
 
     deinit {

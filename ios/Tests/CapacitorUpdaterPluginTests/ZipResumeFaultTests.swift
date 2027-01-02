@@ -53,7 +53,7 @@ final class ZipResumeFaultTests: XCTestCase {
     private var updaters: [TracingUpdater] = []
     private var statsDir = FileManager.default.temporaryDirectory
     private let cacheFolder = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-        ?? FileManager.default.temporaryDirectory).appendingPathComponent("capgo_downloads")
+                                ?? FileManager.default.temporaryDirectory).appendingPathComponent("capgo_downloads")
     private var url: URL { server.baseURL.appendingPathComponent("bundle.zip") }
 
     override func setUpWithError() throws {
@@ -193,14 +193,16 @@ extension ZipResumeFaultTests {
                 + "\(started) download_zip_complete[attempt_id]; records pending; charged 1; blocked false"
         )
         XCTAssertEqual(
-            try traceFreshAttempt(checksum: checksum) { _ in
+            try traceFreshAttempt(checksum: checksum, configure: { $0.zipInlineRetryMaxRetries = 0 }, response: { _ in
                 .init(status: 200, body: large, truncateBodyAt: cut, chunkSize: cut - 1, chunkDelay: 0.5)
-            },
+            }),
             "network error; requests 1 ranged 0; percents [0, \(cutPercent)]; \(failed)"
         )
         for status in [404, 416, 503] {
             XCTAssertEqual(
-                try traceFreshAttempt(checksum: checksum) { _ in .init(status: status, body: Data("no".utf8)) },
+                try traceFreshAttempt(checksum: checksum, configure: { $0.zipInlineRetryMaxRetries = 0 }, response: { _ in
+                    .init(status: status, body: Data("no".utf8))
+                }),
                 "DownloadError \(status); requests 1 ranged 0; percents [0]; \(failed)"
             )
         }
@@ -210,7 +212,10 @@ extension ZipResumeFaultTests {
                 + "\(started) checksum_fail delete; records ; charged 1; blocked true"
         )
         XCTAssertEqual(
-            try traceFreshAttempt(checksum: checksum, configure: { $0.downloadInactivityTimeoutOverride = 0.3 }, response: { _ in
+            try traceFreshAttempt(checksum: checksum, configure: {
+                $0.downloadInactivityTimeoutOverride = 0.3
+                $0.zipInlineRetryMaxRetries = 0
+            }, response: { _ in
                 .init(status: 200, body: body, waitBeforeResponse: { false }, waitBeforeResponseTimeout: 1)
             }),
             "NSURLErrorDomain -1001; requests 1 ranged 0; percents [0]; \(failed)"
@@ -377,6 +382,7 @@ extension ZipResumeFaultTests {
             let entityTag = ["\"v1\"", "W/\"v1\"", nil].randomElement(using: &generator) ?? nil
             let version = "fault-\(seed)-\(UUID().uuidString)"
             var updater = makeUpdater()
+            updater.zipInlineRetryDelayOverride = { _ in 0 }
             var installed = false
             if Bool.random(using: &generator) {
                 // Half of the scenarios start with what an earlier launch left behind.
@@ -420,7 +426,12 @@ extension ZipResumeFaultTests {
                 let served = log
                 lock.unlock()
                 // URLSession itself repeats a GET that got no response.
-                XCTAssertLessThanOrEqual(served.filter { $0.name != "no response" }.count, 2, "at most one clean restart, " + context(served))
+                let maxRequestsPerAttempt = 1 + updater.zipInlineRetryMaxRetries + 1
+                XCTAssertLessThanOrEqual(
+                    served.filter { $0.name != "no response" }.count,
+                    maxRequestsPerAttempt,
+                    "at most bounded inline retries plus one clean restart, " + context(served)
+                )
                 switch result {
                 case let .success(bundle):
                     installed = true
@@ -441,6 +452,7 @@ extension ZipResumeFaultTests {
                     try killApp(using: &generator)
                     updater.shutdown()
                     updater = makeUpdater()
+                    updater.zipInlineRetryDelayOverride = { _ in 0 }
                 }
             }
             XCTAssertTrue(installed, "seed \(seed)")
@@ -481,6 +493,35 @@ extension ZipResumeFaultTests {
         let kept = try Data(contentsOf: XCTUnwrap(partials().first))
         XCTAssertFalse(kept.isEmpty)
         XCTAssertEqual(kept, Data(archive.prefix(kept.count)), "only clean bytes are left for the next attempt")
+    }
+
+    /// A 416 that arrives as the overall limit expires must not start a clean GET on a zero budget.
+    func testRejectedResumeDoesNotStartCleanGetAfterOverallTimeout() throws {
+        let archive = Data(repeating: 3, count: 200_000)
+        let version = UUID().uuidString
+        let checksum = CryptoCipher.sha256Hex(archive)
+        let partial = cacheFolder.appendingPathComponent(CapgoUpdater.zipPartialFileName(url: url, version: version, wireSha256: checksum))
+        try Data(repeating: 9, count: 80_000).write(to: partial)
+        server.respond { request in
+            if request.headers["range"] != nil {
+                // Empty bodies finish at once; stall a chunked 416 so the 1 s budget expires first.
+                return .init(
+                    status: 416, body: Data(repeating: 1, count: 32_768),
+                    headers: ["Content-Range": "bytes */200000", "Content-Type": "application/octet-stream"],
+                    chunkSize: 16_384, waitBeforeContinuingBody: { false }, waitBeforeContinuingBodyTimeout: 5
+                )
+            }
+            return .init(status: 200, body: archive)
+        }
+        let updater = makeUpdater()
+        defer { forget(version, updater) }
+        updater.downloadOverallTimeoutOverride = 1
+        XCTAssertThrowsError(try updater.downloadVerified(url: url, version: version, sessionKey: "", expectedChecksum: checksum)) {
+            XCTAssertEqual(($0 as NSError).code, NSURLErrorTimedOut)
+        }
+        XCTAssertEqual(server.requests.map { $0.headers["range"] }, ["bytes=80000-"])
+        XCTAssertTrue(partials().isEmpty, "the rejected partial must be dropped for the next attempt")
+        XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
     }
 
     /// Manifest transfers share the streaming code but still drop the unwritten block when a timeout cuts them off.
