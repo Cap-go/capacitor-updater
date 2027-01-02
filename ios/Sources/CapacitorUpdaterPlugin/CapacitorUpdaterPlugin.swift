@@ -527,6 +527,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     #endif
     #if CAPGO_UPDATER_PREVIEW
     let previewStateLock = NSLock()
+    /// Serializes read-modify-write updates of the stored preview sessions dictionary.
+    let previewSessionsLock = NSLock()
+    /// Serializes UserDefaults writes so the mutation lock is not held across `set` / `synchronize`.
+    let previewSessionsPersistLock = NSRecursiveLock()
     var backingPreviewSessionEnabled = false
     public var previewSessionEnabled: Bool {
         get {
@@ -872,6 +876,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             resetWhenUpdate: resetWhenUpdate,
             nativeBuildVersionChanged: nativeBuildVersionChanged
         )
+
+        // Hold a UIApplication background task while async trash unlinking is active.
+        CapgoUpdater.asyncDeleteBackgroundTaskBegin = { name, expirationHandler in
+            UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: expirationHandler)
+        }
+        CapgoUpdater.asyncDeleteBackgroundTaskEnd = { taskID in
+            UIApplication.shared.endBackgroundTask(taskID)
+        }
 
         self.shareLaunchStateWithDownloads()
         // Downloads (including shake-menu / CapgoUpdater entry points) wait on this gate.
@@ -1586,8 +1598,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.cleanupStateLock.unlock()
                 self.cleanupLock.unlock()
                 self.cleanupGroup.leave()
-                endCleanupBackgroundTask()
                 self.logger.info("Cleanup complete")
+                // Keep the cleanup background task alive until queued async unlinks finish (or expire),
+                // without delaying the download gate that already opened above.
+                bgTaskLock.lock()
+                let alreadyExpired = cleanupTaskExpired
+                bgTaskLock.unlock()
+                if !alreadyExpired && CapgoUpdater.hasPendingBundleDeletions() {
+                    _ = CapgoUpdater.drainPendingBundleDeletions()
+                }
+                endCleanupBackgroundTask()
             }
 
             // Michael (WcaleNieWolny) at 04.01.2026
@@ -2031,19 +2051,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private struct ValidatedManifestStructure {
-        let resolvedTargets: [String]
+        let resolvedTargetPaths: [String]
         let rawHashes: [String]
         let firstStructuralError: Error?
     }
 
-    private func validateManifestEntryStructure(_ manifestEntries: [ManifestEntry]) -> ValidatedManifestStructure {
+    private func validateManifestEntryStructure(
+        _ manifestEntries: [ManifestEntry],
+        firstInvalidURLIndex: Int?
+    ) -> ValidatedManifestStructure {
         var seenTargets = Set<String>()
-        var resolvedTargets: [String] = []
-        resolvedTargets.reserveCapacity(manifestEntries.count)
+        var resolvedTargetPaths: [String] = []
+        resolvedTargetPaths.reserveCapacity(manifestEntries.count)
         var rawHashes: [String] = []
         rawHashes.reserveCapacity(manifestEntries.count)
 
-        for entry in manifestEntries {
+        for (index, entry) in manifestEntries.enumerated() {
             guard let fileName = entry.file_name,
                   let downloadUrl = entry.download_url else {
                 let error = NSError(
@@ -2051,15 +2074,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "Manifest entry is missing file_name or download_url"]
                 )
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
-            guard URL(string: downloadUrl) != nil else {
+            // The scheme pass already parsed every URL; reuse its first malformed index.
+            guard index != firstInvalidURLIndex else {
                 let error = NSError(
                     domain: "ManifestDownloadError",
                     code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "Invalid manifest download URL for file \(fileName): \(downloadUrl)"]
                 )
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
             guard let entryFileHash = entry.file_hash, !entryFileHash.isEmpty else {
                 let error = NSError(
@@ -2067,7 +2091,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "Manifest entry is missing file_hash for \(fileName)"]
                 )
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
             // Append hash before path/duplicate checks so checksum validation preserves exact serial error order.
             rawHashes.append(entryFileHash)
@@ -2077,19 +2101,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             do {
                 (normalizedRelativePath, isASCII) = try CapgoUpdater.normalizeLexicalRelativePath(targetFileName)
             } catch {
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
-            guard seenTargets.insert(CapgoUpdater.fastLowercased(normalizedRelativePath, knownASCII: isASCII)).inserted else {
+            // Standardize once and reuse the path for duplicate detection and descriptor fingerprints.
+            let prefixedPath = "/capgo-manifest-root/\(normalizedRelativePath)"
+            let targetPath = isASCII
+                ? prefixedPath
+                : CapgoUpdater.standardizedPathFast(URL(fileURLWithPath: prefixedPath))
+            guard seenTargets.insert(CapgoUpdater.fastLowercased(targetPath, knownASCII: isASCII)).inserted else {
                 let error = NSError(
                     domain: "ManifestEntryError",
                     code: 3,
                     userInfo: [NSLocalizedDescriptionKey: "Duplicate manifest target path for \(fileName)"]
                 )
-                return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
+                return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: error)
             }
-            resolvedTargets.append("/capgo-manifest-root/\(normalizedRelativePath)")
+            resolvedTargetPaths.append(targetPath)
         }
-        return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: nil)
+        return ValidatedManifestStructure(resolvedTargetPaths: resolvedTargetPaths, rawHashes: rawHashes, firstStructuralError: nil)
     }
 
     func validateAndBuildDownloadDescriptor(
@@ -2121,13 +2150,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     ]
                 )
             }
-            for entry in manifestEntries {
-                if let downloadUrl = entry.download_url, let entryUrl = URL(string: downloadUrl) {
+            // Scheme errors take priority across the entire manifest. Defer malformed URLs to entry order.
+            var firstInvalidURLIndex: Int?
+            for (index, entry) in manifestEntries.enumerated() {
+                guard let downloadUrl = entry.download_url else { continue }
+                if let entryUrl = URL(string: downloadUrl) {
                     try self.implementation.assertAllowedScheme(entryUrl)
+                } else if firstInvalidURLIndex == nil {
+                    firstInvalidURLIndex = index
                 }
             }
 
-            let structure = validateManifestEntryStructure(manifestEntries)
+            let structure = validateManifestEntryStructure(manifestEntries, firstInvalidURLIndex: firstInvalidURLIndex)
             let publicKey = self.implementation.publicKey
             let decryptedChecksums: [CryptoCipher.BundleChecksum]
             if !publicKey.isEmpty {
@@ -2156,7 +2190,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 let signed = decryptedChecksums[index]
                 entries.append(
                     ManifestFingerprintEntry(
-                        targetPath: structure.resolvedTargets[index],
+                        targetPath: structure.resolvedTargetPaths[index],
                         fileHash: signed.plain
                     )
                 )
@@ -5860,6 +5894,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         backendError: String,
         res: AppVersion,
         current: BundleInfo,
+        failedActivationSnapshot: String,
         plannedDirectUpdate: Bool,
         taskToken: BackgroundTaskToken? = nil,
         downloadAttemptId: UInt64? = nil
@@ -5870,6 +5905,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             current: current
         )
         self.notifyBreakingEventsIfNeeded(response: res, version: res.version)
+        if responseKind == "up_to_date" {
+            self.implementation.clearFailedActivationOnUpToDate(
+                error: backendError,
+                snapshotAtCheckStart: failedActivationSnapshot,
+                statusCode: res.statusCode
+            )
+        }
 
         let isFailure = responseKind == "failed"
         if isFailure {
@@ -6203,6 +6245,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             #endif
             let taskToken = self.startDownloadBackgroundTask(forAttemptId: downloadAttemptId)
             self.logger.info("Check for update via \(currentUpdateUrl)")
+            let failedActivationSnapshot = self.implementation.failedActivationSnapshot()
             let res = self.implementation.getLatest(url: url, channel: nil)
             var current = self.implementation.getCurrentBundle()
             #if CAPGO_UPDATER_PREVIEW
@@ -6221,6 +6264,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     backendError: backendError,
                     res: res,
                     current: current,
+                    failedActivationSnapshot: failedActivationSnapshot,
                     plannedDirectUpdate: plannedDirectUpdate,
                     taskToken: taskToken,
                     downloadAttemptId: downloadAttemptId
@@ -7272,6 +7316,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             backgroundWork!.cancel()
             logger.info("Background Timer Task canceled, Activity resumed before timer completes")
         }
+        CapgoUpdater.reacquireAsyncDeleteBackgroundTaskForPendingWork()
         self.installQueuedBundleOnForegroundIfNeeded()
         if self._isAutoUpdateEnabled() {
             self.scheduleLaunchSplashscreenTimeoutIfNeeded()
@@ -7347,6 +7392,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         #endif
+        let failedActivationSnapshot = self.implementation.failedActivationSnapshot()
         let res = self.implementation.getLatest(url: url, channel: nil)
         let current = self.implementation.getCurrentBundle()
         #if CAPGO_UPDATER_PREVIEW
@@ -7359,7 +7405,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let backendError = res.error ?? ""
         let backendKind = res.kind ?? ""
         if !backendError.isEmpty || !backendKind.isEmpty {
-            self.notifyUpdateCheckResult(backendError: backendError, res: res, current: current)
+            let (responseKind, _, _) = self.notifyUpdateCheckResult(backendError: backendError, res: res, current: current)
+            if responseKind == "up_to_date" {
+                self.implementation.clearFailedActivationOnUpToDate(
+                    error: backendError,
+                    snapshotAtCheckStart: failedActivationSnapshot,
+                    statusCode: res.statusCode
+                )
+            }
             return
         }
 

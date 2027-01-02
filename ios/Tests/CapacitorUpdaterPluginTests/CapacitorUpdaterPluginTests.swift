@@ -540,6 +540,13 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
         listedBundles
     }
 
+    override func hasListedBundleEntry(id: String) -> Bool {
+        if listedBundles.contains(where: { $0.getId() == id }) {
+            return true
+        }
+        return super.hasListedBundleEntry(id: id)
+    }
+
     #if CAPGO_UPDATER_PREVIEW
     override func getPreviewFallbackBundle() -> BundleInfo? {
         previewFallbackBundleValue
@@ -3626,7 +3633,7 @@ class CapacitorUpdaterTests: XCTestCase {
         )
         var attempt = 1
         while now < seconds {
-            guard retries.wait(afterAttempt: attempt, cleanGetFallback: false) else {
+            guard retries.beforeRequest(), retries.wait(afterAttempt: attempt, retryable: true, networkDrop: true) else {
                 XCTAssertEqual(attempt, ManifestRetries.quickAttempts)
                 return false
             }
@@ -5868,6 +5875,30 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(updater.deleteCalls, 0)
         XCTAssertEqual(updater.lastSetNextBundleId, "zip-id")
+    }
+
+    func testManifestDescriptorRejectsEquivalentTargetsBeforeDownload() throws {
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+
+        for names in [["assets/app.js", "assets/app.js.br"], ["assets/Café.js", "assets/./CAFE\u{301}.JS.br"]] {
+            let entries = names.map {
+                ManifestEntry(file_name: $0, file_hash: "hash", download_url: "https://example.com/file")
+            }
+            XCTAssertThrowsError(try testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/m",
+                version: "6.0.0",
+                sessionKey: "",
+                checksum: "",
+                manifestEntries: entries
+            )) { error in
+                XCTAssertEqual((error as NSError).domain, "ManifestEntryError")
+                XCTAssertEqual((error as NSError).code, 3)
+            }
+        }
+        XCTAssertEqual(updater.manifestDownloadCalls, 0)
     }
 
     func testConcurrentManifestDownloadsCoalesceOnlyWhenManifestMatches() throws {

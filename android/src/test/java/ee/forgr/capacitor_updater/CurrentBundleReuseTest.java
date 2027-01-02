@@ -40,6 +40,7 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowLog;
 
 /** The delta cache is purgeable: a manifest update must then reuse the installed bundle instead of the network. */
 @RunWith(RobolectricTestRunner.class)
@@ -116,6 +117,7 @@ public class CurrentBundleReuseTest {
 
     @After
     public void tearDown() throws Exception {
+        CapgoUpdater.drainPendingBundleDeletions(10_000L);
         RealLink.reset();
         DownloadService.currentBundleAfterHashHookForTesting = null;
         DownloadService.setHttpsOnly(true);
@@ -150,6 +152,35 @@ public class CurrentBundleReuseTest {
         assertRequests("changed.js");
         assertContent(installed, "cached.js", "cached");
         assertContent(installed, "purged.js", "purged");
+    }
+
+    @Test
+    public void manifestDebugMessagesFollowTheCurrentLevel() throws Exception {
+        Logger logger = new Logger("ManifestDebug");
+        DownloadService.setLogger(logger);
+        cacheFile("cached.js", "cached");
+        install(new JSONArray().put(entry("cached.js", "cached", null)));
+        assertTrue(
+            ShadowLog.getLogsForTag(logger.getTag())
+                .stream()
+                .noneMatch((item) -> item.type == android.util.Log.DEBUG)
+        );
+
+        logger.setLevelName("debug");
+        JSONArray manifest = new JSONArray();
+        manifest.put(entry("cached.js", "cached", null));
+        manifest.put(entry("same.js", "same", "same"));
+        manifest.put(entry("changed.js", "new", "old"));
+        install(manifest);
+
+        List<String> messages = ShadowLog.getLogsForTag(logger.getTag())
+            .stream()
+            .filter((item) -> item.type == android.util.Log.DEBUG)
+            .map((item) -> item.msg)
+            .toList();
+        assertTrue(messages.contains("🔎 already cached cached.js"));
+        assertTrue(messages.contains("🔎 using current bundle file same.js"));
+        assertTrue(messages.contains("🔎 downloadAndVerify " + server.url("/changed.js")));
     }
 
     @Test
@@ -583,6 +614,8 @@ public class CurrentBundleReuseTest {
     }
 
     private static void assertNoTemporaryFiles(File root) throws IOException {
+        // Async rename-aside unlinks may still be running; walking a disappearing trash tree would fail.
+        CapgoUpdater.drainPendingBundleDeletions(10_000L);
         try (var files = Files.walk(root.toPath())) {
             assertTrue(files.map(Path::toString).noneMatch((path) -> path.endsWith(".tmp")));
         }
