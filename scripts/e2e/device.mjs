@@ -208,14 +208,22 @@ export class IosDevice {
     // uninstall terminates a running copy first.
     await this.simctl(['uninstall', this.udid, APP_ID], { allowFailure: true, timeoutMs: 60_000 });
     await this.simctl(['install', this.udid, appPath], { timeoutMs: 120_000 });
+    // Simulator apps run as host processes from this per-install bundle path, so the host process
+    // table shows the app pid directly, without asking the simulator.
+    const { stdout } = await this.simctl(['get_app_container', this.udid, APP_ID], { timeoutMs: 60_000 });
+    this.appBundlePath = `${stdout.trim()}/`;
   }
 
-  // A new process: its console (a pty, so Swift print is line buffered) feeds the log stream.
-  // simctl prints `<bundle id>: <pid>` once the process exists and exits when the app dies, so both
-  // launch and kill wait on that console process instead of polling the simulator.
+  async appPid() {
+    const { stdout } = await run('pgrep', ['-f', this.appBundlePath], { allowFailure: true, timeoutMs: 10_000 });
+    const pid = Number(stdout.trim().split('\n')[0]);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  }
+
+  // A new process: its console (a pty, so Swift print is line buffered) feeds the log stream and
+  // exits when the app dies.
   async launch() {
-    const started = new RegExp(`^${APP_ID.replaceAll('.', '\\.')}: (\\d+)`);
-    const before = this.logs.count(started);
+    const previous = await this.appPid();
     const child = this.logs.attach('xcrun', [
       'simctl',
       'launch',
@@ -231,36 +239,55 @@ export class IosDevice {
         if (child.exitCode !== null || child.signalCode !== null) {
           throw new Error(`simctl launch exited early:\n${this.logs.lines.slice(-20).join('\n')}`);
         }
-        return this.logs.count(started) > before;
+        const pid = await this.appPid();
+        if (pid === null || pid === previous) {
+          return false;
+        }
+        this.pid = pid;
+        return true;
       },
       60_000,
       50,
     );
-    const pidLine = this.logs.lines.findLast((line) => started.test(line));
-    this.appPid = Number(started.exec(pidLine)[1]);
   }
 
+  // Simulator apps are host processes: SIGKILL ends the app at once, like a user force quit,
+  // without simctl terminate, which can block while SpringBoard is busy.
   async kill() {
+    const pid = this.pid ?? (await this.appPid());
     const child = this.appConsole;
-    // Simulator apps are host processes: SIGKILL ends the app at once, like a user force quit,
-    // without simctl terminate, which can block while SpringBoard is busy.
-    if (this.appPid) {
-      try {
-        process.kill(this.appPid, 'SIGKILL');
-      } catch (error) {
-        if (error.code !== 'ESRCH') throw error;
-      }
+    this.pid = null;
+    this.appConsole = null;
+    if (pid === null) {
+      return;
     }
-    this.appPid = null;
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
+    await waitUntil(
+      'the app process to exit',
+      async () => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch (error) {
+          if (error.code === 'ESRCH') return true;
+          throw error;
+        }
+      },
+      15_000,
+      50,
+    );
     if (child) {
       await waitUntil(
-        'the app process to exit',
+        'the app console to close',
         async () => child.exitCode !== null || child.signalCode !== null,
         15_000,
         50,
       );
     }
-    this.appConsole = null;
   }
 
   async background() {
