@@ -1688,7 +1688,7 @@ public class CapgoUpdater {
                     DownloadWorkerManager.cancelBundleDownload(this.context(), info.getId(), version);
                 }
                 this.markInterruptedDownloadBundle(info.getId());
-                this.saveBundleInfo(info.getId(), info.setStatus(BundleStatus.ERROR));
+                this.saveBundleInfo(info.getId(), currentInfo.setStatus(BundleStatus.ERROR));
                 this.removeCappedInterruptedBundleFilesLocked(info.getId(), version);
                 if (!reset && this.prefs != null && !this.prefs.getBoolean(reportedKey, false)) {
                     reportFailure = true;

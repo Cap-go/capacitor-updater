@@ -471,4 +471,26 @@ public class ColdBootCleanupAndBatchDeleteTest {
             Thread.interrupted();
         }
     }
+
+    @Test
+    public void batchDeleteKeepsDurablePendingStateWhenFinalizeCommitFails() throws Exception {
+        final File root = temporary.newFolder();
+        final TrackingPrefsHarness h = new TrackingPrefsHarness(root);
+        final File dir = h.createBundle("fin0000001", "1.0.0", BundleStatus.SUCCESS);
+
+        doAnswer((inv) -> {
+            inv.callRealMethod();
+            h.failNextCommit.set(true);
+            return null;
+        })
+            .when(h.updater)
+            .deleteDirectory(any(File.class));
+
+        final Set<String> deleted = h.updater.deleteObsoleteBundles(Arrays.asList("fin0000001"));
+
+        assertTrue(deleted.isEmpty());
+        assertFalse(dir.exists());
+        assertEquals("fin0000001", h.durable.get("pendingDeleteIds"));
+        assertEquals(BundleStatus.DELETING, BundleInfo.fromJSON((String) h.durable.get("fin0000001_info")).getStatus());
+    }
 }
