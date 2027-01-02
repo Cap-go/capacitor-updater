@@ -10,11 +10,35 @@ import android.hardware.SensorEvent;
 import android.os.SystemClock;
 import com.getcapacitor.BridgeActivity;
 import java.lang.reflect.Field;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 
 public class ShakeMenuHardeningTest {
+
+    @Test
+    public void channelNamesPreserveParserOrderDuplicatesAndEmptyNames() throws Exception {
+        String data = """
+        [{"id":1,"name":"beta"},{"id":2},{"id":3,"name":"beta"},{"id":4,"name":""},
+         {"id":5,"name":" five "},{"id":6,"name":"six"},{"id":7,"name":"last"}]
+        """;
+        Object rows = CapgoUpdater.parseListChannelsResponse(data).get("channels");
+        assertEquals(List.of("beta", "", "beta", "", " five ", "six", "last"), ShakeMenu.channelNames(rows));
+    }
+
+    @Test
+    public void channelNamesDistinguishMissingRowsFromAnEmptyPicker() {
+        assertNull(ShakeMenu.channelNames(null));
+        assertNull(ShakeMenu.channelNames("invalid"));
+        assertNull(ShakeMenu.channelNames(List.of()));
+        assertNull(ShakeMenu.channelNames(Arrays.asList(null, 42, Map.of(), Map.of(1, "name"))));
+        assertEquals(List.of(), ShakeMenu.channelNames(List.of(Map.of("id", 1))));
+        assertEquals(List.of(), ShakeMenu.channelNames(List.of(Map.of("name", 42))));
+        assertEquals(List.of("ok"), ShakeMenu.channelNames(List.of(Map.of("id", 1), Map.of("name", "ok"), Map.of("name", false))));
+    }
 
     @Test
     public void shakeMenu_activityValiditySafeDismissAndTruncationHint() {

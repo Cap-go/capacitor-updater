@@ -678,6 +678,9 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
                 new Thread(() -> {
                     final CapgoUpdater updater = plugin.implementation;
                     updater.listChannels((res) -> {
+                        Object error = res == null ? "unknown error" : res.get("error");
+                        Object message = res == null ? null : res.get("message");
+                        List<String> names = error == null ? channelNames(res.get("channels")) : null;
                         runOnUiThreadIfValid(() -> {
                             safeDismiss(loadingDialog);
 
@@ -685,34 +688,13 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
                                 return;
                             }
 
-                            if (res == null) {
-                                showError("Failed to load channels: unknown error");
-                                return;
-                            }
-
-                            Object errorObj = res.get("error");
-                            if (errorObj != null) {
-                                Object messageObj = res.get("message");
-                                String message = messageObj != null ? messageObj.toString() : errorObj.toString();
-                                showError("Failed to load channels: " + message);
-                                return;
-                            }
-
-                            Object channelsObj = res.get("channels");
-                            if (!(channelsObj instanceof List)) {
+                            if (error != null) {
+                                showError("Failed to load channels: " + (message != null ? message : error));
+                            } else if (names == null) {
                                 showError("No channels available for self-assignment");
-                                return;
+                            } else {
+                                presentChannelPicker(names);
                             }
-
-                            List<?> channelsRaw = (List<?>) channelsObj;
-                            List<Map<String, Object>> channels = toChannelList(channelsRaw);
-
-                            if (channels.isEmpty()) {
-                                showError("No channels available for self-assignment");
-                                return;
-                            }
-
-                            presentChannelPicker(channels);
                         });
                     });
                 }).start();
@@ -723,28 +705,33 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
         });
     }
 
-    private List<Map<String, Object>> toChannelList(List<?> channelsRaw) {
-        List<Map<String, Object>> channels = new ArrayList<>();
-        for (Object item : channelsRaw) {
-            if (!(item instanceof Map<?, ?> rawMap)) {
+    // Null means no channel rows. A row with a string key but no string name still opens an empty picker.
+    static List<String> channelNames(Object channels) {
+        if (!(channels instanceof List<?> rows)) {
+            return null;
+        }
+        List<String> names = new ArrayList<>(rows.size());
+        boolean hasChannel = false;
+        for (Object row : rows) {
+            if (!(row instanceof Map<?, ?> channel)) {
                 continue;
             }
-
-            Map<String, Object> channel = new java.util.HashMap<>();
-            for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
-                if (entry.getKey() instanceof String key) {
-                    channel.put(key, entry.getValue());
+            if (channel.get("name") instanceof String name) {
+                names.add(name);
+                hasChannel = true;
+            } else if (!hasChannel) {
+                for (Object key : channel.keySet()) {
+                    if (key instanceof String) {
+                        hasChannel = true;
+                        break;
+                    }
                 }
             }
-
-            if (!channel.isEmpty()) {
-                channels.add(channel);
-            }
         }
-        return channels;
+        return hasChannel ? names : null;
     }
 
-    private void presentChannelPicker(List<Map<String, Object>> channels) {
+    private void presentChannelPicker(List<String> allChannelNames) {
         if (!isActivityValid()) {
             isShowing = false;
             return;
@@ -768,15 +755,6 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             TextView hintView = new TextView(activity);
             hintView.setPadding(0, dpToPx(4), 0, dpToPx(4));
             layout.addView(hintView);
-
-            // Create list of channel names
-            List<String> allChannelNames = new ArrayList<>();
-            for (Map<String, Object> channel : channels) {
-                Object nameObj = channel.get("name");
-                if (nameObj instanceof String) {
-                    allChannelNames.add((String) nameObj);
-                }
-            }
 
             // Displayed channels (first 5 by default)
             final List<String> displayedChannels = new ArrayList<>();
