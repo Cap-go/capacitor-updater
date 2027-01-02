@@ -256,7 +256,7 @@ public class DownloadService extends Worker {
      * any resumable partial files intact instead of deleting them as an insufficient-space failure.
      */
     static long checkZipSpaceWithDrain(File directory, long requiredBytes, java.util.function.BooleanSupplier stopped) {
-        long availableSpace = directory.getUsableSpace();
+        long availableSpace = usableSpaceBytes(directory);
         if (requiredBytes > 0 && availableSpace < requiredBytes) {
             if (CapgoUpdater.hasPendingBundleDeletions()) {
                 CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
@@ -265,7 +265,7 @@ public class DownloadService extends Worker {
                 }
             }
             // Always re-sample on the low-space path: an unlink may have finished after the first reading.
-            availableSpace = directory.getUsableSpace();
+            availableSpace = usableSpaceBytes(directory);
         }
         return availableSpace;
     }
@@ -2461,17 +2461,6 @@ public class DownloadService extends Worker {
         File legacyTempFile = new File(documentsDir, "temp_" + id + ".tmp");
         File partialDir = zipPartialDirectory(documentsDir);
 
-        // Check available disk space before starting; reclaim idle partials first so an old partial never blocks an update.
-        long availableSpace = checkZipSpaceWithDrain(target.getParentFile(), MIN_ZIP_FREE_BYTES, this::isStopped);
-        if (availableSpace < MIN_ZIP_FREE_BYTES) {
-            pruneZipPartials(partialDir, 0);
-            availableSpace = usableSpaceBytes(target.getParentFile());
-            if (availableSpace < MIN_ZIP_FREE_BYTES) {
-                deleteZipTempFiles(legacyTempFile, legacyInfoFile);
-                throw new PreRequestRefusalException("insufficient_disk_space");
-            }
-        }
-
         Response response = null;
         InputStream inputStream = null;
         boolean completed = false;
@@ -2493,6 +2482,17 @@ public class DownloadService extends Worker {
                 if (keyedPartial != null) {
                     tempFile = keyedPartial;
                     infoFile = zipPartialMetaFile(keyedPartial);
+                }
+            }
+
+            // Check available disk space after claiming this partial so prune cannot delete it.
+            long availableSpace = checkZipSpaceWithDrain(target.getParentFile(), MIN_ZIP_FREE_BYTES, this::isStopped);
+            if (availableSpace < MIN_ZIP_FREE_BYTES) {
+                pruneZipPartials(partialDir, 0);
+                availableSpace = usableSpaceBytes(target.getParentFile());
+                if (availableSpace < MIN_ZIP_FREE_BYTES) {
+                    deleteZipTempFiles(legacyTempFile, legacyInfoFile);
+                    throw new PreRequestRefusalException("insufficient_disk_space");
                 }
             }
 
@@ -2539,6 +2539,9 @@ public class DownloadService extends Worker {
                 if (isStopped()) {
                     throw new DownloadRetryException("download_stopped");
                 }
+                if (inlineRetriesUsed > 0 && System.nanoTime() >= inlineDeadlineNanos) {
+                    throw new DownloadRetryException("inline_retry_budget_exhausted");
+                }
                 if (response != null) {
                     try {
                         response.close();
@@ -2562,7 +2565,7 @@ public class DownloadService extends Worker {
                     }
                     if (canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)) {
                         inlineRetriesUsed++;
-                        sleepZipInlineBackoff(inlineRetriesUsed);
+                        sleepZipInlineBackoff(inlineRetriesUsed, inlineDeadlineNanos);
                         downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
                         continue;
                     }
@@ -2571,7 +2574,10 @@ public class DownloadService extends Worker {
                 int responseCode = response.code();
 
                 // A truncated clean GET may itself resume. All rejected resumes share one restart per attempt.
-                boolean canRestartClean = !restartedCleanAfterBadResume && !hasRetryAfterHeader(response.header("Retry-After"));
+                boolean canRestartClean =
+                    !restartedCleanAfterBadResume &&
+                    !hasRetryAfterHeader(response.header("Retry-After")) &&
+                    System.nanoTime() < inlineDeadlineNanos;
                 if (responseCode == 416 && downloadedBytes > 0) {
                     long totalLength = parseUnsatisfiedContentRangeTotal(response.header("Content-Range"));
                     if (totalLength >= 0 && downloadedBytes == totalLength && tempFile.length() == totalLength) {
@@ -2646,7 +2652,7 @@ public class DownloadService extends Worker {
                         }
                         if (
                             !unusableContinuation &&
-                            keyedPartial != null &&
+                            downloadedBytes > 0 &&
                             !isValidZipContinuation(downloadedBytes, contentRangeHeader, responseBodyLength)
                         ) {
                             unusableContinuation = true;
@@ -2822,7 +2828,7 @@ public class DownloadService extends Worker {
                             canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)
                         ) {
                             inlineRetriesUsed++;
-                            sleepZipInlineBackoff(inlineRetriesUsed);
+                            sleepZipInlineBackoff(inlineRetriesUsed, inlineDeadlineNanos);
                             downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
                             continue;
                         }
@@ -2860,7 +2866,7 @@ public class DownloadService extends Worker {
                         }
                         if (canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)) {
                             inlineRetriesUsed++;
-                            sleepZipInlineBackoff(inlineRetriesUsed);
+                            sleepZipInlineBackoff(inlineRetriesUsed, inlineDeadlineNanos);
                             downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
                             continue;
                         }
@@ -2879,7 +2885,7 @@ public class DownloadService extends Worker {
                     response = null;
                     if (!hasRetryAfter && canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)) {
                         inlineRetriesUsed++;
-                        sleepZipInlineBackoff(inlineRetriesUsed);
+                        sleepZipInlineBackoff(inlineRetriesUsed, inlineDeadlineNanos);
                         downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
                         continue;
                     }
@@ -2974,8 +2980,12 @@ public class DownloadService extends Worker {
         return !isStopped() && inlineRetriesUsed < Math.max(0, zipInlineRetryMaxRetries) && System.nanoTime() < inlineDeadlineNanos;
     }
 
-    private void sleepZipInlineBackoff(int retryAttempt) {
+    private void sleepZipInlineBackoff(int retryAttempt, long inlineDeadlineNanos) {
         long delayMs = computeZipInlineRetryDelayMs(Math.max(0L, zipInlineRetryBaseDelayMs), retryAttempt);
+        long remainingBudgetMs = TimeUnit.NANOSECONDS.toMillis(inlineDeadlineNanos - System.nanoTime());
+        if (remainingBudgetMs <= 0L || delayMs > remainingBudgetMs) {
+            throw new DownloadRetryException("inline_retry_budget_exhausted");
+        }
         if (delayMs <= 0L) {
             if (isStopped() || Thread.currentThread().isInterrupted()) {
                 throw new DownloadRetryException("download_stopped");
@@ -3202,7 +3212,7 @@ public class DownloadService extends Worker {
         if (contentLength >= 0L && contentLength != expectedSpan) {
             return false;
         }
-        return range.total < 0L || range.total == range.end + 1L;
+        return range.total > 0L && range.total == range.end + 1L;
     }
 
     static final class ZipResumeMetadata {

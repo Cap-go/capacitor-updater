@@ -314,6 +314,8 @@ public class ZipResumeTest {
         DownloadService.ContentRangeInfo unknownTotal = DownloadService.parseContentRange("bytes 5-9/*");
         assertNotNull(unknownTotal);
         assertEquals(-1L, unknownTotal.total);
+        assertFalse(DownloadService.isValidZipContinuation(5L, "bytes 5-9/*", 5L));
+        assertTrue(DownloadService.isValidZipContinuation(5L, "bytes 5-9/10", 5L));
 
         String[] malformed = {
             null,
@@ -938,6 +940,7 @@ public class ZipResumeTest {
             );
             assertEquals(checksum, streamed);
             assertEquals(1, reqs.get());
+            assertTrue(spaceChecks.get() >= 1);
             assertEquals("bytes=" + partialLen + "-", server.headersLog.get(0).get("range"));
             assertArrayEquals(payload, Files.readAllBytes(new File(docs, "tight.zip").toPath()));
         }
