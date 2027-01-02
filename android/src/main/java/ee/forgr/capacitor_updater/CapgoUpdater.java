@@ -73,6 +73,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -82,6 +83,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -103,6 +105,20 @@ public class CapgoUpdater {
     private static final SecureRandom rnd = new SecureRandom();
 
     private static final String INFO_SUFFIX = "_info";
+    static final int BUNDLE_INFO_CACHE_MAX_ENTRIES = 128;
+
+    private static final class CachedBundleInfo {
+
+        final String rawJson;
+        final BundleInfo bundleInfo;
+
+        CachedBundleInfo(final String rawJson, final BundleInfo bundleInfo) {
+            this.rawJson = rawJson;
+            this.bundleInfo = bundleInfo;
+        }
+    }
+
+    private final ConcurrentHashMap<String, CachedBundleInfo> bundleInfoCache = new ConcurrentHashMap<>();
 
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
@@ -2990,6 +3006,33 @@ public class CapgoUpdater {
         }
     }
 
+    static final int MISSING_FILES_PARALLEL_THRESHOLD = 64;
+    private static final int MISSING_FILES_MAX_WORKERS = 4;
+    private static final AtomicInteger MISSING_FILES_THREAD_SEQ = new AtomicInteger(1);
+    private static final ExecutorService MISSING_FILES_EXECUTOR = createMissingFilesExecutor();
+
+    private static ExecutorService createMissingFilesExecutor() {
+        final int workers = missingFilesWorkerCount();
+        final ThreadPoolExecutor executor = new ThreadPoolExecutor(
+            workers,
+            workers,
+            30L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            (runnable) -> {
+                final Thread thread = new Thread(runnable, "capgo-missing-files-" + MISSING_FILES_THREAD_SEQ.getAndIncrement());
+                thread.setDaemon(true);
+                return thread;
+            }
+        );
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    static int missingFilesWorkerCount() {
+        return Math.max(1, Math.min(MISSING_FILES_MAX_WORKERS, Runtime.getRuntime().availableProcessors()));
+    }
+
     private boolean verifyChecksum(final File file, final String expectedHash) {
         if (expectedHash == null || expectedHash.isEmpty() || file == null || !file.exists()) {
             return false;
@@ -3128,6 +3171,18 @@ public class CapgoUpdater {
             }
             this.canonicalCurrentBundle = resolvedCurrent;
             this.normalizedCurrentRoot = resolvedCurrent != null ? withTrailingSeparator(resolvedCurrent.getPath()) : null;
+        }
+
+        // Share the directory snapshot, but keep mutable parent caches and hashing state worker-local.
+        ManifestLookupContext(final ManifestLookupContext source) {
+            this.context = source.context;
+            this.assets = source.assets;
+            this.cacheFolder = source.cacheFolder;
+            this.cacheEntries = source.cacheEntries;
+            this.canonicalPublicDir = source.canonicalPublicDir;
+            this.normalizedPublicRoot = source.normalizedPublicRoot;
+            this.canonicalCurrentBundle = source.canonicalCurrentBundle;
+            this.normalizedCurrentRoot = source.normalizedCurrentRoot;
         }
 
         private static String withTrailingSeparator(final String path) {
@@ -3404,58 +3459,133 @@ public class CapgoUpdater {
     }
 
     public JSONArray getMissingBundleFiles(final JSONArray manifest, final String sessionKey) throws JSONException {
+        final int count = manifest.length();
         final JSONArray missing = new JSONArray();
+        if (count == 0) {
+            return missing;
+        }
+        final JSONObject[] entries = new JSONObject[count];
+        for (int i = 0; i < count; i++) {
+            entries[i] = manifest.getJSONObject(i);
+        }
+        final Context ctx = this.context();
+        if (ctx == null) {
+            for (JSONObject entry : entries) {
+                missing.put(entry);
+            }
+            return missing;
+        }
+
         final File currentBundle =
             this.prefs != null ? DownloadService.resolveCurrentBundleRoot(this.documentsDir, this.getCurrentBundlePath()) : null;
-        final ManifestLookupContext lookup = new ManifestLookupContext(this.context(), currentBundle);
-        final int total = manifest.length();
+        final boolean hasPublicKey = this.publicKey != null && !this.publicKey.isEmpty();
+        PublicKey parsedPublicKey = null;
         CryptoCipher.BatchChecksumResult[] decryptedChecksums = null;
-        final boolean isEncrypted = this.publicKey != null && !this.publicKey.isEmpty();
-        if (isEncrypted) {
+        if (hasPublicKey) {
             if (!CryptoCipher.isValidSessionKey(sessionKey)) {
-                for (int i = 0; i < total; i++) {
-                    missing.put(manifest.getJSONObject(i));
+                for (JSONObject entry : entries) {
+                    missing.put(entry);
                 }
                 return missing;
             }
-            PublicKey parsedKey = null;
             try {
-                parsedKey = this.getOrParsePublicKey();
+                parsedPublicKey = this.getOrParsePublicKey();
             } catch (Exception e) {
                 logger.error("Checksum decryption failed while checking missing manifest files");
                 logger.debug("Error: " + e.getMessage());
             }
-            if (parsedKey == null) {
-                for (int i = 0; i < total; i++) {
-                    missing.put(manifest.getJSONObject(i));
+            if (parsedPublicKey == null) {
+                for (JSONObject entry : entries) {
+                    missing.put(entry);
                 }
                 return missing;
             }
-            final String[] rawHashes = new String[total];
-            for (int i = 0; i < total; i++) {
-                rawHashes[i] = manifest.getJSONObject(i).optString("file_hash", "");
+            final String[] rawHashes = new String[count];
+            for (int i = 0; i < count; i++) {
+                rawHashes[i] = entries[i].optString("file_hash", "");
             }
-            decryptedChecksums = CryptoCipher.decryptBundleChecksumsBatch(rawHashes, parsedKey);
+            decryptedChecksums = CryptoCipher.decryptBundleChecksumsBatch(rawHashes, parsedPublicKey);
         }
-        for (int i = 0; i < total; i++) {
-            final JSONObject entry = manifest.getJSONObject(i);
-            final String resolvedHash;
-            if (decryptedChecksums != null) {
-                final CryptoCipher.BatchChecksumResult batchResult = decryptedChecksums[i];
-                if (batchResult == null) {
-                    resolvedHash = "";
-                } else if (batchResult.error != null) {
-                    logger.error("Checksum decryption failed while checking missing manifest files");
-                    logger.debug("File: " + entry.optString("file_name", "unknown") + ", Error: " + batchResult.error.getMessage());
-                    resolvedHash = "";
-                } else {
-                    resolvedHash = batchResult.checksum.plain;
-                }
-            } else {
-                resolvedHash = entry.optString("file_hash", "");
+        final String[] fileHashes = new String[count];
+        for (int i = 0; i < count; i++) {
+            if (decryptedChecksums == null) {
+                fileHashes[i] = entries[i].optString("file_hash", "");
+                continue;
             }
-            if (!isManifestEntryAvailableLocally(entry, resolvedHash, lookup)) {
-                missing.put(entry);
+            final CryptoCipher.BatchChecksumResult batchResult = decryptedChecksums[i];
+            if (batchResult == null) {
+                fileHashes[i] = "";
+            } else if (batchResult.error != null) {
+                logger.error("Checksum decryption failed while checking missing manifest files");
+                logger.debug("File: " + entries[i].optString("file_name", "unknown") + ", Error: " + batchResult.error.getMessage());
+                fileHashes[i] = "";
+            } else {
+                fileHashes[i] = batchResult.checksum.plain;
+            }
+        }
+
+        final boolean[] available = new boolean[count];
+        final int workerCount = count >= MISSING_FILES_PARALLEL_THRESHOLD ? missingFilesWorkerCount() : 1;
+        final AtomicBoolean cancelled = workerCount > 1 ? new AtomicBoolean(Thread.currentThread().isInterrupted()) : null;
+        final ManifestLookupContext lookup = new ManifestLookupContext(ctx, currentBundle);
+        if (workerCount <= 1) {
+            for (int i = 0; i < count; i++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                available[i] = isManifestEntryAvailableLocally(entries[i], fileHashes[i], lookup);
+            }
+        } else {
+            final AtomicInteger nextIndex = new AtomicInteger(0);
+            final Runnable workerTask = () -> {
+                final ManifestLookupContext workerLookup = new ManifestLookupContext(lookup);
+                while (!cancelled.get() && !Thread.currentThread().isInterrupted()) {
+                    final int idx = nextIndex.getAndIncrement();
+                    if (idx >= count) {
+                        break;
+                    }
+                    available[idx] = isManifestEntryAvailableLocally(entries[idx], fileHashes[idx], workerLookup);
+                }
+            };
+
+            final List<Future<?>> futures = new ArrayList<>(workerCount - 1);
+            if (!cancelled.get()) {
+                for (int w = 1; w < workerCount; w++) {
+                    futures.add(MISSING_FILES_EXECUTOR.submit(workerTask));
+                }
+                // Caller thread participates so concurrent calls cannot deadlock if the pool is saturated.
+                workerTask.run();
+            }
+
+            boolean interrupted = Thread.currentThread().isInterrupted();
+            if (interrupted) {
+                cancelled.set(true);
+            }
+            for (Future<?> future : futures) {
+                if (cancelled.get()) {
+                    future.cancel(true);
+                }
+                try {
+                    future.get();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    cancelled.set(true);
+                    future.cancel(true);
+                } catch (CancellationException ignored) {
+                    // Cancelled due to caller interruption.
+                } catch (ExecutionException e) {
+                    cancelled.set(true);
+                    logger.debug("Parallel missing-file check worker failed: " + e.getMessage());
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        for (int i = 0; i < count; i++) {
+            if (!available[i]) {
+                missing.put(entries[i]);
             }
         }
         return missing;
@@ -7241,8 +7371,37 @@ public class CapgoUpdater {
     }
 
     private boolean isBundleBeingDeleted(final String id) {
+        if (activeBundleDeletes.isEmpty()) {
+            return false;
+        }
         try {
             return activeBundleDeletes.contains(this.getBundleDirectory(id));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    boolean hasListedBundleEntry(final String id) {
+        if (id == null || id.isEmpty()) {
+            return false;
+        }
+        if (id.indexOf('/') >= 0 || id.indexOf('\\') >= 0 || ".".equals(id) || "..".equals(id)) {
+            return false;
+        }
+        if (this.documentsDir == null) {
+            return this.bundleExists(id);
+        }
+        final File destHot = new File(this.documentsDir, bundleDirectory);
+        if (!destHot.exists()) {
+            return false;
+        }
+        final File entry = new File(destHot, id);
+        if (!entry.exists()) {
+            return false;
+        }
+        try {
+            resolveBundleDirectory(this.documentsDir, id);
+            return true;
         } catch (IOException e) {
             return false;
         }
@@ -9988,11 +10147,19 @@ public class CapgoUpdater {
             try {
                 stored = this.prefs.getString(trueId + INFO_SUFFIX, "");
                 if (stored == null || stored.isEmpty()) {
+                    this.bundleInfoCache.remove(trueId);
                     result = new BundleInfo(trueId, null, BundleStatus.PENDING, "", "");
                 } else {
-                    result = BundleInfo.fromJSON(stored);
+                    final CachedBundleInfo cached = this.bundleInfoCache.get(trueId);
+                    if (cached != null && (cached.rawJson == stored || cached.rawJson.equals(stored))) {
+                        result = cached.bundleInfo;
+                    } else {
+                        result = BundleInfo.fromJSON(stored);
+                        this.cacheBundleInfo(trueId, stored, result);
+                    }
                 }
             } catch (JSONException e) {
+                this.bundleInfoCache.remove(trueId);
                 logger.error("Failed to parse bundle info");
                 logger.debug("Bundle ID: " + trueId + ", Error: " + e.getMessage());
                 // Clear corrupted data under the per-bundle metadata lock only if the row still holds the
@@ -10182,8 +10349,25 @@ public class CapgoUpdater {
                 logger.debug("Storing info for bundle [" + id + "] " + update.getClass().getName() + " -> " + jsonString);
                 prefsEditor.putString(id + INFO_SUFFIX, jsonString);
             }
-            return this.commitPrefs(prefsEditor);
+            final boolean committed = this.commitPrefs(prefsEditor);
+            if (committed) {
+                this.bundleInfoCache.remove(id);
+            }
+            return committed;
         }
+    }
+
+    private void cacheBundleInfo(final String id, final String rawJson, final BundleInfo bundleInfo) {
+        synchronized (this.bundleInfoCache) {
+            if (this.bundleInfoCache.size() >= BUNDLE_INFO_CACHE_MAX_ENTRIES && !this.bundleInfoCache.containsKey(id)) {
+                this.bundleInfoCache.clear();
+            }
+            this.bundleInfoCache.put(id, new CachedBundleInfo(rawJson, bundleInfo));
+        }
+    }
+
+    int getBundleInfoCacheSizeForTesting() {
+        return this.bundleInfoCache.size();
     }
 
     private void setBundleStatus(final String id, final BundleStatus status) {

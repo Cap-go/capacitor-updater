@@ -72,8 +72,8 @@ final class RedirectPolicyDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// Task delegate attached only to https bundle and manifest download tasks, to log the negotiated protocol.
-/// The session delegate (`RedirectPolicyDelegate`) does not collect metrics, so plain http downloads and API calls
+/// Task delegate for HTTPS bundles and manifest downloads over either HTTP or HTTPS.
+/// The session delegate (`RedirectPolicyDelegate`) does not collect metrics, so plain HTTP ZIPs and API calls
 /// keep the exact same delegate setup as before. Redirects still reach the session delegate, because this one does not
 /// implement them. Must not retain the updater strongly.
 final class DownloadMetricsDelegate: NSObject, URLSessionTaskDelegate {
@@ -86,12 +86,20 @@ final class DownloadMetricsDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 extension CapgoUpdater {
-    /// ALPN name of the last transaction that hit the network ("h3", "h2", "http/1.1"), nil when none did.
+    /// Prefer any serial hop over the final negotiated protocol. Ignore cache-only transactions.
     static func networkProtocol(of metrics: URLSessionTaskMetrics) -> String? {
-        return networkProtocol(of: metrics.transactionMetrics.map { $0.networkProtocolName })
+        let transactions = metrics.transactionMetrics
+        let network = transactions.filter { $0.resourceFetchType != .localCache }
+        return networkProtocol(of: network.map { $0.networkProtocolName }, redirectCount: metrics.redirectCount)
     }
 
-    static func networkProtocol(of names: [String?]) -> String? {
-        return names.last(where: { !($0 ?? "").isEmpty }) ?? nil
+    static func networkProtocol(of names: [String?], redirectCount: Int = 0) -> String? {
+        // A missing network hop or ALPN cannot prove that the entire chain was multiplexed.
+        if redirectCount > 0 && names.count <= redirectCount { return "unknown" }
+        for name in names {
+            guard let name, !name.isEmpty else { return "unknown" }
+            if !ManifestConcurrencyPolicy.isMultiplexed(name) { return name }
+        }
+        return names.last ?? nil
     }
 }

@@ -37,9 +37,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -294,9 +292,10 @@ public class DownloadService extends Worker {
     public static final String IS_PROD = "is_prod";
     public static final String IS_EMULATOR = "is_emulator";
     public static final String HTTP3 = "http3";
-    // 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
+    // 32 files in flight on every device to start. Fewer leaves 2-core phones waiting on per-request latency;
     // capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
-    // Keep the global cap at 64 so API calls on another host are not starved by manifest downloads.
+    // ManifestConcurrency raises a run to 256 once its host answers over HTTP/2 or HTTP/3. Manifest files use
+    // synchronous calls, which the dispatcher limits below do not apply to; they keep async API calls bounded.
     static final int MANIFEST_MAX_CONCURRENT_FILES = 32;
     static final int MANIFEST_LOW_RAM_CONCURRENT_FILES = 6;
     static final int MAX_ZIP_WORK_RETRIES = 4;
@@ -527,6 +526,11 @@ public class DownloadService extends Worker {
                 // Network interceptor: runs once per hop, so a redirect to http is rejected here too.
                 assertHttpsAllowed(chain.request());
                 Response response = chain.proceed(chain.request());
+                // Record serial hops even if a later hop fails and the response chain never reaches the worker.
+                ManifestConcurrency concurrency = chain.request().tag(ManifestConcurrency.class);
+                if (concurrency != null && !ManifestConcurrency.isMultiplexed(response.protocol())) {
+                    concurrency.observe(response.protocol());
+                }
                 if (isHttpsToHttpRedirect(response)) {
                     if (requiresHttps(chain.request())) {
                         String location = response.header("Location");
@@ -684,6 +688,8 @@ public class DownloadService extends Worker {
     private int sentProgressPercent = -1;
     private boolean progressWriting;
     private volatile Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
+    // The manifest run in progress on this worker; null outside handleManifestDownload.
+    private volatile ManifestConcurrency manifestConcurrency;
     long manifestShutdownGraceTimeoutMs = 10_000L;
 
     public DownloadService(@NonNull Context context, @NonNull WorkerParameters params) {
@@ -2195,17 +2201,14 @@ public class DownloadService extends Worker {
             CryptoCipher.DecryptionSession decryptionSession = new CryptoCipher.DecryptionSession(publicKey, sessionKey, parsedPublicKey);
             final List<List<ManifestDownloadTask>> taskGroups = groupManifestTasks(tasks, sessionKey, decryptionSession.isEncrypted());
             final Semaphore decodeSemaphore = new Semaphore(manifestDecodePermits(Runtime.getRuntime().availableProcessors()));
-            final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice());
             final AtomicBoolean runCancelled = new AtomicBoolean(false);
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
-            int threads = Math.min(maxConcurrent, Math.max(1, taskGroups.size()));
-            ExecutorService executor = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
-                @Override
-                protected void terminated() {
-                    // This may run after the worker's bounded shutdown wait expired.
-                    if (dest != null && !dest.isEmpty()) unregisterManifestExecutor(dest, this);
-                }
-            };
+            final ManifestConcurrency concurrency = new ManifestConcurrency(isLowRamDevice(), taskGroups.size(), (terminatedExecutor) -> {
+                // This may run after the worker's bounded shutdown wait expired.
+                if (dest != null && !dest.isEmpty()) unregisterManifestExecutor(dest, terminatedExecutor);
+            });
+            ExecutorService executor = concurrency.executor();
+            manifestConcurrency = concurrency;
             // A WorkManager retry already waited between runs, so only the first run waits out an outage itself.
             final ManifestRetries retries = new ManifestRetries(
                 !workManagerRetry,
@@ -2233,6 +2236,7 @@ public class DownloadService extends Worker {
                             executeManifestTaskGroup(
                                 group,
                                 activeTask,
+                                concurrency,
                                 assets,
                                 currentBundle,
                                 decryptionSession,
@@ -2316,6 +2320,7 @@ public class DownloadService extends Worker {
                     executorTerminated = awaitExecutorTermination(executor, manifestShutdownGraceTimeoutMs);
                 }
                 unregisterManifestExecutorIfTerminated(dest, executor);
+                if (manifestConcurrency == concurrency) manifestConcurrency = null;
             }
 
             if (!executorTerminated) {
@@ -2385,6 +2390,7 @@ public class DownloadService extends Worker {
     private void executeManifestTaskGroup(
         final List<ManifestDownloadTask> group,
         final ManifestDownloadTask[] activeTask,
+        final ManifestConcurrency concurrency,
         final AssetManager assets,
         @Nullable final File currentBundle,
         final CryptoCipher.DecryptionSession decryptionSession,
@@ -2399,73 +2405,86 @@ public class DownloadService extends Worker {
         boolean fromCache = false;
         boolean fromNetwork = false;
 
-        // A previous attempt may have left a verified file in place for any task of the group.
-        for (int i = 0; i < group.size(); i++) {
-            if (shouldStopTransfer(shouldStop)) {
-                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-            }
-            final ManifestDownloadTask task = group.get(i);
-            if (isVerifiedManifestTarget(task.targetFile, task.finalFileHash, shouldStop)) {
-                debugManifestFile("already staged ", task.fileName);
-                materializedIndex = i;
-                break;
-            }
-        }
-
-        for (int i = 0; materializedIndex < 0 && i < group.size(); i++) {
-            if (shouldStopTransfer(shouldStop)) {
-                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-            }
-            final ManifestDownloadTask task = group.get(i);
-            if (
-                tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop) ||
-                (!shouldStopTransfer(shouldStop) &&
-                    task.legacyCacheFile != null &&
-                    tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop))
-            ) {
-                debugManifestFile("already cached ", task.fileName);
-                materializedIndex = i;
-                fromCache = true;
-                break;
-            }
-        }
-
-        if (materializedIndex < 0) {
+        // Keep local work at the base width. The network path may acquire its own install slot.
+        concurrency.acquireLocalWork(shouldStop);
+        try {
+            // A previous attempt may have left a verified file in place for any task of the group.
             for (int i = 0; i < group.size(); i++) {
                 if (shouldStopTransfer(shouldStop)) {
                     throw new IOException(DOWNLOAD_STOPPED_ERROR);
                 }
                 final ManifestDownloadTask task = group.get(i);
-                if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash, shouldStop)) {
-                    debugManifestFile("using builtin asset ", task.fileName);
-                    materializedIndex = i;
-                    break;
-                }
-                if (shouldStopTransfer(shouldStop)) {
-                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                }
-                if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
-                    debugManifestFile("using builtin file ", task.fileName);
+                if (isVerifiedManifestTarget(task.targetFile, task.finalFileHash, shouldStop)) {
+                    debugManifestFile("already staged ", task.fileName);
                     materializedIndex = i;
                     break;
                 }
             }
-        }
 
-        if (materializedIndex < 0) {
-            for (int i = 0; i < group.size(); i++) {
+            for (int i = 0; materializedIndex < 0 && i < group.size(); i++) {
                 if (shouldStopTransfer(shouldStop)) {
                     throw new IOException(DOWNLOAD_STOPPED_ERROR);
                 }
                 final ManifestDownloadTask task = group.get(i);
                 if (
-                    tryCopyCurrentBundleFile(currentBundle, task.fileName, task.targetFile, task.cacheFile, task.finalFileHash, shouldStop)
+                    tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop) ||
+                    (!shouldStopTransfer(shouldStop) &&
+                        task.legacyCacheFile != null &&
+                        tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop))
                 ) {
-                    debugManifestFile("using current bundle file ", task.fileName);
+                    debugManifestFile("already cached ", task.fileName);
                     materializedIndex = i;
+                    fromCache = true;
                     break;
                 }
             }
+
+            if (materializedIndex < 0) {
+                for (int i = 0; i < group.size(); i++) {
+                    if (shouldStopTransfer(shouldStop)) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
+                    final ManifestDownloadTask task = group.get(i);
+                    if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash, shouldStop)) {
+                        debugManifestFile("using builtin asset ", task.fileName);
+                        materializedIndex = i;
+                        break;
+                    }
+                    if (shouldStopTransfer(shouldStop)) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
+                    if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
+                        debugManifestFile("using builtin file ", task.fileName);
+                        materializedIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            if (materializedIndex < 0) {
+                for (int i = 0; i < group.size(); i++) {
+                    if (shouldStopTransfer(shouldStop)) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
+                    final ManifestDownloadTask task = group.get(i);
+                    if (
+                        tryCopyCurrentBundleFile(
+                            currentBundle,
+                            task.fileName,
+                            task.targetFile,
+                            task.cacheFile,
+                            task.finalFileHash,
+                            shouldStop
+                        )
+                    ) {
+                        debugManifestFile("using current bundle file ", task.fileName);
+                        materializedIndex = i;
+                        break;
+                    }
+                }
+            }
+        } finally {
+            concurrency.releaseLocalWork();
         }
 
         if (materializedIndex < 0) {
@@ -2497,42 +2516,47 @@ public class DownloadService extends Worker {
             return;
         }
 
-        final ManifestDownloadTask sourceTask = group.get(materializedIndex);
-        final boolean populateFollowerCache = fromNetwork || fromCache;
-        final Set<File> populatedCaches = populateFollowerCache ? new HashSet<>() : null;
-        if (populatedCaches != null && sourceTask.cacheFile != null) {
-            populatedCaches.add(sourceTask.cacheFile);
-        }
+        concurrency.acquireLocalWork(shouldStop);
+        try {
+            final ManifestDownloadTask sourceTask = group.get(materializedIndex);
+            final boolean populateFollowerCache = fromNetwork || fromCache;
+            final Set<File> populatedCaches = populateFollowerCache ? new HashSet<>() : null;
+            if (populatedCaches != null && sourceTask.cacheFile != null) {
+                populatedCaches.add(sourceTask.cacheFile);
+            }
 
-        for (int i = 0; i < group.size(); i++) {
-            if (i == materializedIndex) {
-                continue;
-            }
-            if (shouldStopTransfer(shouldStop)) {
-                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-            }
-            if (hasError.get()) {
-                return;
-            }
-            final ManifestDownloadTask follower = group.get(i);
-            activeTask[0] = follower;
-            if (follower.targetFile.isFile() && isVerifiedManifestTarget(follower.targetFile, follower.finalFileHash, shouldStop)) {
-                debugManifestFile("already staged ", follower.fileName);
-                setProgress(calcTotalPercent(completedFiles.incrementAndGet(), totalFiles));
-                continue;
-            }
-            linkOrCopyImmutableFile(sourceTask.targetFile, follower.targetFile, shouldStop);
-            if (populatedCaches != null && follower.cacheFile != null && populatedCaches.add(follower.cacheFile)) {
-                try {
-                    linkOrCopyImmutableFile(follower.targetFile, follower.cacheFile, shouldStop);
-                } catch (IOException error) {
-                    if (logger != null) logger.debug("Delta cache write failed: " + error.getMessage());
+            for (int i = 0; i < group.size(); i++) {
+                if (i == materializedIndex) {
+                    continue;
                 }
+                if (shouldStopTransfer(shouldStop)) {
+                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                }
+                if (hasError.get()) {
+                    return;
+                }
+                final ManifestDownloadTask follower = group.get(i);
+                activeTask[0] = follower;
+                if (follower.targetFile.isFile() && isVerifiedManifestTarget(follower.targetFile, follower.finalFileHash, shouldStop)) {
+                    debugManifestFile("already staged ", follower.fileName);
+                    setProgress(calcTotalPercent(completedFiles.incrementAndGet(), totalFiles));
+                    continue;
+                }
+                linkOrCopyImmutableFile(sourceTask.targetFile, follower.targetFile, shouldStop);
+                if (populatedCaches != null && follower.cacheFile != null && populatedCaches.add(follower.cacheFile)) {
+                    try {
+                        linkOrCopyImmutableFile(follower.targetFile, follower.cacheFile, shouldStop);
+                    } catch (IOException error) {
+                        if (logger != null) logger.debug("Delta cache write failed: " + error.getMessage());
+                    }
+                }
+                if (logger != null) {
+                    logger.debug((fromCache ? "already cached " : "deduplicated manifest file ") + follower.fileName);
+                }
+                setProgress(calcTotalPercent(completedFiles.incrementAndGet(), totalFiles));
             }
-            if (logger != null) {
-                logger.debug((fromCache ? "already cached " : "deduplicated manifest file ") + follower.fileName);
-            }
-            setProgress(calcTotalPercent(completedFiles.incrementAndGet(), totalFiles));
+        } finally {
+            concurrency.releaseLocalWork();
         }
     }
 
@@ -3734,6 +3758,8 @@ public class DownloadService extends Worker {
         // True while the bytes on disk come from more than one response; a bad result then earns a clean GET.
         boolean resumed = false;
         final long transferMaxBytes = maxManifestTransferBytes(isBrotli, decryptionSession.isEncrypted(), maxUncompressedBytes);
+        final ManifestConcurrency concurrency = manifestConcurrency;
+        int memoryHeld = 0;
         if (!ACTIVE_MANIFEST_PARTIALS.add(partial)) throw new ManifestTransferBusyException();
         try {
             long existing = partial.isFile() ? partial.length() : 0;
@@ -3741,7 +3767,10 @@ public class DownloadService extends Worker {
                 keepPartial = false;
                 throw new IOException("File exceeds maximum uncompressed size (" + transferMaxBytes + " bytes)");
             }
-            Request.Builder builder = new Request.Builder().url(downloadUrl).tag(ManifestTransport.class, recoveredTransport);
+            Request.Builder builder = new Request.Builder()
+                .url(downloadUrl)
+                .tag(ManifestTransport.class, recoveredTransport)
+                .tag(ManifestConcurrency.class, concurrency);
             if (allowEngine) {
                 Http3.markDownload(builder);
             }
@@ -3758,6 +3787,7 @@ public class DownloadService extends Worker {
             ) {
                 final boolean servedByEngine = Http3.servedByEngine(response);
                 int code = response.code();
+                if (concurrency != null) concurrency.observeResponse(response);
                 if (code == 416 && existing > 0) {
                     if (logger != null) logger.debug("Range not satisfiable, using existing partial " + partial.getName());
                     keepPartial = true;
@@ -3797,15 +3827,26 @@ public class DownloadService extends Worker {
                         keepPartial = false;
                         throw new IOException("File exceeds maximum uncompressed size (" + transferMaxBytes + " bytes)");
                     }
+                    // Never wait for memory with the response open: an unread HTTP/2 stream keeps buffering in OkHttp.
+                    // A body the budget cannot cover streams straight to disk through a small buffer instead.
+                    boolean canInline =
+                        existing == 0 &&
+                        !resumed &&
+                        writeCode == HttpURLConnection.HTTP_OK &&
+                        (contentLength < 0 || contentLength <= MANIFEST_INLINE_MAX_BYTES);
+                    boolean leanBody = false;
+                    if (concurrency != null) {
+                        int cost = ManifestConcurrency.transferCost(contentLength, canInline);
+                        if (concurrency.tryReserveMemory(cost)) {
+                            memoryHeld = cost;
+                        } else {
+                            leanBody = true;
+                        }
+                    }
                     try {
                         InputStream body = responseBody.byteStream();
                         boolean freshTransfer = !shouldAppendHttpBody(writeCode, existing);
-                        boolean canInline =
-                            existing == 0 &&
-                            !resumed &&
-                            writeCode == HttpURLConnection.HTTP_OK &&
-                            (contentLength < 0 || contentLength <= MANIFEST_INLINE_MAX_BYTES);
-                        if (canInline) {
+                        if (canInline && !leanBody) {
                             final File[] spilledFresh = new File[1];
                             final MessageDigest[] spilledDigest = new MessageDigest[1];
                             final byte[] inlineBuf;
@@ -3848,7 +3889,16 @@ public class DownloadService extends Worker {
                                 plainDigest = CryptoCipher.acquireSha256();
                                 body = new java.security.DigestInputStream(body, plainDigest);
                             }
-                            writeHttpBody(fresh == null ? partial : fresh, body, writeCode, existing, shouldStop, null, transferMaxBytes);
+                            writeHttpBody(
+                                fresh == null ? partial : fresh,
+                                body,
+                                writeCode,
+                                existing,
+                                shouldStop,
+                                null,
+                                transferMaxBytes,
+                                leanBody ? ManifestConcurrency.LEAN_BUFFER_BYTES : CryptoCipher.ioBufferBytes()
+                            );
                             keepPartial = true;
                         }
                     } catch (Exception e) {
@@ -3919,6 +3969,12 @@ public class DownloadService extends Worker {
             }
 
             if (retries != null && !retries.succeeded()) throw new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR);
+            if (inlineBytes == null && memoryHeld > 0) {
+                // The body is on disk: decoding reads it with its own bounded buffers.
+                concurrency.releaseMemory(memoryHeld);
+                memoryHeld = 0;
+            }
+
             if (inlineBytes != null) {
                 // Complete HTTP 200 body fits in memory (response already closed): skip partial/workFile round-trips.
                 String wireSha256 = CryptoCipher.sha256Hex(inlineBytes, 0, inlineBytes.length);
@@ -4069,6 +4125,9 @@ public class DownloadService extends Worker {
                     }
                 }
 
+                // Resumes and failed renames copy through writeFileAtomic after the body budget is released.
+                boolean boundInstall = !isBrotli && concurrency != null;
+                if (boundInstall) concurrency.acquireLocalWork(shouldStop);
                 try {
                     if (isBrotli) {
                         decompressBrotli(source, finalTargetFile, targetFile.getName(), expectedHash, maxUncompressedBytes, shouldStop);
@@ -4110,6 +4169,8 @@ public class DownloadService extends Worker {
                         keepPartial = false;
                     }
                     throw e;
+                } finally {
+                    if (boundInstall) concurrency.releaseLocalWork();
                 }
             } finally {
                 if (permitAcquired) {
@@ -4141,6 +4202,7 @@ public class DownloadService extends Worker {
                 }
             } finally {
                 ACTIVE_MANIFEST_PARTIALS.remove(partial);
+                if (memoryHeld > 0) concurrency.releaseMemory(memoryHeld);
             }
         }
     }
@@ -4721,6 +4783,19 @@ public class DownloadService extends Worker {
         LongConsumer onProgress,
         long maxBytes
     ) throws IOException {
+        writeHttpBody(dest, body, statusCode, existingBytes, shouldStop, onProgress, maxBytes, CryptoCipher.ioBufferBytes());
+    }
+
+    static void writeHttpBody(
+        File dest,
+        InputStream body,
+        int statusCode,
+        long existingBytes,
+        BooleanSupplier shouldStop,
+        LongConsumer onProgress,
+        long maxBytes,
+        int bufferBytes
+    ) throws IOException {
         if (shouldStopTransfer(shouldStop)) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
         }
@@ -4729,7 +4804,7 @@ public class DownloadService extends Worker {
         if (maxBytes > 0 && written > maxBytes) {
             throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
         }
-        byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+        byte[] buffer = new byte[bufferBytes];
         try (FileOutputStream fos = new FileOutputStream(dest, append)) {
             int n;
             while (true) {

@@ -540,6 +540,13 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
         listedBundles
     }
 
+    override func hasListedBundleEntry(id: String) -> Bool {
+        if listedBundles.contains(where: { $0.getId() == id }) {
+            return true
+        }
+        return super.hasListedBundleEntry(id: id)
+    }
+
     #if CAPGO_UPDATER_PREVIEW
     override func getPreviewFallbackBundle() -> BundleInfo? {
         previewFallbackBundleValue

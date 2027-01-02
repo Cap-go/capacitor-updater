@@ -768,6 +768,16 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
+        boolean hasListedBundleEntry(final String id) {
+            for (final BundleInfo bundle : this.listedBundles) {
+                if (bundle != null && bundle.getId().equals(id)) {
+                    return true;
+                }
+            }
+            return this.documentsDir != null && super.hasListedBundleEntry(id);
+        }
+
+        @Override
         public BundleInfo getPreviewFallbackBundle() {
             return this.previewFallbackBundle;
         }
