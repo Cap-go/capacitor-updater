@@ -2923,8 +2923,8 @@ import UIKit
 
     private static func relativePath(of target: URL, insideRootPrefix rootPrefix: String) -> String? {
         let targetPath = target.standardizedFileURL.path
-        guard targetPath.hasPrefix(rootPrefix) else { return nil }
-        return String(targetPath.dropFirst(rootPrefix.count))
+        guard pathHasUTF8Prefix(targetPath, prefix: rootPrefix) else { return nil }
+        return String(decoding: targetPath.utf8.dropFirst(rootPrefix.utf8.count), as: UTF8.self)
     }
 
     private static func remapFlattenedHashes(_ hashes: [String: String], flattenedDirectory: String?) -> [String: String]? {
@@ -2934,14 +2934,25 @@ import UIKit
         remapped.reserveCapacity(hashes.count)
         for (path, hash) in hashes {
             // Different root spellings can flatten into one directory. Scan instead of caching a partial map.
-            guard path.hasPrefix(prefix) else { return nil }
-            remapped[String(path.dropFirst(prefix.count))] = hash
+            guard pathHasUTF8Prefix(path, prefix: prefix) else { return nil }
+            remapped[String(decoding: path.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)] = hash
         }
         return remapped
     }
 
     private static func hasHiddenPathComponent(_ relativePath: String) -> Bool {
-        relativePath.split(separator: "/").contains { $0.hasPrefix(".") }
+        var start = relativePath.utf8.startIndex
+        let utf8 = relativePath.utf8
+        while start < utf8.endIndex {
+            if utf8[start] == 0x2E {
+                return true
+            }
+            guard let slash = utf8[start...].firstIndex(of: 0x2F) else {
+                return false
+            }
+            start = utf8.index(after: slash)
+        }
+        return false
     }
 
     private static func listDirectoryEntryNames(atPath path: String) -> Set<String> {

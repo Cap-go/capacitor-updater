@@ -694,6 +694,49 @@ extension PopulateDeltaCacheTests {
         XCTAssertNil(implementation.takeExtractedHashes(for: id))
     }
 
+    func testPrecomputedCacheKeepsCombiningMarkNamesAndSkipsHiddenCombiningMarks() throws {
+        let visible = "\u{0301}app.js"
+        let hidden = ".\u{0301}hidden"
+        let visibleURL = try write("visible-\(bundleId!)", named: visible, in: bundleDir)
+        let hiddenURL = try write("hidden-\(bundleId!)", named: hidden, in: bundleDir)
+        let visibleHash = CryptoCipher.calcChecksum(filePath: visibleURL)
+        let hiddenHash = CryptoCipher.calcChecksum(filePath: hiddenURL)
+        let visibleCache = expectedCacheFile(hash: visibleHash, name: visible)
+        let hiddenCache = expectedCacheFile(hash: hiddenHash, name: hidden)
+
+        implementation.populateDeltaCache(
+            for: bundleId,
+            precomputedHashes: [visible: visibleHash, hidden: hiddenHash]
+        )
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: visibleCache.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hiddenCache.path))
+    }
+
+    func testInlineSha256KeepsCombiningMarkNameAfterParallelExtract() throws {
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("inline-sha-combining-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("<html>combining</html>".utf8), method: .deflate)
+        let combiningName = "\u{0301}app.js"
+        let combiningBody = Data("combining-\(bundleId!)".utf8)
+        writer.addFile(combiningName, combiningBody, method: .stored)
+        for idx in 0..<32 {
+            writer.addFile("assets/f\(idx).js", Data("payload-\(idx)".utf8), method: .deflate)
+        }
+
+        let zipURL = workDir.appendingPathComponent("bundle.zip")
+        try writer.build().write(to: zipURL)
+        let baseDir = workDir.appendingPathComponent("versions")
+        let id = "inline-combining-\(UUID().uuidString)"
+        let hashes = try XCTUnwrap(
+            implementation.saveDownloadedCollectingHashes(sourceZip: zipURL, id: id, base: baseDir, notify: false, bufferSize: 4096)
+        )
+        XCTAssertEqual(hashes[combiningName], CryptoCipher.sha256Hex(combiningBody))
+    }
+
     func testPopulateDeltaCacheParallelFallbackCachesLargeBundleWithoutPrecomputedHashes() throws {
         let assetsDir = bundleDir.appendingPathComponent("assets")
         var expected: [(String, URL)] = []
