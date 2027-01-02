@@ -102,6 +102,20 @@ public class CapgoUpdater {
     private static final SecureRandom rnd = new SecureRandom();
 
     private static final String INFO_SUFFIX = "_info";
+    static final int BUNDLE_INFO_CACHE_MAX_ENTRIES = 128;
+
+    private static final class CachedBundleInfo {
+
+        final String rawJson;
+        final BundleInfo bundleInfo;
+
+        CachedBundleInfo(final String rawJson, final BundleInfo bundleInfo) {
+            this.rawJson = rawJson;
+            this.bundleInfo = bundleInfo;
+        }
+    }
+
+    private final ConcurrentHashMap<String, CachedBundleInfo> bundleInfoCache = new ConcurrentHashMap<>();
 
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
@@ -6760,8 +6774,37 @@ public class CapgoUpdater {
     }
 
     private boolean isBundleBeingDeleted(final String id) {
+        if (activeBundleDeletes.isEmpty()) {
+            return false;
+        }
         try {
             return activeBundleDeletes.contains(this.getBundleDirectory(id));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    boolean hasListedBundleEntry(final String id) {
+        if (id == null || id.isEmpty()) {
+            return false;
+        }
+        if (id.indexOf('/') >= 0 || id.indexOf('\\') >= 0 || ".".equals(id) || "..".equals(id)) {
+            return false;
+        }
+        if (this.documentsDir == null) {
+            return this.bundleExists(id);
+        }
+        final File destHot = new File(this.documentsDir, bundleDirectory);
+        if (!destHot.exists()) {
+            return false;
+        }
+        final File entry = new File(destHot, id);
+        if (!entry.exists()) {
+            return false;
+        }
+        try {
+            resolveBundleDirectory(this.documentsDir, id);
+            return true;
         } catch (IOException e) {
             return false;
         }
@@ -9507,11 +9550,19 @@ public class CapgoUpdater {
             try {
                 stored = this.prefs.getString(trueId + INFO_SUFFIX, "");
                 if (stored == null || stored.isEmpty()) {
+                    this.bundleInfoCache.remove(trueId);
                     result = new BundleInfo(trueId, null, BundleStatus.PENDING, "", "");
                 } else {
-                    result = BundleInfo.fromJSON(stored);
+                    final CachedBundleInfo cached = this.bundleInfoCache.get(trueId);
+                    if (cached != null && (cached.rawJson == stored || cached.rawJson.equals(stored))) {
+                        result = cached.bundleInfo;
+                    } else {
+                        result = BundleInfo.fromJSON(stored);
+                        this.cacheBundleInfo(trueId, stored, result);
+                    }
                 }
             } catch (JSONException e) {
+                this.bundleInfoCache.remove(trueId);
                 logger.error("Failed to parse bundle info");
                 logger.debug("Bundle ID: " + trueId + ", Error: " + e.getMessage());
                 // Clear corrupted data under the per-bundle metadata lock only if the row still holds the
@@ -9701,8 +9752,25 @@ public class CapgoUpdater {
                 logger.debug("Storing info for bundle [" + id + "] " + update.getClass().getName() + " -> " + jsonString);
                 prefsEditor.putString(id + INFO_SUFFIX, jsonString);
             }
-            return this.commitPrefs(prefsEditor);
+            final boolean committed = this.commitPrefs(prefsEditor);
+            if (committed) {
+                this.bundleInfoCache.remove(id);
+            }
+            return committed;
         }
+    }
+
+    private void cacheBundleInfo(final String id, final String rawJson, final BundleInfo bundleInfo) {
+        synchronized (this.bundleInfoCache) {
+            if (this.bundleInfoCache.size() >= BUNDLE_INFO_CACHE_MAX_ENTRIES && !this.bundleInfoCache.containsKey(id)) {
+                this.bundleInfoCache.clear();
+            }
+            this.bundleInfoCache.put(id, new CachedBundleInfo(rawJson, bundleInfo));
+        }
+    }
+
+    int getBundleInfoCacheSizeForTesting() {
+        return this.bundleInfoCache.size();
     }
 
     private void setBundleStatus(final String id, final BundleStatus status) {

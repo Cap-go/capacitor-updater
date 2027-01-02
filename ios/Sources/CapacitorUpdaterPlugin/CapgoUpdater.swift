@@ -8182,6 +8182,17 @@ import UIKit
         self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
     }
 
+    func hasListedBundleEntry(id: String) -> Bool {
+        let entry: URL
+        do {
+            entry = try self.getBundleDirectory(id: id)
+        } catch {
+            return false
+        }
+        var entryStat = stat()
+        return lstat(entry.path, &entryStat) == 0
+    }
+
     func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
@@ -8189,18 +8200,17 @@ import UIKit
         } catch {
             return false
         }
-        let indexPersist: URL = destPersist.appendingPathComponent("index.html")
-        let bundleIndo: BundleInfo = self.getBundleInfo(id: id)
-        if
-            destPersist.exist &&
-                destPersist.isDirectory &&
-                !indexPersist.isDirectory &&
-                indexPersist.exist &&
-                !bundleIndo.isDeleted() &&
-                !bundleIndo.isDeleting() {
-            return true
+        var destStat = stat()
+        guard lstat(destPersist.path, &destStat) == 0, (destStat.st_mode & S_IFMT) == S_IFDIR else {
+            return false
         }
-        return false
+        let indexPersist: URL = destPersist.appendingPathComponent("index.html")
+        var indexIsDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: indexPersist.path, isDirectory: &indexIsDir), !indexIsDir.boolValue else {
+            return false
+        }
+        let bundleIndo: BundleInfo = self.getBundleInfo(id: id)
+        return !bundleIndo.isDeleted() && !bundleIndo.isDeleting()
     }
 
     /// Activates a stored bundle only if it meets the native version floor. Builtin reset is always allowed.
