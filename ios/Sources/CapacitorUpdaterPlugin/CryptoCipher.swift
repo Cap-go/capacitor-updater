@@ -396,6 +396,33 @@ public struct CryptoCipher {
         }
     }
 
+    /// Streams `filePath` through caller-owned scratch memory to avoid per-file `FileHandle`/`Data` allocations.
+    static func calcChecksum(filePath: URL, buffer: UnsafeMutablePointer<UInt8>, bufferSize: Int) -> String {
+        guard bufferSize > 0 else {
+            return calcChecksum(filePath: filePath)
+        }
+        let fileDescriptor = Darwin.open(filePath.path, O_RDONLY)
+        guard fileDescriptor >= 0 else {
+            logger?.error("Cannot calculate checksum")
+            logger?.debug("Path: \(filePath.path), errno: \(errno)")
+            return ""
+        }
+        defer { Darwin.close(fileDescriptor) }
+        var sha256 = SHA256()
+        while true {
+            let bytesRead = Darwin.read(fileDescriptor, buffer, bufferSize)
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                logger?.error("Cannot calculate checksum")
+                logger?.debug("Path: \(filePath.path), errno: \(errno)")
+                return ""
+            }
+            if bytesRead == 0 { break }
+            sha256.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: bytesRead))
+        }
+        return hexString(from: sha256)
+    }
+
     static func calcChecksumOrThrow(filePath: URL) throws -> String {
         let file = try FileHandle(forReadingFrom: filePath)
         defer { try? file.close() }

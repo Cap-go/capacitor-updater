@@ -8,6 +8,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.HashSet;
@@ -18,6 +19,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.IntConsumer;
 import java.util.zip.CRC32;
 import java.util.zip.DataFormatException;
@@ -51,6 +53,20 @@ final class ParallelZip {
         int maxEntries,
         java.util.function.BooleanSupplier stopped,
         IntConsumer progress
+    ) throws IOException {
+        return extract(updater, source, root, bufferSize, limit, maxEntries, stopped, progress, null);
+    }
+
+    static boolean extract(
+        CapgoUpdater updater,
+        File source,
+        File root,
+        int bufferSize,
+        long limit,
+        int maxEntries,
+        java.util.function.BooleanSupplier stopped,
+        IntConsumer progress,
+        BiConsumer<File, String> onFileHash
     ) throws IOException {
         long sourceLength = source.length();
         if (sourceLength > MAX_ZIP32_BYTES || root.exists() || bufferSize <= 0) return false;
@@ -86,6 +102,7 @@ final class ParallelZip {
                 !Files.exists(canonicalRoot.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
             Set<File> parents = new HashSet<>();
             Set<File> targets = new HashSet<>();
+            Set<String> foldedTargets = new HashSet<>();
             ArrayList<ZipEntry> entries = new ArrayList<>(entryCount);
             ArrayList<File> files = new ArrayList<>(entryCount);
             long total = 0;
@@ -106,7 +123,7 @@ final class ParallelZip {
                     parents.add(target);
                 } else {
                     parents.add(target.getParentFile());
-                    if (!targets.add(target)) return false; // Preserve ordered overwrite.
+                    if (!targets.add(target) || !foldedTargets.add(target.getPath().toLowerCase(java.util.Locale.ROOT))) return false; // Preserve ordered overwrite.
                 }
                 entries.add(entry);
                 files.add(target);
@@ -134,7 +151,7 @@ final class ParallelZip {
             java.util.function.BooleanSupplier abort = () -> failure.get() != null || stopped.getAsBoolean();
             if (count == 1) {
                 java.util.function.BooleanSupplier inlineAbort = () -> abort.getAsBoolean() || Thread.currentThread().isInterrupted();
-                runWorker(source, entries, files, offsets, bufferSize, next, failure, inlineAbort, progress);
+                runWorker(source, entries, files, offsets, bufferSize, next, failure, inlineAbort, progress, onFileHash);
                 if (failure.get() != null) throw failure.get();
                 if (Thread.currentThread().isInterrupted()) {
                     throw new java.io.InterruptedIOException("ZIP extraction interrupted");
@@ -148,7 +165,7 @@ final class ParallelZip {
                 for (int i = 0; i < count; i++) {
                     workers.add(
                         CompletableFuture.runAsync(
-                            () -> runWorker(source, entries, files, offsets, bufferSize, next, failure, abort, progress),
+                            () -> runWorker(source, entries, files, offsets, bufferSize, next, failure, abort, progress, onFileHash),
                             pool
                         )
                     );
@@ -186,7 +203,8 @@ final class ParallelZip {
         AtomicInteger next,
         AtomicReference<IOException> failure,
         java.util.function.BooleanSupplier abort,
-        IntConsumer progress
+        IntConsumer progress,
+        BiConsumer<File, String> onFileHash
     ) {
         byte[] buffer = new byte[Math.max(65536, bufferSize)];
         byte[] compressed = new byte[128 * 1024];
@@ -196,7 +214,7 @@ final class ParallelZip {
                 int index = next.getAndIncrement();
                 if (index >= files.size()) return;
                 ZipEntry entry = entries.get(index);
-                unpackLocalRecord(archive, offsets[index], entry, files.get(index), buffer, compressed, inflater, abort);
+                unpackLocalRecord(archive, offsets[index], entry, files.get(index), buffer, compressed, inflater, abort, onFileHash);
                 if (!abort.getAsBoolean()) progress.accept(files.size());
             }
         } catch (IOException error) {
@@ -555,12 +573,14 @@ final class ParallelZip {
         byte[] buffer,
         byte[] compressed,
         Inflater inflater,
-        java.util.function.BooleanSupplier abort
+        java.util.function.BooleanSupplier abort,
+        BiConsumer<File, String> onFileHash
     ) throws IOException {
         archive.seek(offset);
         long unread = entry.getCompressedSize();
         long remaining = entry.getSize();
         CRC32 crc = new CRC32();
+        MessageDigest sha256 = onFileHash != null && !entry.isDirectory() ? CryptoCipher.acquireSha256() : null;
         boolean deflated = entry.getMethod() == ZipEntry.DEFLATED;
         if (deflated) inflater.reset();
         // Directories have no output file, but must still finish a valid empty stream.
@@ -595,6 +615,7 @@ final class ParallelZip {
                 if (count > remaining || output == null) throw new IOException("ZIP entry exceeds declared size");
                 remaining -= count;
                 crc.update(buffer, 0, count);
+                if (sha256 != null) sha256.update(buffer, 0, count);
                 output.write(buffer, 0, count);
             }
             // Inflater can finish before the end of its input, including within the last block.
@@ -603,5 +624,6 @@ final class ParallelZip {
             throw new IOException("Invalid ZIP stream", error);
         }
         if (remaining != 0 || crc.getValue() != entry.getCrc()) throw new IOException("ZIP entry size or CRC mismatch");
+        if (sha256 != null) onFileHash.accept(target, CryptoCipher.digestToHex(sha256));
     }
 }

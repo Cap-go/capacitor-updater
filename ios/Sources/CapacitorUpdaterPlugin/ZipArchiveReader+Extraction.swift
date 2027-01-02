@@ -5,6 +5,7 @@
  */
 
 import Compression
+import CryptoKit
 import Foundation
 
 extension ZipArchiveReader {
@@ -162,12 +163,14 @@ extension ZipArchiveReader {
         _ entry: ZipEntry,
         dataOffset: UInt64,
         fd outFd: Int32,
-        scratch: ExtractionScratch
-    ) throws {
+        scratch: ExtractionScratch,
+        computeSha256: Bool = false
+    ) throws -> String? {
         guard entry.compressedSize == entry.uncompressedSize else { throw ZipError.corruptedEntryData }
         guard entry.uncompressedSize <= fileSize, dataOffset <= fileSize - entry.uncompressedSize else {
             throw ZipError.truncatedEntryData
         }
+        var sha256 = computeSha256 ? SHA256() : nil
         var remaining = entry.uncompressedSize
         var cursor = dataOffset
         var runningCRC: UInt32 = 0
@@ -181,29 +184,38 @@ extension ZipArchiveReader {
                 eofError: .truncatedEntryData
             )
             runningCRC = ZipBytes.updateCRC32(runningCRC, bytes: scratch.readBuffer, count: chunk)
+            if sha256 != nil {
+                sha256?.update(bufferPointer: UnsafeRawBufferPointer(start: scratch.readBuffer, count: chunk))
+            }
             try Self.writeAllDescriptor(outFd, ptr: scratch.readBuffer, count: chunk)
             cursor += UInt64(chunk)
             remaining -= UInt64(chunk)
         }
         guard runningCRC == entry.crc32 else { throw ZipError.corruptedEntryData }
+        return sha256.map { CryptoCipher.hexString(from: $0) }
     }
 
     private func extractDeflateToDescriptor(
         _ entry: ZipEntry,
         dataOffset: UInt64,
         fd outFd: Int32,
-        scratch: ExtractionScratch
-    ) throws {
+        scratch: ExtractionScratch,
+        computeSha256: Bool = false
+    ) throws -> String? {
         if entry.compressedSize == 0 && entry.uncompressedSize == 0 {
             guard entry.crc32 == 0 else { throw ZipError.corruptedEntryData }
-            return
+            return computeSha256 ? CryptoCipher.hexString(from: SHA256()) : nil
         }
         guard entry.compressedSize <= fileSize, dataOffset <= fileSize - entry.compressedSize else {
             throw ZipError.truncatedEntryData
         }
+        var sha256 = computeSha256 ? SHA256() : nil
         if let decoded = try decodeDeflateOneShot(entry, dataOffset: dataOffset, scratch: scratch) {
+            if sha256 != nil {
+                sha256?.update(bufferPointer: UnsafeRawBufferPointer(start: scratch.inflateBuffer, count: decoded))
+            }
             try Self.writeAllDescriptor(outFd, ptr: scratch.inflateBuffer, count: decoded)
-            return
+            return sha256.map { CryptoCipher.hexString(from: $0) }
         }
         let buffers = DeflateBuffers(
             read: scratch.readBuffer,
@@ -212,25 +224,36 @@ extension ZipArchiveReader {
             destinationCapacity: scratch.bufferSize
         )
         try inflateStreaming(entry, dataOffset: dataOffset, buffers: buffers) { ptr, count in
+            if sha256 != nil {
+                sha256?.update(bufferPointer: UnsafeRawBufferPointer(start: ptr, count: count))
+            }
             try Self.writeAllDescriptor(outFd, ptr: ptr, count: count)
         }
+        return sha256.map { CryptoCipher.hexString(from: $0) }
     }
 
     /// Zero-allocation extraction of a regular file entry straight to an open POSIX descriptor.
+    /// When `computeSha256` is true, hashes the inflated bytes inline and returns the lowercase hex digest.
+    @discardableResult
     func extractToDescriptor(
         _ entry: ZipEntry,
         fd outFd: Int32,
-        scratch: ExtractionScratch
-    ) throws {
+        scratch: ExtractionScratch,
+        computeSha256: Bool = false
+    ) throws -> String? {
         guard scratch.bufferSize > 0 else { throw ZipError.invalidBufferSize }
-        if entry.type == .directory { return }
+        if entry.type == .directory { return nil }
         if entry.isEncrypted { throw ZipError.encryptedEntry }
         let (localMethod, dataOffset) = try resolveLocalEntryData(entry)
         switch localMethod {
         case Self.compressionMethodStored:
-            try extractStoredToDescriptor(entry, dataOffset: dataOffset, fd: outFd, scratch: scratch)
+            return try extractStoredToDescriptor(
+                entry, dataOffset: dataOffset, fd: outFd, scratch: scratch, computeSha256: computeSha256
+            )
         case Self.compressionMethodDeflate:
-            try extractDeflateToDescriptor(entry, dataOffset: dataOffset, fd: outFd, scratch: scratch)
+            return try extractDeflateToDescriptor(
+                entry, dataOffset: dataOffset, fd: outFd, scratch: scratch, computeSha256: computeSha256
+            )
         default:
             throw ZipError.unsupportedCompressionMethod(localMethod)
         }

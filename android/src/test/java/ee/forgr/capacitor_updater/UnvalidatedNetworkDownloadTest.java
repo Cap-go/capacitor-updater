@@ -12,6 +12,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.res.Resources;
 import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.os.Build;
@@ -39,6 +40,7 @@ import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowConnectivityManager;
 import org.robolectric.shadows.ShadowNetworkCapabilities;
 import org.robolectric.util.ReflectionHelpers;
 
@@ -279,8 +281,28 @@ public class UnvalidatedNetworkDownloadTest {
         }
     }
 
+    // WorkManager can read an unvalidated network, then register after the test validates it.
+    // Android delivers current capabilities on registration, but Robolectric only saves the callback.
+    @Implements(ConnectivityManager.class)
+    public static class InitialCapabilitiesConnectivityManager extends ShadowConnectivityManager {
+
+        @Implementation
+        @Override
+        protected void registerDefaultNetworkCallback(final ConnectivityManager.NetworkCallback callback) {
+            super.registerDefaultNetworkCallback(callback);
+            final Network active = getActiveNetwork();
+            if (active != null) {
+                final NetworkCapabilities capabilities = getNetworkCapabilities(active);
+                if (capabilities != null) callback.onCapabilitiesChanged(active, capabilities);
+            }
+        }
+    }
+
     @Test
-    @Config(shadows = OldRequestDecoder.class, instrumentedPackages = "androidx.work.impl.utils")
+    @Config(
+        shadows = { OldRequestDecoder.class, InitialCapabilitiesConnectivityManager.class },
+        instrumentedPackages = "androidx.work.impl.utils"
+    )
     public void requestChangedByStorage_returnsToConnected() throws Exception {
         this.constraintsOn(network(INTERNET));
         try (Queue queue = new Queue()) {

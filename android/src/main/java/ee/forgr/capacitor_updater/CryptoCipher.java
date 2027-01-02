@@ -1200,6 +1200,29 @@ public class CryptoCipher {
         }
     }
 
+    /** Hashes {@code file} reusing {@link #acquireSha256()} and caller-owned {@code buffer} to avoid per-file allocations. */
+    static String calcChecksum(File file, byte[] buffer) {
+        if (file == null) {
+            return "";
+        }
+        final byte[] scratch = buffer != null && buffer.length > 0 ? buffer : new byte[checksumBufferBytes()];
+        try (FileInputStream fis = new FileInputStream(file)) {
+            final MessageDigest digest = acquireSha256();
+            int length;
+            while ((length = fis.read(scratch)) != -1) {
+                digest.update(scratch, 0, length);
+            }
+            return digestToHex(digest);
+        } catch (IOException e) {
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Cannot calculate checksum");
+                log.debug("Path: " + file.getPath() + ", Error: " + e.getMessage());
+            }
+            return "";
+        }
+    }
+
     public static String calcChecksum(InputStream inputStream) {
         return calcChecksum(inputStream, -1);
     }

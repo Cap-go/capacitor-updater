@@ -87,8 +87,10 @@ final class PopulateDeltaCacheTests: XCTestCase {
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        CryptoCipher.setLogger(Logger(withTag: "PopulateDeltaCacheTests", options: Logger.Options(level: .silent)))
+        let logger = Logger(withTag: "PopulateDeltaCacheTests", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(logger)
         implementation = TestableCapgoUpdater()
+        implementation.setLogger(logger)
         bundleId = "delta-cache-\(UUID().uuidString)"
         bundleDir = try implementation.getBundleDirectory(id: bundleId)
         try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
@@ -248,6 +250,11 @@ final class PopulateDeltaCacheTests: XCTestCase {
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         try FileManager.default.linkItem(at: file, to: cached)
 
+        implementation.populateDeltaCache(
+            for: bundleId,
+            precomputedHashes: ["cached.js": CryptoCipher.calcChecksum(filePath: file)]
+        )
+        XCTAssertEqual(implementation.builtinHashesTableLoadCount, 0)
         implementation.populateDeltaCache(for: bundleId)
 
         XCTAssertEqual(implementation.builtinHashesTableLoadCount, 0)
@@ -524,6 +531,421 @@ extension PopulateDeltaCacheTests {
             XCTAssertEqual(nsError.domain, "ManifestDownloadError")
             XCTAssertEqual(nsError.code, 4)
         }
+    }
+
+    func testInlineSha256MatchesExactFileHashesForParallelAndFlattenedZip() throws {
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("inline-sha-par-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        var writer = TestZipWriter()
+        let multiChunk = Data((0..<40_000).map { UInt8(($0 * 31 + 7) & 0xff) })
+        writer.addFile("bundle-root/index.html", Data("<html>parallel</html>".utf8), method: .deflate)
+        writer.addFile("bundle-root/empty-stored.txt", Data(), method: .stored)
+        writer.addFile("bundle-root/empty-deflated.txt", Data(), method: .deflate)
+        writer.addFile("bundle-root/stored-multi.bin", multiChunk, method: .stored)
+        writer.addFile("bundle-root/deflated-multi.bin", multiChunk, method: .deflate)
+        // Larger than ExtractionScratch.oneShotMaxBytes (256 KiB) so the streaming inline-hash path runs.
+        let streamingChunk = Data((0..<300_000).map { UInt8(($0 * 37 + 11) & 0xff) })
+        writer.addFile("bundle-root/deflated-streaming.bin", streamingChunk, method: .deflate)
+        for idx in 0..<32 {
+            let body = Data("chunk-\(idx)-\(String(repeating: "a", count: idx * 17))".utf8)
+            writer.addFile("bundle-root/assets/f\(idx).js", body, method: idx.isMultiple(of: 2) ? .deflate : .stored)
+        }
+
+        let zipURL = workDir.appendingPathComponent("bundle.zip")
+        try writer.build().write(to: zipURL)
+        let baseDir = workDir.appendingPathComponent("versions")
+        let id = "inline-par-\(UUID().uuidString)"
+        let hashes = try XCTUnwrap(
+            implementation.saveDownloadedCollectingHashes(sourceZip: zipURL, id: id, base: baseDir, notify: false, bufferSize: 4096)
+        )
+
+        XCTAssertEqual(hashes.count, 38)
+        XCTAssertNotNil(hashes["deflated-streaming.bin"])
+        XCTAssertNotNil(hashes["index.html"])
+        XCTAssertNotNil(hashes["empty-stored.txt"])
+        XCTAssertNotNil(hashes["empty-deflated.txt"])
+        XCTAssertNotNil(hashes["stored-multi.bin"])
+        XCTAssertNotNil(hashes["deflated-multi.bin"])
+        XCTAssertNil(hashes["bundle-root/index.html"])
+
+        let extractedRoot = baseDir.appendingPathComponent(id)
+        for (relPath, hash) in hashes {
+            let diskURL = extractedRoot.appendingPathComponent(relPath)
+            XCTAssertEqual(hash, CryptoCipher.calcChecksum(filePath: diskURL), "Hash mismatch for \(relPath)")
+        }
+
+        implementation.bundleDirectoryOverride = extractedRoot
+        defer { implementation.bundleDirectoryOverride = nil }
+        for (relPath, hash) in hashes {
+            let name = (relPath as NSString).lastPathComponent
+            _ = expectedCacheFile(hash: hash, name: name)
+        }
+        implementation.populateDeltaCache(for: id, precomputedHashes: hashes)
+        for (relPath, hash) in hashes {
+            let name = (relPath as NSString).lastPathComponent
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: cacheFolder.appendingPathComponent("\(hash)_\(name)").path),
+                "Expected cached entry for \(relPath)"
+            )
+        }
+    }
+
+    func testInlineSha256MatchesExactFileHashesForSerialZip() throws {
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("inline-sha-seq-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        var writer = TestZipWriter()
+        let multiChunk = Data((0..<20_000).map { UInt8(($0 * 13 + 3) & 0xff) })
+        writer.addFile("index.html", Data("<html>serial</html>".utf8), method: .deflate)
+        writer.addFile("zero-stored.bin", Data(), method: .stored)
+        writer.addFile("zero-deflated.bin", Data(), method: .deflate)
+        writer.addFile("assets/multi-stored.bin", multiChunk, method: .stored)
+        writer.addFile("assets/multi-deflated.bin", multiChunk, method: .deflate)
+        // Larger than ExtractionScratch.oneShotMaxBytes (256 KiB) so the streaming inline-hash path runs.
+        let streamingChunk = Data((0..<300_000).map { UInt8(($0 * 29 + 5) & 0xff) })
+        writer.addFile("assets/streaming-deflated.bin", streamingChunk, method: .deflate)
+
+        let zipURL = workDir.appendingPathComponent("small.zip")
+        try writer.build().write(to: zipURL)
+        let baseDir = workDir.appendingPathComponent("versions")
+        let id = "inline-seq-\(UUID().uuidString)"
+        let hashes = try XCTUnwrap(
+            implementation.saveDownloadedCollectingHashes(sourceZip: zipURL, id: id, base: baseDir, notify: false, bufferSize: 4096)
+        )
+
+        XCTAssertEqual(hashes.count, 6)
+        XCTAssertNotNil(hashes["assets/streaming-deflated.bin"])
+        let extractedRoot = baseDir.appendingPathComponent(id)
+        for (relPath, hash) in hashes {
+            let diskURL = extractedRoot.appendingPathComponent(relPath)
+            XCTAssertEqual(hash, CryptoCipher.calcChecksum(filePath: diskURL), "Serial hash mismatch for \(relPath)")
+        }
+    }
+
+    func testPopulateDeltaCachePrecomputedSkipsBuiltinPreservesExistingAndRejectsSymlinks() throws {
+        let sharedContent = "shared builtin content \(bundleId!)"
+        let sharedFile = try write(sharedContent, named: "index.html", in: bundleDir)
+        let sharedHash = CryptoCipher.calcChecksum(filePath: sharedFile)
+        try write(sharedContent, named: "index.html", in: builtinFolder)
+
+        let appFile = try write("console.log('app'); \(bundleId!)", named: "app.js", in: bundleDir)
+        let realAppHash = CryptoCipher.calcChecksum(filePath: appFile)
+        let precomputedAppHash = String(repeating: "1", count: 64)
+
+        _ = try write("new-body-must-not-overwrite", named: "existing.js", in: bundleDir)
+        let existingHash = String(repeating: "2", count: 64)
+        let existingCache = expectedCacheFile(hash: existingHash, name: "existing.js")
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        try "sentinel-existing".write(to: existingCache, atomically: true, encoding: .utf8)
+
+        _ = try write("hidden", named: ".hidden", in: bundleDir)
+        let hiddenHash = String(repeating: "3", count: 64)
+
+        let symlinkURL = bundleDir.appendingPathComponent("link.js")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: appFile)
+        let symlinkHash = String(repeating: "4", count: 64)
+
+        let sharedCache = expectedCacheFile(hash: sharedHash, name: "index.html")
+        let precomputedCache = expectedCacheFile(hash: precomputedAppHash, name: "app.js")
+        let realAppCache = expectedCacheFile(hash: realAppHash, name: "app.js")
+        let hiddenCache = expectedCacheFile(hash: hiddenHash, name: ".hidden")
+        let symlinkCache = expectedCacheFile(hash: symlinkHash, name: "link.js")
+
+        implementation.populateDeltaCache(
+            for: bundleId,
+            precomputedHashes: [
+                "index.html": sharedHash,
+                "app.js": precomputedAppHash,
+                "existing.js": existingHash,
+                ".hidden": hiddenHash,
+                "link.js": symlinkHash
+            ]
+        )
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sharedCache.path), "Builtin-matching file must be skipped")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: precomputedCache.path), "Precomputed hash must be used directly")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: realAppCache.path), "Must not re-hash file on disk")
+        XCTAssertEqual(try String(contentsOf: existingCache, encoding: .utf8), "sentinel-existing", "Existing cache entry must not be overwritten")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hiddenCache.path), "Hidden files must be skipped")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: symlinkCache.path), "Symlinks must not be cached")
+    }
+
+    func testFailedUnzipLeavesNoStoredHashes() throws {
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("inline-sha-fail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        var writer = TestZipWriter()
+        for idx in 0..<32 {
+            writer.addFile("f\(idx).js", Data("payload-\(idx)".utf8), method: .deflate)
+        }
+        var corruptData = writer.build()
+        let mid = corruptData.count / 2
+        for idx in mid..<min(corruptData.count, mid + 64) {
+            corruptData[idx] ^= 0xff
+        }
+        let zipURL = workDir.appendingPathComponent("corrupt.zip")
+        try corruptData.write(to: zipURL)
+        let id = "inline-fail-\(UUID().uuidString)"
+        XCTAssertThrowsError(try implementation.saveDownloaded(sourceZip: zipURL, id: id, base: workDir.appendingPathComponent("versions"), notify: false))
+        XCTAssertNil(implementation.takeExtractedHashes(for: id))
+    }
+
+    func testPrecomputedCacheKeepsCombiningMarkNamesAndSkipsHiddenCombiningMarks() throws {
+        let visible = "\u{0301}app.js"
+        let hidden = ".\u{0301}hidden"
+        let visibleURL = try write("visible-\(bundleId!)", named: visible, in: bundleDir)
+        let hiddenURL = try write("hidden-\(bundleId!)", named: hidden, in: bundleDir)
+        let visibleHash = CryptoCipher.calcChecksum(filePath: visibleURL)
+        let hiddenHash = CryptoCipher.calcChecksum(filePath: hiddenURL)
+        let visibleCache = expectedCacheFile(hash: visibleHash, name: visible)
+        let hiddenCache = expectedCacheFile(hash: hiddenHash, name: hidden)
+
+        implementation.populateDeltaCache(
+            for: bundleId,
+            precomputedHashes: [visible: visibleHash, hidden: hiddenHash]
+        )
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: visibleCache.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hiddenCache.path))
+    }
+
+    func testInlineSha256KeepsCombiningMarkNameAfterParallelExtract() throws {
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("inline-sha-combining-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("<html>combining</html>".utf8), method: .deflate)
+        let combiningName = "\u{0301}app.js"
+        let combiningBody = Data("combining-\(bundleId!)".utf8)
+        writer.addFile(combiningName, combiningBody, method: .stored)
+        for idx in 0..<32 {
+            writer.addFile("assets/f\(idx).js", Data("payload-\(idx)".utf8), method: .deflate)
+        }
+
+        let zipURL = workDir.appendingPathComponent("bundle.zip")
+        try writer.build().write(to: zipURL)
+        let baseDir = workDir.appendingPathComponent("versions")
+        let id = "inline-combining-\(UUID().uuidString)"
+        let hashes = try XCTUnwrap(
+            implementation.saveDownloadedCollectingHashes(sourceZip: zipURL, id: id, base: baseDir, notify: false, bufferSize: 4096)
+        )
+        XCTAssertEqual(hashes[combiningName], CryptoCipher.sha256Hex(combiningBody))
+    }
+
+    func testPopulateDeltaCacheParallelFallbackCachesLargeBundleWithoutPrecomputedHashes() throws {
+        let assetsDir = bundleDir.appendingPathComponent("assets")
+        var expected: [(String, URL)] = []
+        for idx in 0..<48 {
+            let name = "mod-\(bundleId!)-\(idx).js"
+            let fileURL = try write("module-\(idx)-payload-\(bundleId!)", named: name, in: assetsDir)
+            let hash = CryptoCipher.calcChecksum(filePath: fileURL)
+            expected.append((name, expectedCacheFile(hash: hash, name: name)))
+        }
+
+        implementation.populateDeltaCache(for: bundleId)
+
+        for (name, cacheFile) in expected {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: cacheFile.path), "Parallel fallback must cache \(name)")
+        }
+    }
+
+    func testMixedCaseZipRootsCacheBothFilesAfterExtraction() throws {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+
+        let html = Data("html-\(bundleId!)".utf8)
+        let script = Data("script-\(bundleId!)".utf8)
+        var writer = TestZipWriter()
+        writer.addFile("Root/index.html", html, method: .deflate)
+        writer.addFile("root/app.js", script, method: .stored)
+        let archive = work.appendingPathComponent("mixed.zip")
+        try writer.build().write(to: archive)
+        let base = work.appendingPathComponent("versions")
+        let hashes = try implementation.saveDownloadedCollectingHashes(
+            sourceZip: archive, id: bundleId, base: base, notify: false
+        )
+        let installed = base.appendingPathComponent(bundleId)
+        if FileManager.default.fileExists(atPath: installed.appendingPathComponent("index.html").path) {
+            XCTAssertNil(hashes, "A flattened mixed-case root requires a scan")
+        }
+        implementation.bundleDirectoryOverride = installed
+        defer { implementation.bundleDirectoryOverride = nil }
+        let cachedHTML = expectedCacheFile(hash: CryptoCipher.sha256Hex(html), name: "index.html")
+        let cachedScript = expectedCacheFile(hash: CryptoCipher.sha256Hex(script), name: "app.js")
+        implementation.populateDeltaCache(for: bundleId, precomputedHashes: hashes)
+        XCTAssertEqual(try Data(contentsOf: cachedHTML), html)
+        XCTAssertEqual(try Data(contentsOf: cachedScript), script)
+    }
+
+    func testCaseCollisionZipDiscardsInlineHashesAndCachesFinalOnDiskDigest() throws {
+        for extraFiles in [0, 32] {
+            let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("inline-sha-case-\(extraFiles)-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: workDir) }
+
+            let firstPayload = Data("first-version-\(extraFiles)-\(bundleId!)".utf8)
+            let secondPayload = Data("second-version-\(extraFiles)-\(bundleId!)".utf8)
+            let firstHash = CryptoCipher.sha256Hex(firstPayload)
+            let secondHash = CryptoCipher.sha256Hex(secondPayload)
+
+            var writer = TestZipWriter()
+            writer.addFile("index.html", Data("<html>case-\(extraFiles)</html>".utf8), method: .deflate)
+            writer.addFile("Foo.js", firstPayload, method: .deflate)
+            writer.addFile("foo.js", secondPayload, method: .deflate)
+            for idx in 0..<extraFiles {
+                writer.addFile("assets/extra-\(idx).js", Data("extra-\(idx)-\(bundleId!)".utf8), method: .deflate)
+            }
+
+            let zipURL = workDir.appendingPathComponent("case.zip")
+            try writer.build().write(to: zipURL)
+            let baseDir = workDir.appendingPathComponent("versions")
+            let id = "case-\(extraFiles)-\(UUID().uuidString)"
+
+            let precomputed = try implementation.saveDownloadedCollectingHashes(
+                sourceZip: zipURL,
+                id: id,
+                base: baseDir,
+                notify: false
+            )
+            XCTAssertNil(precomputed, "Folded-path collision must discard inline hashes (extraFiles=\(extraFiles))")
+
+            let extractedRoot = baseDir.appendingPathComponent(id)
+            implementation.bundleDirectoryOverride = extractedRoot
+            defer { implementation.bundleDirectoryOverride = nil }
+
+            let staleFirstUpper = expectedCacheFile(hash: firstHash, name: "Foo.js")
+            let staleFirstLower = expectedCacheFile(hash: firstHash, name: "foo.js")
+            let finalSecondUpper = expectedCacheFile(hash: secondHash, name: "Foo.js")
+            let finalSecondLower = expectedCacheFile(hash: secondHash, name: "foo.js")
+            let indexHash = CryptoCipher.calcChecksum(filePath: extractedRoot.appendingPathComponent("index.html"))
+            let indexCache = expectedCacheFile(hash: indexHash, name: "index.html")
+            for idx in 0..<extraFiles {
+                let extraName = "extra-\(idx).js"
+                let extraHash = CryptoCipher.calcChecksum(filePath: extractedRoot.appendingPathComponent("assets/\(extraName)"))
+                _ = expectedCacheFile(hash: extraHash, name: extraName)
+            }
+
+            implementation.populateDeltaCache(for: id, precomputedHashes: precomputed)
+
+            XCTAssertTrue(FileManager.default.fileExists(atPath: indexCache.path))
+            let onDiskEntries = try FileManager.default.contentsOfDirectory(atPath: extractedRoot.path)
+            let caseFiles = onDiskEntries.filter { $0.lowercased() == "foo.js" }
+            XCTAssertFalse(caseFiles.isEmpty)
+            for name in caseFiles {
+                let diskURL = extractedRoot.appendingPathComponent(name)
+                let diskHash = CryptoCipher.calcChecksum(filePath: diskURL)
+                let cachedURL = cacheFolder.appendingPathComponent("\(diskHash)_\(name)")
+                XCTAssertTrue(FileManager.default.fileExists(atPath: cachedURL.path), "Expected cache entry matching on-disk digest for \(name)")
+                XCTAssertEqual(CryptoCipher.calcChecksum(filePath: cachedURL), diskHash)
+            }
+            if caseFiles.count == 1 {
+                // Case-insensitive volume: Foo.js was overwritten by foo.js, so firstHash must never be cached.
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staleFirstUpper.path), "Must not cache overwritten digest under Foo.js")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staleFirstLower.path), "Must not cache overwritten digest under foo.js")
+                XCTAssertTrue(
+                    FileManager.default.fileExists(atPath: finalSecondUpper.path) || FileManager.default.fileExists(atPath: finalSecondLower.path),
+                    "Final overwritten bytes must be cached under secondHash"
+                )
+            }
+        }
+    }
+
+    func testApfsFoldCollisionMissedBySwiftCaseFoldDiscardsInlineHashes() throws {
+        // APFS folds U+1C80 and U+0432 to the same file; Swift `.caseInsensitive` folding does not.
+        let firstName = "\u{1C80}.js"
+        let secondName = "\u{0432}.js"
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("inline-sha-apfs-fold-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let firstPayload = Data("first-apfs-fold-\(bundleId!)".utf8)
+        let secondPayload = Data("second-apfs-fold-\(bundleId!)".utf8)
+        let firstHash = CryptoCipher.sha256Hex(firstPayload)
+        let secondHash = CryptoCipher.sha256Hex(secondPayload)
+
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("<html>apfs-fold</html>".utf8), method: .deflate)
+        writer.addFile(firstName, firstPayload, method: .deflate)
+        // Enough extra files to take the parallel path, then collide at the end so ordered replay runs.
+        for idx in 0..<32 {
+            writer.addFile("assets/extra-\(idx).js", Data("extra-\(idx)-\(bundleId!)".utf8), method: .deflate)
+        }
+        writer.addFile(secondName, secondPayload, method: .deflate)
+        let zipURL = workDir.appendingPathComponent("apfs-fold.zip")
+        try writer.build().write(to: zipURL)
+        let baseDir = workDir.appendingPathComponent("versions")
+        let id = "apfs-fold-\(UUID().uuidString)"
+
+        var percents: [Int] = []
+        implementation.notifyDownloadRaw = { _, percent, _, _ in percents.append(percent) }
+
+        // Parallel workers report progress through DispatchQueue.main.async. Extract off the main
+        // thread, then drain the main queue so callbacks are recorded in order before asserting.
+        let extractDone = expectation(description: "apfs-fold extract")
+        var precomputed: [String: String]?
+        var extractError: Error?
+        DispatchQueue.global().async {
+            do {
+                precomputed = try self.implementation.saveDownloadedCollectingHashes(
+                    sourceZip: zipURL,
+                    id: id,
+                    base: baseDir,
+                    notify: true
+                )
+            } catch {
+                extractError = error
+            }
+            DispatchQueue.main.async {
+                extractDone.fulfill()
+            }
+        }
+        wait(for: [extractDone], timeout: 10)
+        if let extractError {
+            throw extractError
+        }
+
+        let extractedRoot = baseDir.appendingPathComponent(id)
+        let extractedNames = try FileManager.default.contentsOfDirectory(atPath: extractedRoot.path)
+        let survivingNames = extractedNames.filter { $0 == firstName || $0 == secondName }
+        XCTAssertFalse(survivingNames.isEmpty)
+
+        if survivingNames.count == 2 {
+            // Case-sensitive volume: both names survive, so inline hashes may be kept.
+            XCTAssertEqual(try Data(contentsOf: extractedRoot.appendingPathComponent(firstName)), firstPayload)
+            XCTAssertEqual(try Data(contentsOf: extractedRoot.appendingPathComponent(secondName)), secondPayload)
+        } else {
+            XCTAssertNil(precomputed, "APFS fold collision missed by Swift must discard inline hashes")
+            implementation.bundleDirectoryOverride = extractedRoot
+            defer { implementation.bundleDirectoryOverride = nil }
+
+            let survivingName = try XCTUnwrap(survivingNames.first)
+            let survivingURL = extractedRoot.appendingPathComponent(survivingName)
+            let staleFirst = expectedCacheFile(hash: firstHash, name: firstName)
+            let staleSecond = expectedCacheFile(hash: firstHash, name: secondName)
+            let expectedFinal = expectedCacheFile(hash: secondHash, name: survivingName)
+            let indexHash = CryptoCipher.calcChecksum(filePath: extractedRoot.appendingPathComponent("index.html"))
+            _ = expectedCacheFile(hash: indexHash, name: "index.html")
+            for idx in 0..<32 {
+                let extraName = "extra-\(idx).js"
+                let extraHash = CryptoCipher.calcChecksum(filePath: extractedRoot.appendingPathComponent("assets/\(extraName)"))
+                _ = expectedCacheFile(hash: extraHash, name: extraName)
+            }
+
+            implementation.populateDeltaCache(for: id, precomputedHashes: precomputed)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staleFirst.path), "Must not cache overwritten digest")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staleSecond.path), "Must not cache overwritten digest")
+            XCTAssertEqual(CryptoCipher.calcChecksum(filePath: survivingURL), secondHash)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: expectedFinal.path))
+        }
+
+        XCTAssertTrue(percents.contains(where: { $0 > 75 }), "Parallel extraction must report intermediate progress")
+        XCTAssertEqual(percents, percents.sorted(), "Download progress must not go backwards")
     }
 }
 
