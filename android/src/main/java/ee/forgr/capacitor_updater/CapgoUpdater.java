@@ -59,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.WeakHashMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -2891,7 +2892,7 @@ public class CapgoUpdater {
         }
         final String prefix = flattenedPrefix + "/";
         final Map<String, String> remapped = new HashMap<>(extractedHashes.size());
-        final List<String> excludedUnderRoot = new ArrayList<>();
+        final ExcludedPathIndex excludedUnderRoot = new ExcludedPathIndex("");
         for (Map.Entry<String, String> entry : extractedHashes.entrySet()) {
             final String path = entry.getKey();
             if (path == null) {
@@ -2916,10 +2917,9 @@ public class CapgoUpdater {
             }
             remapped.put(path.substring(prefix.length()), entry.getValue());
         }
-        for (final String excluded : excludedUnderRoot) {
+        if (!excludedUnderRoot.children.isEmpty()) {
             for (final String kept : remapped.keySet()) {
-                if (flattenedHashPathsCollide(excluded, kept)) {
-                    // Nested __MACOSX-like folders can collapse onto a kept directory.
+                if (excludedUnderRoot.aliases(kept)) {
                     return null;
                 }
             }
@@ -2930,27 +2930,40 @@ public class CapgoUpdater {
         return remapped;
     }
 
-    private static boolean flattenedHashPathsCollide(final String left, final String right) {
-        int leftStart = 0;
-        int rightStart = 0;
-        while (leftStart <= left.length() && rightStart <= right.length()) {
-            final int leftSlash = left.indexOf('/', leftStart);
-            final int rightSlash = right.indexOf('/', rightStart);
-            final String leftSegment = leftSlash < 0 ? left.substring(leftStart) : left.substring(leftStart, leftSlash);
-            final String rightSegment = rightSlash < 0 ? right.substring(rightStart) : right.substring(rightStart, rightSlash);
-            if (!leftSegment.equalsIgnoreCase(rightSegment)) {
-                return false;
-            }
-            if (!leftSegment.equals(rightSegment)) {
-                return true;
-            }
-            if (leftSlash < 0 || rightSlash < 0) {
-                return leftSlash < 0 && rightSlash < 0;
-            }
-            leftStart = leftSlash + 1;
-            rightStart = rightSlash + 1;
+    // Index excluded prefixes once so Finder sidecars never require an excluded-by-kept scan.
+    private static final class ExcludedPathIndex {
+
+        private final Map<String, ExcludedPathIndex> children = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        private final String spelling;
+        private boolean multipleSpellings;
+
+        ExcludedPathIndex(String spelling) {
+            this.spelling = spelling;
         }
-        return false;
+
+        void add(String path) {
+            ExcludedPathIndex node = this;
+            for (String segment : path.split("/", -1)) {
+                // A dot-prefixed segment can never match a kept segment, even ignoring case.
+                if (segment.startsWith(".")) return;
+                node = node.children.computeIfAbsent(segment, ExcludedPathIndex::new);
+                if (!node.spelling.equals(segment)) {
+                    node.multipleSpellings = true;
+                    return;
+                }
+                if (segment.startsWith("__MACOSX")) return;
+            }
+        }
+
+        boolean aliases(String path) {
+            ExcludedPathIndex node = this;
+            for (String segment : path.split("/", -1)) {
+                node = node.children.get(segment);
+                if (node == null) return false;
+                if (node.multipleSpellings || !node.spelling.equals(segment)) return true;
+            }
+            return false;
+        }
     }
 
     static boolean isExcludedFlattenedHashPath(final String relativePath) {

@@ -216,6 +216,25 @@ public class InlineSha256DeltaCacheTest {
     }
 
     @Test
+    public void finderSidecarsPreserveHashesUnlessAParentAliasesAKeptDirectory() {
+        final Map<String, String> archive = new HashMap<>();
+        for (int i = 0; i < 8000; i++) {
+            archive.put("dist/assets/group/f" + i + ".js", "hash" + i);
+            archive.put("dist/assets/group/._f" + i + ".js", "metadata");
+        }
+        archive.put("dist/Other/.DS_Store", "metadata");
+        archive.put("dist/other/.DS_Store", "metadata");
+        final Map<String, String> remapped = CapgoUpdater.remapFlattenedHashes(archive, "dist");
+        assertNotNull(remapped);
+        assertEquals(8000, remapped.size());
+        for (int i = 0; i < 8000; i++) {
+            assertEquals("hash" + i, remapped.get("assets/group/f" + i + ".js"));
+        }
+        archive.put("dist/assets/Group/.DS_Store", "metadata");
+        assertNull(CapgoUpdater.remapFlattenedHashes(archive, "dist"));
+    }
+
+    @Test
     public void inlineSha256MatchesExactFileHashesForSequentialZipInputStream() throws Exception {
         final File zip = tempRoot.resolve("small-seq.zip").toFile();
         final byte[] multiChunk = new byte[20_000];
