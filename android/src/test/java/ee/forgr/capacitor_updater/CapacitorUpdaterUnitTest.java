@@ -14713,6 +14713,39 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testBuiltinAssetPathPreservesLegacyNamesAndStripsOnce() throws Exception {
+        assertEquals("public/_A/-2/a..b.br", DownloadService.resolveBuiltinAssetPath("_A/-2/a..b.br.br"));
+        assertEquals("public/.hidden/é file.br", DownloadService.resolveBuiltinAssetPath("./.hidden//é file.br.br"));
+        assertEquals("public/assets", DownloadService.resolveBuiltinAssetPath("assets/.br"));
+        assertEquals("public/app.BR", DownloadService.resolveBuiltinAssetPath("app.BR"));
+    }
+
+    @Test
+    public void testSimpleAssetKeysRequireUnambiguousAsciiComponents() {
+        assertTrue(DownloadService.isSimpleAssetKey("_A/0/-2/a..b.js"));
+        for (final String name : new String[] { "", "/a", "a/", "a//b", "./a", "a/..", "a/.b", "é", "a b", "a:b", "a\\b", "a\0b" }) {
+            assertFalse(DownloadService.isSimpleAssetKey(name));
+        }
+    }
+
+    @Test
+    public void testBuiltinAssetKeyLengthLimits() {
+        assertTrue(DownloadService.isSimpleAssetKey("a".repeat(255)));
+        assertFalse(DownloadService.isSimpleAssetKey("a".repeat(256)));
+        final String key = "abc/".repeat(249) + "file";
+        assertTrue(DownloadService.isSimpleAssetKey(key));
+        assertFalse(DownloadService.isSimpleAssetKey(key + "s"));
+        assertFalse(DownloadService.isSimpleAssetKey("abc/".repeat(1024) + "app.js"));
+    }
+
+    @Test
+    public void testBuiltinAssetPathRejectsMalformedNames() {
+        for (final String name : new String[] { "", ".br", ".", "..br", "...br", "/app.js", "a\\b", "a\0b", "assets/../app.js" }) {
+            assertThrows(IOException.class, () -> DownloadService.resolveBuiltinAssetPath(name));
+        }
+    }
+
+    @Test
     public void testBuiltinAssetPathRejectsPathTraversal() {
         assertThrows(IOException.class, () -> DownloadService.resolveBuiltinAssetPath("../secret.js"));
         assertThrows(IOException.class, () -> DownloadService.resolveBuiltinAssetPath("assets/../../secret.js"));
