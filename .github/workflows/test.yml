@@ -1,9 +1,11 @@
 name: Build source code and test it
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # One group per pull request. Every other run keeps the group it always had (workflow and ref).
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   # Called by bump_version.yml, github.workflow is "Bump version". A merge must not cancel the tests of the
   # release before it: with frequent merges none would ever finish. The newest merge waits, and replaces a waiting one.
+  # Pull requests are never "Bump version", so a new push to one cancels its older run.
   cancel-in-progress: ${{ github.workflow != 'Bump version' }}
 
 on:
@@ -12,6 +14,8 @@ on:
       - renovate/**
   pull_request:
     branches: [main, v5, v6, v7, v8]
+    # closed starts a run that only cancels the obsolete run of a closed or merged pull request. It runs no job.
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
   workflow_call: # Allow this workflow to be called by other workflows
 
@@ -26,6 +30,7 @@ jobs:
   # At most five macOS jobs run at once for the whole organization. Pull requests
   # that cannot affect iOS skip them. Every other event runs everything.
   changes:
+    if: github.event.action != 'closed'
     permissions:
       contents: read
     timeout-minutes: 5
@@ -107,6 +112,7 @@ jobs:
         run: bun scripts/test-release-workflows.mjs
 
   guard_swiftpm_version:
+    if: github.event.action != 'closed'
     permissions:
       contents: read
     # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
@@ -146,6 +152,7 @@ jobs:
           done
 
   build_android:
+    if: github.event.action != 'closed'
     permissions:
       contents: read
     # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
@@ -254,6 +261,7 @@ jobs:
 
   build_android_next_capacitor:
     if: >-
+      github.event.action != 'closed' &&
       github.ref != 'refs/heads/v5' &&
       github.ref != 'refs/heads/v6' &&
       github.ref != 'refs/heads/v7' &&
@@ -598,6 +606,7 @@ jobs:
           if-no-files-found: warn
 
   maestro_web_assets:
+    if: github.event.action != 'closed'
     permissions:
       contents: read
       actions: write
@@ -1336,6 +1345,7 @@ jobs:
           path: maestro-results-ios-live-update/${{ matrix.scenario }}
 
   web:
+    if: github.event.action != 'closed'
     permissions:
       contents: read
     # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
@@ -1552,7 +1562,7 @@ jobs:
           if-no-files-found: ignore
 
   maestro_android:
-    if: always()
+    if: always() && github.event.action != 'closed'
     needs:
       - maestro_android_scenarios
     # Keep this job capped at 10 minutes; never raise it unless explicitly asked.

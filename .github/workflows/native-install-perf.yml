@@ -2,6 +2,8 @@ name: Native install benchmarks
 on:
   pull_request:
     branches: [main]
+    # closed starts a run that only cancels the obsolete run of a closed or merged pull request. It runs no job.
+    types: [opened, synchronize, reopened, closed]
     paths:
       - 'scripts/perf/**'
       - 'android/src/androidTest/java/ee/forgr/capacitor_updater/StoredZipTest.java'
@@ -16,8 +18,8 @@ on:
 
 # A new push makes the benchmark of the previous commit useless. Do not let it wait for a runner.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -30,6 +32,7 @@ env:
 jobs:
   # Android-only changes must not wait for one of the few macOS runners.
   changes:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -58,6 +61,7 @@ jobs:
       - run: bash scripts/perf/ios.sh
 
   android:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
