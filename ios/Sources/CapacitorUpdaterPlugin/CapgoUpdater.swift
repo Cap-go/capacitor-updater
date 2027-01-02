@@ -243,6 +243,11 @@ import UIKit
         }
     }
 
+    /// Path prefixes must be compared as UTF-8 bytes: a `/` plus a combining mark is one Swift `Character`.
+    static func pathHasUTF8Prefix(_ path: String, prefix: String) -> Bool {
+        path.utf8.starts(with: prefix.utf8)
+    }
+
     private struct PathRoot {
         let canonicalBase: URL
         let normalizedBasePath: String
@@ -417,7 +422,8 @@ import UIKit
         if relativePath.isEmpty {
             throw SecurePathError.emptyPath
         }
-        if relativePath.contains("\\") || relativePath.contains("\0") {
+        // Scan UTF-8 bytes: a `\` or NUL followed by a combining mark is one Swift `Character`.
+        if relativePath.utf8.contains(0x5C) || relativePath.utf8.contains(0x00) {
             throw SecurePathError.windowsPath
         }
         if containsPathTraversalSegment(relativePath) {
@@ -431,11 +437,44 @@ import UIKit
         let canonicalTargetPath = canonicalTarget.path
 
         // Require a strict child of the base. Equality would accept "." and wipe/write the root.
-        if !canonicalTargetPath.hasPrefix(root.normalizedBasePath) {
+        // Compare UTF-8 bytes so a root-level name that starts with a combining mark still matches.
+        if !Self.pathHasUTF8Prefix(canonicalTargetPath, prefix: root.normalizedBasePath) {
             throw SecurePathError.pathTraversal
         }
 
         return canonicalTarget
+    }
+
+    static func normalizeRelativePathInsideDirectory(_ relativePath: String) throws -> String {
+        try normalizeLexicalRelativePath(relativePath).path
+    }
+
+    static func normalizeManifestRelativePath(_ fileName: String) throws -> String {
+        let targetFileName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
+        return try normalizeRelativePathInsideDirectory(targetFileName)
+    }
+
+    static func standardizedBasePath(_ baseDirectory: URL) -> String {
+        let canonicalBasePath = baseDirectory.standardizedFileURL.path
+        return canonicalBasePath.hasSuffix("/") ? canonicalBasePath : "\(canonicalBasePath)/"
+    }
+
+    /// Byte-level basename matching `NSString.lastPathComponent` separator semantics: a `/` followed by a
+    /// combining mark is still a separator (a `Character` scan would merge them into one grapheme).
+    static func lastPathComponent(of path: String) -> Substring {
+        let utf8 = path.utf8
+        var end = utf8.endIndex
+        while end > utf8.startIndex {
+            let prev = utf8.index(before: end)
+            if utf8[prev] != 0x2F {
+                break
+            }
+            end = prev
+        }
+        guard let slash = utf8[..<end].lastIndex(of: 0x2F) else {
+            return Substring(utf8[..<end])
+        }
+        return Substring(utf8[utf8.index(after: slash)..<end])
     }
 
     /// Tracks active URLSessionTasks for a manifest download so sibling tasks are cancelled on error.
@@ -482,13 +521,14 @@ import UIKit
         if bundleId.isEmpty {
             throw SecurePathError.emptyPath
         }
-        if bundleId.contains("\\") || bundleId.contains("\0") {
+        if bundleId.utf8.contains(0x5C) || bundleId.utf8.contains(0x00) {
             throw SecurePathError.windowsPath
         }
         if (bundleId as NSString).isAbsolutePath {
             throw SecurePathError.absolutePath
         }
-        if bundleId == "." || bundleId == ".." || bundleId.contains("/") {
+        // Scan UTF-8 bytes: a `/` followed by a combining mark is one Swift `Character`.
+        if bundleId == "." || bundleId == ".." || bundleId.utf8.contains(0x2F) {
             throw SecurePathError.pathTraversal
         }
         let bundleRoot = libraryDir.appendingPathComponent("NoCloud/ionic_built_snapshots")
@@ -1880,18 +1920,27 @@ import UIKit
         manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval = missingFilesCountLimit
     ) -> (missing: Int, bytes: Int64, copied: Set<String>) {
         let deadline = ProcessInfo.processInfo.systemUptime + limit
-        let currentBundle = currentBundleRoot()
         let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
+        let standardizedBuiltinBasePath = Self.standardizedBasePath(self.builtinFolderURL())
+        let cacheSnapshot = ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifest.count)
+        let currentBundleResolver = currentBundleRoot().flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
         var missing = 0
         var copiedBytes: Int64 = 0
         var copied: Set<String> = []
         for (index, entry) in manifest.enumerated() {
             autoreleasepool {
                 guard ProcessInfo.processInfo.systemUptime < deadline,
-                      isManifestEntryAvailableLocally(entry: entry, fileHash: resolvedHashes[index], currentBundle: currentBundle, onBuiltinMatch: {
-                        copiedBytes += Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                        if let fileName = entry.file_name { copied.insert(fileName) }
-                      }) else {
+                      isManifestEntryAvailableLocally(
+                        entry: entry,
+                        fileHash: resolvedHashes[index],
+                        standardizedBuiltinBasePath: standardizedBuiltinBasePath,
+                        cacheSnapshot: cacheSnapshot,
+                        currentBundleResolver: currentBundleResolver,
+                        onBuiltinMatch: {
+                            copiedBytes += Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                            if let fileName = entry.file_name { copied.insert(fileName) }
+                        }
+                      ) else {
                     missing += 1
                     return
                 }
@@ -2278,7 +2327,7 @@ import UIKit
     /// A lexical check alone is not enough: with `m -> .`, the target `m/..` normalizes to the link folder but
     /// physically resolves to its parent.
     static func isSafeZipSymlinkTarget(_ target: String) -> Bool {
-        if target.isEmpty || target.contains("\0") || target.contains("\\") {
+        if target.isEmpty || target.utf8.contains(0x00) || target.utf8.contains(0x5C) {
             return false
         }
         if (target as NSString).isAbsolutePath {
@@ -2305,7 +2354,7 @@ import UIKit
         var candidate = url.standardizedFileURL.path
         while true {
             if let resolved = realPath(candidate) {
-                if resolved != rootPath && !resolved.hasPrefix(normalizedRoot) {
+                if resolved != rootPath && !Self.pathHasUTF8Prefix(resolved, prefix: normalizedRoot) {
                     throw SecurePathError.pathTraversal
                 }
                 return
@@ -2331,7 +2380,7 @@ import UIKit
 
     private static func isPhysicallyInside(_ path: String, rootRealPath: String) -> Bool {
         let prefix = rootRealPath.hasSuffix("/") ? rootRealPath : "\(rootRealPath)/"
-        return path == rootRealPath || path.hasPrefix(prefix)
+        return path == rootRealPath || pathHasUTF8Prefix(path, prefix: prefix)
     }
 
     /// Last path component, split on UTF-8 `/` so a combining mark after the slash stays in the name.
@@ -2474,7 +2523,7 @@ import UIKit
         let linkURL = URL(fileURLWithPath: linkPath, relativeTo: isAbsolutePath ? nil : base)
         let canonicalPath = linkURL.standardizedFileURL.path
         let normalizedDir = canonicalDir.hasSuffix("/") ? canonicalDir : "\(canonicalDir)/"
-        return canonicalPath == canonicalDir || canonicalPath.hasPrefix(normalizedDir)
+        return canonicalPath == canonicalDir || pathHasUTF8Prefix(canonicalPath, prefix: normalizedDir)
     }
 
     private static func parentRelativePath(_ relativePath: String) -> String {
@@ -3062,10 +3111,10 @@ import UIKit
                 }
 
                 let resolvedFilePath = fileURL.resolvingSymlinksInPath().path
-                guard resolvedFilePath.hasPrefix(normalizedBundleDirPrefix) else {
+                guard Self.pathHasUTF8Prefix(resolvedFilePath, prefix: normalizedBundleDirPrefix) else {
                     return
                 }
-                let relativePath = String(resolvedFilePath.dropFirst(normalizedBundleDirPrefix.count))
+                let relativePath = String(decoding: resolvedFilePath.utf8.dropFirst(normalizedBundleDirPrefix.utf8.count), as: UTF8.self)
                 let knownEntry = knownEntries[relativePath]
 
                 let checksum = knownEntry?.hash ?? CryptoCipher.calcChecksum(filePath: fileURL)
@@ -3536,22 +3585,380 @@ import UIKit
         return FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) && isDirectory.boolValue ? root : nil
     }
 
+    /// Caches `realpath` verification (and bounded read-only directory descriptors) for the installed
+    /// bundle root and visited parent directories while enforcing `fstatat`/`lstat` `S_IFREG` per leaf.
+    final class CurrentBundleFileResolver {
+        private static let maxCachedDirectoryDescriptors = 64
+
+        private let standardizedRootPath: String
+        private let realRootPath: String
+        private let realRootPrefix: String
+        private let lock = NSLock()
+        private var verifiedParents: [String: CurrentBundleParentVerdict]
+        private var openDirectoryCount = 0
+
+        init?(bundleRoot: URL) {
+            guard let realRootPtr = Darwin.realpath(bundleRoot.path, nil) else {
+                return nil
+            }
+            defer { free(realRootPtr) }
+            let realRootPath = String(cString: realRootPtr)
+            self.standardizedRootPath = CapgoUpdater.standardizedBasePath(bundleRoot)
+            self.realRootPath = realRootPath
+            self.realRootPrefix = realRootPath.hasSuffix("/") ? realRootPath : "\(realRootPath)/"
+            var rootInfo = Darwin.stat()
+            guard fstatat(AT_FDCWD, realRootPath, &rootInfo, 0) == 0 else {
+                return nil
+            }
+            let rootFD = Self.openVerifiedLookupDirectory(realRootPath, device: rootInfo.st_dev, inode: rootInfo.st_ino)
+            if rootFD >= 0 {
+                self.openDirectoryCount = 1
+            }
+            self.verifiedParents = ["": .allowed(descriptor: rootFD, device: rootInfo.st_dev, inode: rootInfo.st_ino)]
+        }
+
+        /// Opens a directory for `fstatat` leaf lookups. Search-only (`0111`) parents are opened with `O_SEARCH`,
+        /// which still binds no-follow leaf lookups to that directory.
+        static func openLookupDirectory(_ path: String) -> Int32 {
+            // Trailing slashes make Darwin follow a last-component symlink even with O_NOFOLLOW.
+            let lookupPath = (path.count > 1 && path.hasSuffix("/")) ? String(path.dropLast()) : path
+            let descriptor = Darwin.open(lookupPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            if descriptor >= 0 || errno != EACCES {
+                return descriptor
+            }
+            return Darwin.open(lookupPath, O_SEARCH | O_CLOEXEC | O_NOFOLLOW)
+        }
+
+        /// Opens `path` and keeps the handle only if it is the directory generation `device`/`inode` that was
+        /// verified; otherwise returns -1 so lookups use a per-call handle that is re-verified.
+        static func openVerifiedLookupDirectory(_ path: String, device: dev_t, inode: ino_t) -> Int32 {
+            let descriptor = openLookupDirectory(path)
+            guard descriptor >= 0 else {
+                return -1
+            }
+            var opened = Darwin.stat()
+            guard fstat(descriptor, &opened) == 0, opened.st_dev == device, opened.st_ino == inode else {
+                Darwin.close(descriptor)
+                return -1
+            }
+            return descriptor
+        }
+
+        deinit {
+            for verdict in verifiedParents.values {
+                if case let .allowed(descriptor, _, _) = verdict, descriptor >= 0 {
+                    Darwin.close(descriptor)
+                }
+            }
+        }
+
+        func resolve(fileName: String) -> URL? {
+            guard let normalizedRelative = try? CapgoUpdater.normalizeManifestRelativePath(fileName) else {
+                return nil
+            }
+            return resolveNormalized(relativePath: normalizedRelative)
+        }
+
+        func resolveNormalized(relativePath: String) -> URL? {
+            return resolveNormalizedIdentity(relativePath: relativePath)?.url
+        }
+
+        private func resolveNormalizedIdentity(relativePath: String) -> (url: URL, device: dev_t, inode: ino_t)? {
+            let relativeParent: String
+            let leafName: Substring
+            let utf8 = relativePath.utf8
+            if let lastSlash = utf8.lastIndex(of: 0x2F) {
+                relativeParent = String(Substring(utf8[..<lastSlash]))
+                leafName = Substring(utf8[utf8.index(after: lastSlash)...])
+            } else {
+                relativeParent = ""
+                leafName = relativePath[...]
+            }
+            guard case let .allowed(parentFD, parentDevice, parentInode) = parentVerdict(for: relativeParent) else {
+                return nil
+            }
+
+            let parentPath = standardizedRootPath + relativeParent
+            let filePath = standardizedRootPath + relativePath
+            var info = Darwin.stat()
+            let statSucceeded: Bool
+            if parentFD >= 0 {
+                statSucceeded = leafName.withCString { fstatat(parentFD, $0, &info, AT_SYMLINK_NOFOLLOW) == 0 }
+            } else {
+                // Beyond the descriptor cap: open the parent briefly and bind the leaf lookup to that handle after
+                // confirming it is the validated directory generation (no path-only leaf lookup). The handle is opened
+                // through the contained real path, so in-bundle directory symlinks resolve like the cached handles
+                // while `O_NOFOLLOW` still refuses a component swapped after `realpath`.
+                let tempFD = realParentPathInsideRoot(parentPath).map { Self.openLookupDirectory($0) } ?? -1
+                if tempFD >= 0 {
+                    defer { Darwin.close(tempFD) }
+                    var openedInfo = Darwin.stat()
+                    statSucceeded = fstat(tempFD, &openedInfo) == 0
+                        && openedInfo.st_dev == parentDevice && openedInfo.st_ino == parentInode
+                        && leafName.withCString { fstatat(tempFD, $0, &info, AT_SYMLINK_NOFOLLOW) == 0 }
+                } else {
+                    statSucceeded = false
+                }
+            }
+            guard statSucceeded, (info.st_mode & S_IFMT) == S_IFREG else {
+                return nil
+            }
+            // Misses stay on the handle-bound lookup above. A hit's pathname is reopened later (hash), so the whole
+            // parent path must still resolve, through every ancestor, to the verified directory inside the bundle:
+            // a moved ancestor replaced by a symlink keeps the parent's inode but escapes the root.
+            guard parentPathStillResolvesInsideRoot(parentPath, device: parentDevice, inode: parentInode) else {
+                return nil
+            }
+            return (URL(fileURLWithPath: filePath, isDirectory: false), info.st_dev, info.st_ino)
+        }
+
+        /// `realpath` of `parentPath` when it stays inside the real bundle root, else nil.
+        private func realParentPathInsideRoot(_ parentPath: String) -> String? {
+            guard let realParentPtr = Darwin.realpath(parentPath, nil) else {
+                return nil
+            }
+            defer { free(realParentPtr) }
+            let realParentPath = String(cString: realParentPtr)
+            guard realParentPath == realRootPath || CapgoUpdater.pathHasUTF8Prefix(realParentPath, prefix: realRootPrefix) else {
+                return nil
+            }
+            return realParentPath
+        }
+
+        private func parentPathStillResolvesInsideRoot(_ parentPath: String, device: dev_t, inode: ino_t) -> Bool {
+            guard let realParentPath = realParentPathInsideRoot(parentPath) else {
+                return false
+            }
+            var parentInfo = Darwin.stat()
+            return fstatat(AT_FDCWD, realParentPath, &parentInfo, 0) == 0
+                && parentInfo.st_dev == device && parentInfo.st_ino == inode
+        }
+
+        private func parentVerdict(for relativeParent: String) -> CurrentBundleParentVerdict {
+            lock.lock()
+            let cached = verifiedParents[relativeParent]
+            lock.unlock()
+            if let cached {
+                return cached
+            }
+
+            let parentPath = standardizedRootPath + relativeParent
+            var verifiedRealParent: String?
+            var realParentInfo = Darwin.stat()
+            if let realParentPtr = Darwin.realpath(parentPath, nil) {
+                defer { free(realParentPtr) }
+                let realParentPath = String(cString: realParentPtr)
+                if realParentPath == realRootPath || CapgoUpdater.pathHasUTF8Prefix(realParentPath, prefix: realRootPrefix),
+                   fstatat(AT_FDCWD, realParentPath, &realParentInfo, 0) == 0 {
+                    verifiedRealParent = realParentPath
+                }
+            }
+
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = verifiedParents[relativeParent] {
+                return existing
+            }
+            let verdict: CurrentBundleParentVerdict
+            if let realParentPath = verifiedRealParent {
+                var descriptor: Int32 = -1
+                if openDirectoryCount < Self.maxCachedDirectoryDescriptors {
+                    descriptor = Self.openVerifiedLookupDirectory(
+                        realParentPath,
+                        device: realParentInfo.st_dev,
+                        inode: realParentInfo.st_ino
+                    )
+                    if descriptor >= 0 {
+                        openDirectoryCount += 1
+                    }
+                }
+                verdict = .allowed(descriptor: descriptor, device: realParentInfo.st_dev, inode: realParentInfo.st_ino)
+            } else {
+                verdict = .rejected
+            }
+            verifiedParents[relativeParent] = verdict
+            return verdict
+        }
+    }
+
+    /// Snapshots hash-named regular-file candidates in `Caches/capgo_downloads` via a single
+    /// POSIX `fdopendir`/`readdir` pass for large manifests (or direct `fstatat` for small manifests
+    /// / oversized caches) and validates matching keys with `fstatat(AT_SYMLINK_NOFOLLOW)`,
+    /// falling back to path-based `lstat` when the cache directory is searchable (`0111`) but not readable.
+    final class ManifestCacheSnapshot {
+        private static let snapshotMinManifestCount = 64
+
+        private let cacheFolderPath: String
+        private let dirFD: Int32
+        private let directoryMissing: Bool
+        /// Lowercased candidate names from `readdir`; `nil` probes directly via `fstatat`/`lstat`.
+        private let candidateLowerNames: Set<String>?
+        /// Directory change time when the candidate set was taken; a later change (e.g. a concurrent download
+        /// publishing a cache file) makes snapshot misses non-definitive, so lookups fall back to live probes.
+        private let snapshotChangeTime: timespec?
+
+        init(cacheFolder: URL, manifestCount: Int) {
+            let folderPath = cacheFolder.path
+            self.cacheFolderPath = folderPath.hasSuffix("/") ? folderPath : "\(folderPath)/"
+            let descriptor = Darwin.open(folderPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            if descriptor < 0 {
+                let openError = errno
+                self.dirFD = -1
+                self.directoryMissing = openError == ENOENT || openError == ENOTDIR
+                self.candidateLowerNames = nil
+                self.snapshotChangeTime = nil
+                return
+            }
+            self.dirFD = descriptor
+            self.directoryMissing = false
+            if manifestCount >= Self.snapshotMinManifestCount {
+                let before = Self.changeTime(of: descriptor)
+                let names = Self.scanLowercasedCandidateNames(descriptor: descriptor, manifestCount: manifestCount)
+                let after = Self.changeTime(of: descriptor)
+                // Only trust the snapshot when the directory did not change while it was being read.
+                if let names, let before, let after, before.tv_sec == after.tv_sec, before.tv_nsec == after.tv_nsec {
+                    self.candidateLowerNames = names
+                    self.snapshotChangeTime = before
+                } else {
+                    self.candidateLowerNames = nil
+                    self.snapshotChangeTime = nil
+                }
+            } else {
+                self.candidateLowerNames = nil
+                self.snapshotChangeTime = nil
+            }
+        }
+
+        private static func changeTime(of descriptor: Int32) -> timespec? {
+            var info = Darwin.stat()
+            guard fstat(descriptor, &info) == 0 else {
+                return nil
+            }
+            return info.st_mtimespec
+        }
+
+        private func descriptorIsLiveDirectory() -> Bool {
+            var open = Darwin.stat()
+            var live = Darwin.stat()
+            guard fstat(dirFD, &open) == 0, fstatat(AT_FDCWD, cacheFolderPath, &live, 0) == 0 else {
+                return false
+            }
+            return open.st_dev == live.st_dev && open.st_ino == live.st_ino
+        }
+
+        private func snapshotIsCurrent() -> Bool {
+            guard let snapshotChangeTime, let now = Self.changeTime(of: dirFD) else {
+                return false
+            }
+            return now.tv_sec == snapshotChangeTime.tv_sec && now.tv_nsec == snapshotChangeTime.tv_nsec
+        }
+
+        private static func scanLowercasedCandidateNames(descriptor: Int32, manifestCount: Int) -> Set<String>? {
+            let dupFD = Darwin.dup(descriptor)
+            guard dupFD >= 0, let dir = fdopendir(dupFD) else {
+                if dupFD >= 0 {
+                    Darwin.close(dupFD)
+                }
+                return nil
+            }
+            defer { closedir(dir) }
+
+            let maxSnapshotEntries = max(manifestCount * 4, 2048)
+            var discovered = Set<String>()
+            discovered.reserveCapacity(min(manifestCount, 4096))
+            var seen = 0
+
+            while true {
+                // `readdir` returns nil for both EOF and errors. A partial scan must not become authoritative.
+                errno = 0
+                guard let entry = readdir(dir) else {
+                    if errno != 0 {
+                        return nil
+                    }
+                    break
+                }
+                let dType = Int32(entry.pointee.d_type)
+                guard dType == DT_REG || dType == DT_UNKNOWN else {
+                    continue
+                }
+                let length = Int(entry.pointee.d_namlen)
+                // Reusable cache entries are `{64-hex-sha256}_{filename}` (at least 65 bytes).
+                guard length >= 65 else {
+                    continue
+                }
+                seen += 1
+                if seen > maxSnapshotEntries {
+                    // Cache directory is much larger than this manifest; fall back to direct fstatat.
+                    return nil
+                }
+                // `nil`: not a `{hash}_` candidate; `.some(nil)`: candidate whose name is not plain ASCII.
+                let candidate: String?? = withUnsafeBytes(of: &entry.pointee.d_name) { raw in
+                    guard length <= raw.count, raw[64] == 0x5F else {
+                        return nil
+                    }
+                    let bytes = raw.prefix(length)
+                    guard bytes.allSatisfy({ $0 < 0x80 }) else {
+                        return .some(nil)
+                    }
+                    return .some(String(bytes: bytes, encoding: .utf8))
+                }
+                guard let candidate else {
+                    continue
+                }
+                let name = candidate
+                // An ASCII key can match a non-ASCII entry under APFS case/normalization folding (e.g. `ss` vs `ß`),
+                // which lowercasing cannot model; such directories get no snapshot and lookups probe the filesystem.
+                guard let name, name.utf8.allSatisfy({ $0 < 0x80 }) else {
+                    return nil
+                }
+                discovered.insert(name.lowercased())
+            }
+            return discovered
+        }
+
+        deinit {
+            if dirFD >= 0 {
+                Darwin.close(dirFD)
+            }
+        }
+
+        func containsReusable(expectedHash: String, fileName: Substring) -> Bool {
+            guard CapgoUpdater.isSafeCacheHash(expectedHash), expectedHash.count == 64 else {
+                return false
+            }
+            let key = "\(expectedHash)_\(fileName)"
+            if directoryMissing {
+                // The cache folder may have been created after this snapshot (e.g. by a concurrent download).
+                return CapgoUpdater.isReusableCacheFilePath(cacheFolderPath + key, expectedHash: expectedHash)
+            }
+            // The open descriptor must still be the live cache directory; a replaced cache is probed by path.
+            guard dirFD >= 0, descriptorIsLiveDirectory() else {
+                return CapgoUpdater.isReusableCacheFilePath(cacheFolderPath + key, expectedHash: expectedHash)
+            }
+            // Lowercase filtering only matches APFS case-insensitive lookup for ASCII names; for others the
+            // filesystem probe stays authoritative.
+            if let candidateLowerNames, key.utf8.allSatisfy({ $0 < 0x80 }),
+               !candidateLowerNames.contains(key.lowercased()), snapshotIsCurrent() {
+                return false
+            }
+            var info = Darwin.stat()
+            guard fstatat(dirFD, key, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  (info.st_mode & S_IFMT) == S_IFREG else {
+                return false
+            }
+            if info.st_size > 0 {
+                return true
+            }
+            return info.st_size == 0 && expectedHash.lowercased() == CapgoUpdater.emptySha256
+        }
+    }
+
     /// Regular file at the manifest path inside the installed bundle, or nil. Links out of the bundle are rejected.
     static func resolveCurrentBundleFile(bundleRoot: URL?, fileName: String) -> URL? {
-        guard let bundleRoot, let file = try? resolveManifestTargetPath(baseDirectory: bundleRoot, fileName: fileName) else {
+        guard let bundleRoot, let resolver = CurrentBundleFileResolver(bundleRoot: bundleRoot) else {
             return nil
         }
-        var info = Darwin.stat()
-        guard Darwin.lstat(file.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              let realRoot = Darwin.realpath(bundleRoot.path, nil) else {
-            return nil
-        }
-        defer { free(realRoot) }
-        guard let realFile = Darwin.realpath(file.path, nil) else {
-            return nil
-        }
-        defer { free(realFile) }
-        return String(cString: realFile).hasPrefix(String(cString: realRoot) + "/") ? file : nil
+        return resolver.resolve(fileName: fileName)
     }
 
     private final class ReusableHashBuffer {
@@ -3910,45 +4317,46 @@ import UIKit
     }
 
     private func isManifestEntryAvailableLocally(
-        entry: ManifestEntry, fileHash: String?, currentBundle: URL?, onBuiltinMatch: ((URL) -> Void)? = nil
+        entry: ManifestEntry,
+        fileHash: String?,
+        standardizedBuiltinBasePath: String,
+        cacheSnapshot: ManifestCacheSnapshot,
+        currentBundleResolver: CurrentBundleFileResolver?,
+        onBuiltinMatch: ((URL) -> Void)? = nil
     ) -> Bool {
         guard let fileName = entry.file_name,
               let fileHash, !fileHash.isEmpty else {
             return false
         }
 
-        let builtinFolder = self.builtinFolderURL()
         // The .br suffix describes transport; builtin assets are uncompressed.
-        guard let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: fileName) else {
+        guard let normalizedRelative = try? Self.normalizeManifestRelativePath(fileName) else {
             return false
         }
-        let fileNameWithoutPath = (fileName as NSString).lastPathComponent
+        let fileNameWithoutPath = Self.lastPathComponent(of: fileName)
         let isBrotli = fileName.hasSuffix(".br")
-        let cacheBaseName = isBrotli ? String(fileNameWithoutPath.dropLast(3)) : fileNameWithoutPath
+        let cacheBaseName = isBrotli ? fileNameWithoutPath.dropLast(3) : fileNameWithoutPath
         if Self.isSafeCacheHash(fileHash) {
-            let cacheFilePath = cacheFolder.appendingPathComponent("\(fileHash)_\(cacheBaseName)")
             // Cache files are named `{hash}_{filename}` and were checksum-verified
             // when written. Re-hashing every hit re-reads the whole bundle and
             // OOMs/janks low-RAM devices during getMissing / delta apply.
-            if isReusableCacheFile(cacheFilePath, expectedHash: fileHash) {
+            if cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: cacheBaseName) {
                 return true
             }
 
-            if isBrotli {
-                let legacyCacheFilePath = cacheFolder.appendingPathComponent("\(fileHash)_\(fileNameWithoutPath)")
-                if isReusableCacheFile(legacyCacheFilePath, expectedHash: fileHash) {
-                    return true
-                }
+            if isBrotli, cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: fileNameWithoutPath) {
+                return true
             }
         }
 
+        let builtinFilePath = URL(fileURLWithPath: standardizedBuiltinBasePath + normalizedRelative, isDirectory: false)
         if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
             onBuiltinMatch?(builtinFilePath)
             return true
         }
 
         // Same last local source as the download itself, so the reported size matches what is transferred.
-        guard let bundleFile = Self.resolveCurrentBundleFile(bundleRoot: currentBundle, fileName: fileName) else {
+        guard let bundleFile = currentBundleResolver?.resolveNormalized(relativePath: normalizedRelative) else {
             return false
         }
         return verifyChecksum(file: bundleFile, expectedHash: fileHash)
@@ -3957,15 +4365,22 @@ import UIKit
     /// SHA-256 hash-named cache files were verified when written. Existence is
     /// enough for non-empty files; empty files are reused only for the empty SHA-256.
     /// CRC32 (8 hex) is too collision-prone to trust without a re-read.
-    private func isReusableCacheFile(_ url: URL, expectedHash: String) -> Bool {
-        guard Self.isSafeCacheHash(expectedHash), expectedHash.count == 64 else {
+    static func isReusableCacheFilePath(_ path: String, expectedHash: String) -> Bool {
+        guard isSafeCacheHash(expectedHash), expectedHash.count == 64 else {
             return false
         }
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
-        if size > 0 {
+        var info = Darwin.stat()
+        guard Darwin.lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        if info.st_size > 0 {
             return true
         }
-        return size == 0 && expectedHash.lowercased() == Self.emptySha256
+        return info.st_size == 0 && expectedHash.lowercased() == Self.emptySha256
+    }
+
+    private func isReusableCacheFile(_ url: URL, expectedHash: String) -> Bool {
+        return Self.isReusableCacheFilePath(url.path, expectedHash: expectedHash)
     }
 
     static func isSafeCacheHash(_ hash: String) -> Bool {
@@ -3981,12 +4396,20 @@ import UIKit
     }
 
     public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
-        let currentBundle = currentBundleRoot()
         let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
+        let standardizedBuiltinBasePath = Self.standardizedBasePath(self.builtinFolderURL())
+        let cacheSnapshot = ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifest.count)
+        let currentBundleResolver = currentBundleRoot().flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
         var missing: [ManifestEntry] = []
         for index in 0..<manifest.count {
             let entry = manifest[index]
-            if !isManifestEntryAvailableLocally(entry: entry, fileHash: resolvedHashes[index], currentBundle: currentBundle) {
+            if !isManifestEntryAvailableLocally(
+                entry: entry,
+                fileHash: resolvedHashes[index],
+                standardizedBuiltinBasePath: standardizedBuiltinBasePath,
+                cacheSnapshot: cacheSnapshot,
+                currentBundleResolver: currentBundleResolver
+            ) {
                 missing.append(entry)
             }
         }
@@ -4322,7 +4745,7 @@ import UIKit
                 }
 
                 let finalFileHash = fileHash
-                let fileNameWithoutPath = (fileName as NSString).lastPathComponent
+                let fileNameWithoutPath = String(Self.lastPathComponent(of: fileName))
                 let isBrotli = fileName.hasSuffix(".br")
                 let cacheBaseName = isBrotli ? String(fileNameWithoutPath.dropLast(3)) : fileNameWithoutPath
                 let cacheFilePath: URL? = Self.isSafeCacheHash(finalFileHash)
@@ -8250,8 +8673,13 @@ import UIKit
         if (bundlePath).isEmpty {
             return BundleInfo.ID_BUILTIN
         }
-        let bundleID: String = bundlePath.components(separatedBy: "/").last ?? bundlePath
-        return bundleID
+        // Split on the last UTF-8 `/` so an id that starts with a combining mark stays one component.
+        // A trailing slash still yields the empty last component, matching `components(separatedBy:)`.
+        let utf8 = bundlePath.utf8
+        if let lastSlash = utf8.lastIndex(of: 0x2F) {
+            return String(bundlePath[utf8.index(after: lastSlash)...])
+        }
+        return bundlePath
     }
 
     public func isUsingBuiltin() -> Bool {
@@ -8463,4 +8891,9 @@ import UIKit
         self.notifyListeners("setNext", ["bundle": newBundle.toJSON()])
         return true
     }
+}
+
+private enum CurrentBundleParentVerdict {
+    case rejected
+    case allowed(descriptor: Int32, device: dev_t, inode: ino_t)
 }
