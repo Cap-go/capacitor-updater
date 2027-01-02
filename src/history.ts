@@ -373,19 +373,7 @@ if (isBrowser) {
       return [];
     };
 
-    // null means the read failed. Only a successful read can establish an empty stack.
-    const readStored = (): StoredHistory | null => {
-      let raw: string | null;
-      try {
-        raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
-      } catch {
-        invalidateStoredCache();
-        return null;
-      }
-      if (cachedStored !== null && raw === cachedRaw) {
-        return cachedStored;
-      }
-      invalidateStoredCache();
+    const parseStored = (raw: string | null): StoredHistory => {
       let next: StoredHistory = { stack: [], index: -1 };
       committedThrough = -1;
       if (raw) {
@@ -402,33 +390,54 @@ if (isBrowser) {
           // Malformed JSON falls back to empty stack.
         }
       }
+      return next;
+    };
+
+    const readInheritedRepairs = (): CursorRepair[] => {
+      let prior: CursorRepair[] = [];
+      const slots = repairSlots();
+      for (const slot of slots) {
+        if (slot <= committedThrough || slot === repairSlot) continue;
+        const batch = window.sessionStorage.getItem(repairKey(slot));
+        prior = prior.concat(parseRepairs(batch)).slice(-MAX_STACK_ENTRIES);
+      }
+      repairSlot ??= Math.max(committedThrough, slots[slots.length - 1] ?? -1) + 1;
+      return prior;
+    };
+
+    const applyRepair = (stored: StoredHistory, { url, index, replace }: CursorRepair): StoredHistory => {
+      if (replace !== undefined) {
+        return applyNavigationToStack(stored, url, replace);
+      }
+      return index !== null && stored.stack[index] === url
+        ? { stack: stored.stack, index }
+        : applyPopstateToStack(stored, url);
+    };
+
+    // null means the read failed. Only a successful read can establish an empty stack.
+    const readStored = (): StoredHistory | null => {
+      let raw: string | null;
+      try {
+        raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
+      } catch {
+        invalidateStoredCache();
+        return null;
+      }
+      if (cachedStored !== null && raw === cachedRaw) {
+        return cachedStored;
+      }
+      invalidateStoredCache();
+      let next = parseStored(raw);
       if (!inheritedRepairs) {
         try {
-          let prior: CursorRepair[] = [];
-          const slots = repairSlots();
-          for (const slot of slots) {
-            if (slot <= committedThrough || slot === repairSlot) continue;
-            const batch = window.sessionStorage.getItem(repairKey(slot));
-            prior = prior.concat(parseRepairs(batch)).slice(-MAX_STACK_ENTRIES);
-          }
-          repairSlot ??= Math.max(committedThrough, slots[slots.length - 1] ?? -1) + 1;
-          inheritedRepairs = prior;
-          replayRepairs ||= prior.length > 0;
+          inheritedRepairs = readInheritedRepairs();
+          replayRepairs ||= inheritedRepairs.length > 0;
         } catch {
           return null;
         }
       }
       if (replayRepairs) {
-        for (const { url, index, replace } of [...inheritedRepairs, ...cursorRepairs]) {
-          if (replace !== undefined) {
-            next = applyNavigationToStack(next, url, replace);
-          } else {
-            next =
-              index !== null && next.stack[index] === url
-                ? { stack: next.stack, index }
-                : applyPopstateToStack(next, url);
-          }
-        }
+        next = [...inheritedRepairs, ...cursorRepairs].reduce(applyRepair, next);
       }
       cachedRaw = raw;
       cachedStored = next;
@@ -458,14 +467,20 @@ if (isBrowser) {
       return JSON.stringify({ stack, index });
     };
 
-    const clearRepairs = () => {
+    const clearRepairs = (slots: number[]) => {
       inheritedRepairs = [];
       cursorRepairs = [];
       replayRepairs = false;
       repairSlot = committedThrough + 1;
-      for (const slot of repairSlots()) {
+      for (const slot of slots) {
         try {
-          window.sessionStorage.removeItem(repairKey(slot));
+          // Keep the boundary discoverable until the plain stack write succeeds.
+          // An empty batch cannot replay if its final removal is rejected.
+          if (slot === committedThrough) {
+            window.sessionStorage.setItem(repairKey(slot), '[]');
+          } else {
+            window.sessionStorage.removeItem(repairKey(slot));
+          }
         } catch {
           // Leave the highest slot present so an unreadable startup allocates
           // beyond the committed boundary even if some lower slots were removed.
@@ -479,20 +494,20 @@ if (isBrowser) {
       try {
         // Commit the batch boundary atomically with the stack. A read-only batch
         // left behind by cleanup must never be applied to this stack a second time.
-        let through = committedThrough;
-        if (repairSlot !== undefined && (cursorRepairs.length || inheritedRepairs?.length)) {
-          through = cursorRepairs.length ? repairSlot : repairSlot - 1;
-        }
+        const needsCleanup = committedThrough >= 0 || cursorRepairs.length || inheritedRepairs?.length;
+        const slots = needsCleanup ? repairSlots() : [];
+        const through = slots[slots.length - 1] ?? -1;
         const committed = through >= 0 ? `${payload.slice(0, -1)},"committedThrough":${through}}` : payload;
         window.sessionStorage.setItem(HISTORY_STORAGE_KEY, committed);
         committedThrough = through;
         cachedStored = { stack, index };
         cachedRaw = committed;
-        if (through >= 0 && clearRepairs()) {
+        if (needsCleanup && clearRepairs(slots) && through >= 0) {
           window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
           committedThrough = -1;
           repairSlot = 0;
           cachedRaw = payload;
+          window.sessionStorage.removeItem(repairKey(through));
         }
       } catch {
         // Storage might be unavailable; fail silently and drop cache so future reads stay accurate.
@@ -518,7 +533,7 @@ if (isBrowser) {
       try {
         window.sessionStorage.removeItem(HISTORY_STORAGE_KEY);
         committedThrough = -1;
-        clearRepairs();
+        clearRepairs(repairSlots());
       } catch {
         // ignore
       }
