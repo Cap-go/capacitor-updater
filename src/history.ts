@@ -1028,13 +1028,19 @@ if (isBrowser) {
     };
 
     // The first readable navigation must see all accepted operations before preflight
-    // moves the cursor or a write clears them. Rewinds have their own stateful buffer.
+    // moves the cursor or a write clears them. Once restoration ends, the URL log
+    // includes both rewind operations and any subsequent navigations. Replaying
+    // the stateful rewind buffer as well would apply its operations twice.
     const readForNavigation = () => {
-      if (!replayRepairs && cursorRepairs.length && unreadableRewindNavigations.length === 0) {
+      if (!replayRepairs && cursorRepairs.length) {
         replayRepairs = true;
         invalidateStoredCache();
       }
-      return readStored();
+      const stored = readStored();
+      if (stored && unreadableRewindNavigations.length > 0) {
+        unreadableRewindNavigations = [];
+      }
+      return stored;
     };
 
     const record = (replace: boolean) => {
@@ -1081,14 +1087,10 @@ if (isBrowser) {
         }
         return;
       }
-      let stored = readForNavigation();
+      const stored = readForNavigation();
       if (!stored) {
         markCursorStale(normalized, replace);
         return;
-      }
-      if (unreadableRewindNavigations.length > 0) {
-        stored = drainUnreadableNavigations(stored);
-        writeStored(stored.stack, stored.index);
       }
       if (replace && stored.stack.length > 0 && stored.stack.length <= MAX_STACK_ENTRIES) {
         const idx = stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
@@ -1600,7 +1602,7 @@ if (isBrowser) {
       }
       if (hasRestored) {
         // After an unreadable rewind, preUrl is the rewind destination, not a user
-        // traversal. Let record() drain the buffer against the original cursor first.
+        // traversal. Let record() apply all repairs against the original cursor first.
         if (unreadableRewindNavigations.length > 0) {
           return false;
         }
@@ -1746,11 +1748,6 @@ if (isBrowser) {
       const stored = readForNavigation();
       if (!stored) {
         markCursorStale(normalized, undefined, previous);
-        return;
-      }
-      if (unreadableRewindNavigations.length > 0) {
-        const updated = applyPopstateToStack(drainUnreadableNavigations(stored), normalized);
-        writeStored(updated.stack, updated.index);
         return;
       }
       if (stored.stack.length <= MAX_STACK_ENTRIES) {

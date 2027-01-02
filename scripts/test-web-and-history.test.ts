@@ -788,34 +788,41 @@ describe('src/history.ts', () => {
     },
   );
 
-  it('keeps a buffered replace when a listener pushes at the rewind destination', async () => {
-    const env = installMockBrowser({
-      initialPath: '/b',
-      readyState: 'complete',
-      stored: { stack: ['/a', '/b'], index: 1 },
-      asyncGo: true,
-    });
-    const listener = captureKeepUrlPathListener(env);
-    window.addEventListener('popstate', () => {
-      if (env.browserStack[env.browserIndex] === '/b') {
-        env.history.pushState({}, '', '/e');
+  it.each([true, false])(
+    'keeps a buffered replace when a listener pushes at the rewind destination (readable: %s)',
+    async (readable) => {
+      const env = installMockBrowser({
+        initialPath: '/b',
+        readyState: 'complete',
+        stored: { stack: ['/a', '/b'], index: 1 },
+        asyncGo: true,
+      });
+      const listener = captureKeepUrlPathListener(env);
+      window.addEventListener('popstate', () => {
+        if (env.browserStack[env.browserIndex] === '/b') {
+          env.history.pushState({}, '', '/e');
+        }
+      });
+      await loadHistoryFresh();
+      env.history.pushState({}, '', '/c');
+      listener.getCallback()!({ enabled: true });
+      const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+      env.sessionStorage.getItem = () => {
+        if (readable) env.sessionStorage.getItem = get;
+        throw new Error('SecurityError');
+      };
+      env.history.replaceState({}, '', '/d');
+      await env.flushPendingGoPopstates();
+      if (!readable) {
+        env.sessionStorage.getItem = get;
+        env.history.pushState({}, '', '/f');
       }
-    });
-    await loadHistoryFresh();
-    env.history.pushState({}, '', '/c');
-    listener.getCallback()!({ enabled: true });
-    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
-    env.sessionStorage.getItem = () => {
-      env.sessionStorage.getItem = get;
-      throw new Error('SecurityError');
-    };
-    env.history.replaceState({}, '', '/d');
-    await env.flushPendingGoPopstates();
-    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
-      stack: ['/a', '/b', '/d', '/e'],
-      index: 3,
-    });
-  });
+      expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+        stack: readable ? ['/a', '/b', '/d', '/e'] : ['/a', '/b', '/d', '/e', '/f'],
+        index: readable ? 3 : 4,
+      });
+    },
+  );
 
   it('keeps the validated duplicate entry across a failed Back read and reload', async () => {
     const stack = ['/a', '/dup', '/middle', '/dup', '/end'];
