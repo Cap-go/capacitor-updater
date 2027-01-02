@@ -7690,6 +7690,11 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
 }
 
 private final class ConcurrentDownloadCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
+    override init() {
+        super.init()
+        useQuietTestLogger()
+    }
+
     var onSendReadyToJs: ((String) -> Void)?
     var onUpdateAvailable: (([String: Any]) -> Void)?
     private let eventsLock = NSLock()
