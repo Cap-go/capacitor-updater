@@ -738,6 +738,25 @@ describe('src/history.ts', () => {
     });
   }
 
+  it('keeps a valid restore when a rejected startup navigation hit a failed read', async () => {
+    const stored = { stack: ['/a', '/b'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/b', readyState: 'loading', keepFlag: true, stored });
+    await loadHistoryFresh();
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    expect(() => env.history.pushState(() => undefined, '', '/c')).toThrow('DataCloneError');
+    env.sessionStorage.getItem = get;
+
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+    expect(env.browserStack).toEqual(['/a', '/b']);
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
+  });
+
   it('seeds stored history when sessionStorage is empty', async () => {
     const env = installMockBrowser({
       initialPath: '/start?tab=1#hero',

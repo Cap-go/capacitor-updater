@@ -872,6 +872,10 @@ if (isBrowser) {
     // A startup navigation that could not be recorded makes the saved cursor stale. Keep the
     // saved data untouched, but never replay it over the live route once storage recovers.
     const abandonPendingRestore = () => {
+      if (isRewinding || lateRewindActive) {
+        // A queued traversal is still running; its completion path owns the restore state.
+        return;
+      }
       clearPhysicalTracking();
       clearStartupMetadata();
       hasRestored = true;
@@ -1473,9 +1477,7 @@ if (isBrowser) {
       }
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
       if (!targetHistory) {
-        if (!hasRestored) {
-          abandonPendingRestore();
-        }
+        // Speculative preflight: the native navigation may still be rejected, so let record() decide.
         return false;
       }
       const currentTracked = targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
