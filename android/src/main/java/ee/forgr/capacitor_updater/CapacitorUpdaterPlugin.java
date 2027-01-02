@@ -7375,14 +7375,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private BundleInfo downloadPreviewPayloadBundle(final JSONObject payload) throws IOException, JSONException {
-        final String version = payload.optString("version", "").trim();
+        final String rawVersion = payload.optString("version", "");
+        final String version = rawVersion.trim();
         if (version.isEmpty()) {
             throw new IOException("Preview payload is missing a version");
         }
 
         final JSONArray manifest = payload.optJSONArray("manifest");
         ManifestChecksum.verify(
-            version,
+            rawVersion,
             manifest,
             payload.opt("manifestChecksum"),
             implementation.publicKey,

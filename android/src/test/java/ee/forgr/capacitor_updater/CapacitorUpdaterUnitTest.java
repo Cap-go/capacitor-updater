@@ -15131,7 +15131,7 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
-    public void getLatestManifestChecksumRoundTripsExactVersionToManualDownload() throws Exception {
+    public void getLatestManifestChecksumRoundTripsExactVersionToManualAndPreviewDownloads() throws Exception {
         DownloadService.setHttpsOnly(false);
         try (
             MockWebServer server = new MockWebServer();
@@ -15178,6 +15178,16 @@ public class CapacitorUpdaterUnitTest {
             );
             plugin.download(call);
             verify(call).resolve(any(JSObject.class));
+
+            data.put("url", url);
+            final BundleInfo preview = new BundleInfo("preview", "1.0.0", BundleStatus.PENDING, new Date(), "");
+            when(transfer.downloadManifest(url, "1.0.0", "", "", manifest, true)).thenReturn(preview);
+            final Method downloadPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "downloadPreviewPayloadBundle",
+                org.json.JSONObject.class
+            );
+            downloadPreview.setAccessible(true);
+            assertEquals(preview, downloadPreview.invoke(plugin, data));
         }
     }
 
