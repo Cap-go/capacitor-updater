@@ -511,13 +511,16 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
               -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
               -only-testing:CapacitorUpdaterPluginTests/ZipAndManifestPreflightFastPathTests
+          # UpdateLifecycleTests alone took 93s of a 154s run under load.
           - shard: rest-d
+            parallel_testing: '0'
+            select: -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
+          - shard: rest-e
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/SessionKeyRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/SetSuccessFastPathTests
               -only-testing:CapacitorUpdaterPluginTests/StatsRetryBackoffTests
-              -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
               -only-testing:CapacitorUpdaterPluginTests/ZipArchiveReaderTests
               -only-testing:CapacitorUpdaterPluginTests/ZipBundleExtractionTests
               -only-testing:CapacitorUpdaterPluginTests/ZipResumeTests

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Ensures every iOS XCTestCase class in CapacitorUpdaterPluginTests is listed in
- * a CI shard (-only-testing) in .github/workflows/test.yml, except excluded benches.
+ * exactly one CI shard (-only-testing) in .github/workflows/test.yml, except excluded benches.
  */
 
 import fs from "node:fs";
@@ -96,9 +96,13 @@ export function checkIosTestShards({
       return trimmed.length > 0 && !trimmed.startsWith("#");
     })
     .join("\n");
-  const listed = new Set(
-    [...activeTestIosLines.matchAll(/-only-testing:CapacitorUpdaterPluginTests\/(\w+)/g)].map((m) => m[1])
-  );
+  const listed = new Set();
+  for (const [, name] of activeTestIosLines.matchAll(/-only-testing:CapacitorUpdaterPluginTests\/(\w+)/g)) {
+    if (listed.has(name) || name === "CapacitorUpdaterTests") {
+      throw new Error(`Duplicate iOS test class in CI shards: ${name}`);
+    }
+    listed.add(name);
+  }
   const coreShards = [
     ...activeTestIosLines.matchAll(
       /select_cmd:\s*scripts\/ci\/ios-capacitor-updater-core-shard-args\.sh (\S+)/g
