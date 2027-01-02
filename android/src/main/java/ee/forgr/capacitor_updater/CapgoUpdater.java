@@ -991,6 +991,9 @@ public class CapgoUpdater {
      * clears it.
      */
     static final String FAILED_ACTIVATION_KEY = "capgo_failed_activation";
+    /** Bumped on every recorded failure so an in-flight up_to_date check cannot erase a newer one. */
+    static final String FAILED_ACTIVATION_GENERATION_KEY = "capgo_failed_activation_generation";
+    private static final Object FAILED_ACTIVATION_LOCK = new Object();
 
     void markFailedActivation(final BundleInfo bundle) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
@@ -1002,8 +1005,25 @@ public class CapgoUpdater {
             return;
         }
         final String checksum = bundle.getChecksum() == null ? "" : bundle.getChecksum();
-        prefsEditor.putString(FAILED_ACTIVATION_KEY, version + "\n" + checksum);
-        this.commitPrefs(prefsEditor);
+        synchronized (FAILED_ACTIVATION_LOCK) {
+            prefsEditor.putString(FAILED_ACTIVATION_KEY, version + "\n" + checksum);
+            prefsEditor.putLong(FAILED_ACTIVATION_GENERATION_KEY, this.failedActivationGeneration() + 1);
+            this.commitPrefs(prefsEditor);
+        }
+    }
+
+    long failedActivationGeneration() {
+        return this.prefs == null ? 0L : this.prefs.getLong(FAILED_ACTIVATION_GENERATION_KEY, 0L);
+    }
+
+    /**
+     * Snapshot taken before an update check; pass it to {@link #clearFailedActivationOnUpToDate}. It changes when a
+     * failure is recorded or the running bundle changes (e.g. a rollback) while the check is in flight.
+     */
+    String failedActivationSnapshot() {
+        synchronized (FAILED_ACTIVATION_LOCK) {
+            return this.failedActivationGeneration() + ":" + this.getCurrentBundle().getId();
+        }
     }
 
     /**
@@ -1025,6 +1045,26 @@ public class CapgoUpdater {
         }
         this.clearFailedActivation();
         return false;
+    }
+
+    static final String CHANNEL_PAUSED_ERROR = "channel_paused";
+
+    /**
+     * An up_to_date answer means the channel stopped offering the failed bundle, so a later re-promotion may
+     * download it again. A paused channel still targets it: unpausing must not retry the same broken bundle.
+     * A non-2xx status (429, 5xx, ...) is a failed check: the channel did not move. 0 means unknown.
+     */
+    void clearFailedActivationOnUpToDate(final String error, final String snapshotAtCheckStart, final int statusCode) {
+        if (CHANNEL_PAUSED_ERROR.equals(error) || statusCode >= 300) {
+            return;
+        }
+        synchronized (FAILED_ACTIVATION_LOCK) {
+            // A failure recorded, or a rollback done, while the check was in flight is newer than this answer: keep it.
+            if (!this.failedActivationSnapshot().equals(snapshotAtCheckStart)) {
+                return;
+            }
+            this.clearFailedActivation();
+        }
     }
 
     void clearFailedActivation() {
