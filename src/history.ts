@@ -871,6 +871,10 @@ if (isBrowser) {
 
     // A startup navigation that could not be recorded makes the saved cursor stale. Keep the
     // saved data untouched, but never replay it over the live route once storage recovers.
+    // Navigations accepted during a rewind while storage was unreadable. They are folded into the
+    // saved stack once restoreHistory() can read it, as a successful record() would have done.
+    let unreadableRewindNavigations: { url: string; replace: boolean; state: unknown }[] = [];
+
     const abandonPendingRestore = () => {
       if (isRewinding || lateRewindActive) {
         // A queued traversal is still running; its completion path owns the restore state.
@@ -907,6 +911,10 @@ if (isBrowser) {
         const acceptedState = cloneHistoryState(history.state);
         const stored = readStored();
         if (!stored) {
+          if (isRewinding || lateRewindActive) {
+            unreadableRewindNavigations.push({ url: normalized, replace, state: acceptedState });
+            return;
+          }
           abandonPendingRestore();
           return;
         }
@@ -1177,7 +1185,15 @@ if (isBrowser) {
       if (!featureActive || isRestoring || isRewinding || lateRewindActive || hasRestored) {
         return;
       }
-      const stored = readStored();
+      let stored = readStored();
+      const deferredNavigations = unreadableRewindNavigations;
+      unreadableRewindNavigations = [];
+      if (stored && deferredNavigations.length > 0) {
+        for (const nav of deferredNavigations) {
+          stored = applyNavigationWithMeta(stored, nav.url, nav.replace, nav.state).history;
+        }
+        writeStored(stored.stack, stored.index);
+      }
       if (!stored || stored.stack.length === 0) {
         clearPhysicalTracking();
         clearStartupMetadata();
