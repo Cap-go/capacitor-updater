@@ -6,6 +6,7 @@
 
 import Foundation
 import Darwin
+import CommonCrypto
 import Compression
 import UIKit
 
@@ -2078,10 +2079,10 @@ import UIKit
         manifest: [ManifestEntry], sessionKey: String, limit: TimeInterval = missingFilesCountLimit
     ) -> (missing: Int, bytes: Int64, copied: Set<String>) {
         let deadline = ProcessInfo.processInfo.systemUptime + limit
+        let checkContext = makeMissingFilesCheckContext(manifestCount: manifest.count)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.missingFilesHashBufferBytes, alignment: 64)
+        defer { buffer.deallocate() }
         let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
-        let standardizedBuiltinBasePath = Self.standardizedBasePath(self.builtinFolderURL())
-        let cacheSnapshot = ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifest.count)
-        let currentBundleResolver = currentBundleRoot().flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
         var missing = 0
         var copiedBytes: Int64 = 0
         var copied: Set<String> = []
@@ -2091,9 +2092,8 @@ import UIKit
                       isManifestEntryAvailableLocally(
                         entry: entry,
                         fileHash: resolvedHashes[index],
-                        standardizedBuiltinBasePath: standardizedBuiltinBasePath,
-                        cacheSnapshot: cacheSnapshot,
-                        currentBundleResolver: currentBundleResolver,
+                        context: checkContext,
+                        hashBuffer: buffer,
                         onBuiltinMatch: {
                             copiedBytes += Int64((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                             if let fileName = entry.file_name { copied.insert(fileName) }
@@ -3666,7 +3666,14 @@ import UIKit
         builtinFileMatches(builtinFilePath, expectedHash: expectedHash, hashes: nil)
     }
 
-    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]?) -> Bool {
+    /// `hashBuffer` (`missingFilesHashBufferBytes` long, caller-owned) switches the fallback hash to the
+    /// allocation-free POSIX path. Builtin assets live in the signed app bundle, so symlinks there are followed.
+    private func builtinFileMatches(
+        _ builtinFilePath: URL,
+        expectedHash: String,
+        hashes: [String: BuiltinHashEntry]?,
+        hashBuffer: UnsafeMutableRawPointer? = nil
+    ) -> Bool {
         let basePrefix = normalizedBuiltinBasePrefix()
         let filePath = Self.standardizedPathFast(builtinFilePath)
         if filePath.utf8.starts(with: basePrefix.utf8) {
@@ -3680,6 +3687,15 @@ import UIKit
             ) {
                 return verdict
             }
+        }
+        if let hashBuffer {
+            return Self.verifyRegularFileChecksum(
+                file: builtinFilePath,
+                expectedHash: expectedHash,
+                buffer: hashBuffer,
+                bufferSize: Self.missingFilesHashBufferBytes,
+                followSymlinks: true
+            )
         }
         return FileManager.default.fileExists(atPath: builtinFilePath.path) &&
             verifyChecksum(file: builtinFilePath, expectedHash: expectedHash)
@@ -4483,12 +4499,215 @@ import UIKit
         return installed
     }
 
+    static let missingFilesParallelThreshold = 64
+    private static let missingFilesMaxWorkers = 4
+    private static let missingFilesHashBufferBytes = 64 * 1024
+
+    static func missingFilesWorkerCount() -> Int {
+        return max(1, min(missingFilesMaxWorkers, ProcessInfo.processInfo.activeProcessorCount))
+    }
+
+    @inline(__always)
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x61...0x66: return byte - 0x61 + 10
+        case 0x41...0x46: return byte - 0x41 + 10
+        default: return nil
+        }
+    }
+
+    private static func digestMatchesExpectedHex(_ digest: [UInt8], expectedHash: String) -> Bool {
+        let utf8 = expectedHash.utf8
+        guard utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        var iterator = utf8.makeIterator()
+        for byte in digest {
+            guard let hiChar = iterator.next(),
+                  let loChar = iterator.next(),
+                  let highNibble = hexNibble(hiChar),
+                  let lowNibble = hexNibble(loChar),
+                  ((highNibble << 4) | lowNibble) == byte else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Streams a regular file into a caller-owned scratch buffer using POSIX `O_NOFOLLOW` + `fstat`
+    /// and CommonCrypto SHA-256, avoiding per-file `FileHandle`/`Data` churn while deterministically
+    /// closing the file descriptor.
+    /// Pass `followSymlinks: true` only for trusted read-only sources such as the signed app bundle,
+    /// where builtin symlinks are valid reuse sources.
+    static func verifyRegularFileChecksum(
+        file: URL,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int,
+        followSymlinks: Bool = false
+    ) -> Bool {
+        guard expectedHash.utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followSymlinks ? 0 : O_NOFOLLOW)
+        let fileDescriptor = Darwin.open(file.path, flags)
+        return verifyOpenRegularFileChecksum(
+            fileDescriptor: fileDescriptor,
+            expectedHash: expectedHash,
+            buffer: buffer,
+            bufferSize: bufferSize
+        )
+    }
+
+    /// Opens a normalized relative path anchored at `directoryFd` with `O_NOFOLLOW_ANY` so any file
+    /// or intermediate directory symlink inside the bundle is rejected atomically while hard-linked
+    /// regular files (such as delta-cache links) remain valid under concurrent lookups.
+    static func verifyRegularFileChecksum(
+        relativePath: String,
+        inDirectoryFd directoryFd: Int32,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int
+    ) -> Bool {
+        guard directoryFd >= 0, expectedHash.utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        let fileDescriptor = Darwin.openat(
+            directoryFd,
+            relativePath,
+            O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC
+        )
+        return verifyOpenRegularFileChecksum(
+            fileDescriptor: fileDescriptor,
+            expectedHash: expectedHash,
+            buffer: buffer,
+            bufferSize: bufferSize
+        )
+    }
+
+    private static func verifyOpenRegularFileChecksum(
+        fileDescriptor: Int32,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int
+    ) -> Bool {
+        guard fileDescriptor >= 0 else {
+            return false
+        }
+        defer { _ = Darwin.close(fileDescriptor) }
+
+        var info = Darwin.stat()
+        guard Darwin.fstat(fileDescriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+
+        var ctx = CC_SHA256_CTX()
+        CC_SHA256_Init(&ctx)
+        while true {
+            let bytesRead = Darwin.read(fileDescriptor, buffer, bufferSize)
+            if bytesRead > 0 {
+                CC_SHA256_Update(&ctx, buffer, CC_LONG(bytesRead))
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256_Final(&digest, &ctx)
+        return digestMatchesExpectedHex(digest, expectedHash: expectedHash)
+    }
+
+    /// Lexically normalized manifest path (`.br` stripped) or nil; same rules as `normalizeManifestRelativePath`.
+    static func normalizedRelativeManifestPath(_ fileName: String) -> String? {
+        try? normalizeManifestRelativePath(fileName)
+    }
+
+    private static func openDirectoryDescriptor(_ url: URL?) -> Int32 {
+        guard let url else {
+            return -1
+        }
+        return Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    }
+
+    /// Read-only lookup state shared by the missing-files workers. `ManifestCacheSnapshot` is immutable after
+    /// init, `CurrentBundleFileResolver` locks its parent cache and the builtin hash table is a value copy, so one
+    /// context can be read from every worker concurrently. Hash buffers are per worker, never shared.
+    private final class MissingFilesCheckContext {
+        let standardizedBuiltinBasePath: String
+        let builtinHashes: [String: BuiltinHashEntry]
+        let cacheSnapshot: ManifestCacheSnapshot
+        let currentBundleResolver: CurrentBundleFileResolver?
+        /// Installed bundle root, opened once so each hash is an `openat(..., O_NOFOLLOW_ANY)` below it.
+        let currentBundleDirFd: Int32
+
+        init(
+            standardizedBuiltinBasePath: String,
+            builtinHashes: [String: BuiltinHashEntry],
+            cacheSnapshot: ManifestCacheSnapshot,
+            currentBundleResolver: CurrentBundleFileResolver?,
+            currentBundleDirFd: Int32
+        ) {
+            self.standardizedBuiltinBasePath = standardizedBuiltinBasePath
+            self.builtinHashes = builtinHashes
+            self.cacheSnapshot = cacheSnapshot
+            self.currentBundleResolver = currentBundleResolver
+            self.currentBundleDirFd = currentBundleDirFd
+        }
+
+        deinit {
+            if currentBundleDirFd >= 0 {
+                _ = Darwin.close(currentBundleDirFd)
+            }
+        }
+    }
+
+    private final class MissingFilesBatchCursor {
+        private let lock = NSLock()
+        private var nextIndex = 0
+        private let count: Int
+        private let batchSize: Int
+
+        init(count: Int, batchSize: Int) {
+            self.count = count
+            self.batchSize = max(1, batchSize)
+        }
+
+        deinit {}
+
+        func claimBatch() -> Range<Int>? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard nextIndex < count else {
+                return nil
+            }
+            let start = nextIndex
+            let end = min(start + batchSize, count)
+            nextIndex = end
+            return start..<end
+        }
+    }
+
+    private func makeMissingFilesCheckContext(manifestCount: Int) -> MissingFilesCheckContext {
+        let currentBundle = currentBundleRoot()
+        let resolver = currentBundle.flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
+        return MissingFilesCheckContext(
+            standardizedBuiltinBasePath: Self.standardizedBasePath(self.builtinFolderURL()),
+            builtinHashes: self.builtinHashes(),
+            cacheSnapshot: ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifestCount),
+            currentBundleResolver: resolver,
+            currentBundleDirFd: resolver == nil ? -1 : Self.openDirectoryDescriptor(currentBundle)
+        )
+    }
+
     private func isManifestEntryAvailableLocally(
         entry: ManifestEntry,
         fileHash: String?,
-        standardizedBuiltinBasePath: String,
-        cacheSnapshot: ManifestCacheSnapshot,
-        currentBundleResolver: CurrentBundleFileResolver?,
+        context: MissingFilesCheckContext,
+        hashBuffer: UnsafeMutableRawPointer,
         onBuiltinMatch: ((URL) -> Void)? = nil
     ) -> Bool {
         guard let fileName = entry.file_name,
@@ -4507,26 +4726,42 @@ import UIKit
             // Cache files are named `{hash}_{filename}` and were checksum-verified
             // when written. Re-hashing every hit re-reads the whole bundle and
             // OOMs/janks low-RAM devices during getMissing / delta apply.
-            if cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: cacheBaseName) {
+            if context.cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: cacheBaseName) {
                 return true
             }
 
-            if isBrotli, cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: fileNameWithoutPath) {
+            if isBrotli, context.cacheSnapshot.containsReusable(expectedHash: fileHash, fileName: fileNameWithoutPath) {
                 return true
             }
         }
 
-        let builtinFilePath = URL(fileURLWithPath: standardizedBuiltinBasePath + normalizedRelative, isDirectory: false)
-        if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
+        let builtinFilePath = URL(
+            fileURLWithPath: context.standardizedBuiltinBasePath + normalizedRelative,
+            isDirectory: false
+        )
+        if builtinFileMatches(
+            builtinFilePath,
+            expectedHash: fileHash,
+            hashes: context.builtinHashes,
+            hashBuffer: hashBuffer
+        ) {
             onBuiltinMatch?(builtinFilePath)
             return true
         }
 
         // Same last local source as the download itself, so the reported size matches what is transferred.
-        guard let bundleFile = currentBundleResolver?.resolveNormalized(relativePath: normalizedRelative) else {
+        // The resolver keeps the realpath containment checks; the hash then opens the file below the bundle root
+        // with O_NOFOLLOW_ANY (like the reuse path's lstat walk, no symlink component at all) and fstat S_IFREG.
+        guard context.currentBundleResolver?.resolveNormalized(relativePath: normalizedRelative) != nil else {
             return false
         }
-        return verifyChecksum(file: bundleFile, expectedHash: fileHash)
+        return Self.verifyRegularFileChecksum(
+            relativePath: normalizedRelative,
+            inDirectoryFd: context.currentBundleDirFd,
+            expectedHash: fileHash,
+            buffer: hashBuffer,
+            bufferSize: Self.missingFilesHashBufferBytes
+        )
     }
 
     /// SHA-256 hash-named cache files were verified when written. Existence is
@@ -4563,22 +4798,54 @@ import UIKit
     }
 
     public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
+        let count = manifest.count
+        guard count > 0 else {
+            return []
+        }
+
+        // Decrypt every checksum up front (batched) so the parallel workers only do local lookups.
         let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
-        let standardizedBuiltinBasePath = Self.standardizedBasePath(self.builtinFolderURL())
-        let cacheSnapshot = ManifestCacheSnapshot(cacheFolder: cacheFolder, manifestCount: manifest.count)
-        let currentBundleResolver = currentBundleRoot().flatMap { CurrentBundleFileResolver(bundleRoot: $0) }
-        var missing: [ManifestEntry] = []
-        for index in 0..<manifest.count {
-            let entry = manifest[index]
-            if !isManifestEntryAvailableLocally(
-                entry: entry,
-                fileHash: resolvedHashes[index],
-                standardizedBuiltinBasePath: standardizedBuiltinBasePath,
-                cacheSnapshot: cacheSnapshot,
-                currentBundleResolver: currentBundleResolver
-            ) {
-                missing.append(entry)
+        let checkContext = makeMissingFilesCheckContext(manifestCount: count)
+        let available = UnsafeMutableBufferPointer<Bool>.allocate(capacity: count)
+        available.initialize(repeating: false)
+        defer { available.deallocate() }
+
+        let workerCount = count >= Self.missingFilesParallelThreshold ? Self.missingFilesWorkerCount() : 1
+        if workerCount <= 1 {
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.missingFilesHashBufferBytes, alignment: 64)
+            defer { buffer.deallocate() }
+            for idx in 0..<count {
+                available[idx] = isManifestEntryAvailableLocally(
+                    entry: manifest[idx],
+                    fileHash: resolvedHashes[idx],
+                    context: checkContext,
+                    hashBuffer: buffer
+                )
             }
+        } else {
+            let batchSize = max(1, min(16, count / (workerCount * 4)))
+            let cursor = MissingFilesBatchCursor(count: count, batchSize: batchSize)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                // Each worker owns its scratch buffer; `available` slots are written by exactly one worker.
+                let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.missingFilesHashBufferBytes, alignment: 64)
+                defer { buffer.deallocate() }
+                while let range = cursor.claimBatch() {
+                    for idx in range {
+                        available[idx] = isManifestEntryAvailableLocally(
+                            entry: manifest[idx],
+                            fileHash: resolvedHashes[idx],
+                            context: checkContext,
+                            hashBuffer: buffer
+                        )
+                    }
+                }
+            }
+        }
+
+        var missing: [ManifestEntry] = []
+        missing.reserveCapacity(count)
+        for idx in 0..<count where !available[idx] {
+            missing.append(manifest[idx])
         }
         return missing
     }
