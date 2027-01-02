@@ -6405,6 +6405,38 @@ import UIKit
         }
     }
 
+    // When every name is protected, cleanup cannot remove anything. Leave all
+    // unfamiliar entries (including files and links) and errors to Foundation.
+    static func allDownloadNamesAllowed(in root: URL, allowedIds: Set<String>, threadToCheck: Thread?) -> Bool {
+        guard let directory = opendir(root.path) else {
+            return false
+        }
+        defer { closedir(directory) }
+
+        // The builtin bundle lives outside the download root. Discount it only
+        // for the APFS count hint (which includes two dot entries), never for deletion.
+        let downloadCount = allowedIds.count - (allowedIds.contains(BundleInfo.ID_BUILTIN) ? 1 : 0)
+        var info = stat()
+        guard fstat(dirfd(directory), &info) == 0, Int(info.st_nlink) <= downloadCount + 2 else {
+            return false
+        }
+
+        while threadToCheck?.isCancelled != true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                return errno == 0
+            }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(bytes: $0.prefix(length), encoding: .utf8)
+            }
+            guard let name, name == "." || name == ".." || allowedIds.contains(name) else {
+                return false
+            }
+        }
+        return false
+    }
+
     public func cleanupDownloadDirectories(allowedIds: Set<String>) {
         cleanupDownloadDirectories(allowedIds: allowedIds, threadToCheck: nil)
     }
@@ -6414,6 +6446,14 @@ import UIKit
         let fileManager = FileManager.default
 
         guard fileManager.fileExists(atPath: bundleRoot.path) else {
+            return
+        }
+
+        if Self.allDownloadNamesAllowed(in: bundleRoot, allowedIds: allowedIds, threadToCheck: threadToCheck) {
+            return
+        }
+        if threadToCheck?.isCancelled == true {
+            logger.warn("cleanupDownloadDirectories was cancelled")
             return
         }
 

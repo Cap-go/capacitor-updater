@@ -500,6 +500,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ListChannelsTests
               -only-testing:CapacitorUpdaterPluginTests/LoggerSecurityTests
               -only-testing:CapacitorUpdaterPluginTests/ManifestCacheCleanupTests
+              -only-testing:CapacitorUpdaterPluginTests/DownloadDirectoryCleanupTests
               -only-testing:CapacitorUpdaterPluginTests/PendingDeleteStoreTests
               -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
           - shard: rest-c
