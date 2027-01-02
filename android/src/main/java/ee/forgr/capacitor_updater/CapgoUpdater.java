@@ -2897,6 +2897,12 @@ public class CapgoUpdater {
                 continue;
             }
             if (isExcludedFlattenedHashPath(path)) {
+                final int slash = path.indexOf('/');
+                final String first = slash < 0 ? path : path.substring(0, slash);
+                if (first.equalsIgnoreCase(flattenedPrefix) && !first.equals(flattenedPrefix)) {
+                    // A case-variant of the promoted root can collapse onto it on case-insensitive volumes.
+                    return null;
+                }
                 // Flatten ignores __MACOSX / hidden entries; keep the inline hashes for the installed root.
                 continue;
             }
