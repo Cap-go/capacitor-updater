@@ -155,6 +155,17 @@ public class InlineSha256DeltaCacheTest {
             assertEquals("Hash mismatch for " + entry.getKey(), CryptoCipher.calcChecksum(onDisk), entry.getValue());
         }
 
+        final Map<String, String> mixedRoots = new HashMap<>();
+        mixedRoots.put("Root/index.html", "aaa");
+        mixedRoots.put("root/app.js", "bbb");
+        assertNull(CapgoUpdater.remapFlattenedHashes(mixedRoots, "Root"));
+        final Map<String, String> sameRoot = new HashMap<>();
+        sameRoot.put("Root/index.html", "aaa");
+        sameRoot.put("Root/app.js", "bbb");
+        final Map<String, String> sameRootRemapped = CapgoUpdater.remapFlattenedHashes(sameRoot, "Root");
+        assertNotNull(sameRootRemapped);
+        assertEquals(2, sameRootRemapped.size());
+
         updater.cacheBundleFiles("parallel-id", remapped);
         final File downloadsDir = new File(cacheDir, "capgo_downloads");
         for (Map.Entry<String, String> entry : remapped.entrySet()) {

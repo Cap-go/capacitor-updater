@@ -2893,9 +2893,14 @@ public class CapgoUpdater {
         final Map<String, String> remapped = new HashMap<>(extractedHashes.size());
         for (Map.Entry<String, String> entry : extractedHashes.entrySet()) {
             final String path = entry.getKey();
-            if (path != null && path.startsWith(prefix)) {
-                remapped.put(path.substring(prefix.length()), entry.getValue());
+            if (path == null) {
+                continue;
             }
+            if (!path.startsWith(prefix)) {
+                // Mixed-case or leftover roots cannot be remapped safely; scan the installed tree.
+                return null;
+            }
+            remapped.put(path.substring(prefix.length()), entry.getValue());
         }
         if (!extractedHashes.isEmpty() && remapped.isEmpty()) {
             return null;
