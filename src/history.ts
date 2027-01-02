@@ -437,7 +437,9 @@ if (isBrowser) {
         }
       }
       if (replayRepairs) {
-        next = [...inheritedRepairs, ...cursorRepairs].reduce(applyRepair, next);
+        for (const repair of [...inheritedRepairs, ...cursorRepairs]) {
+          next = applyRepair(next, repair);
+        }
       }
       cachedRaw = raw;
       cachedStored = next;
