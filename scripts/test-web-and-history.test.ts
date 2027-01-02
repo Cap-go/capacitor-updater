@@ -647,6 +647,60 @@ describe('src/history.ts', () => {
     });
   });
 
+  it('preserves saved history when the initial read throws and retries on restore', async () => {
+    const stored = { stack: ['/start', '/saved'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/saved', readyState: 'complete', keepFlag: true, stored });
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+
+    await loadHistoryFresh();
+
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
+    expect(env.browserStack).toEqual(stored.stack);
+  });
+
+  it('skips only writes based on unreadable history and resumes after recovery', async () => {
+    const stored = { stack: ['/start', '/saved'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/saved', readyState: 'complete', keepFlag: true, stored });
+    await loadHistoryFresh();
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+
+    env.history.pushState({}, '', '/temporary');
+    env.history.replaceState({}, '', '/other');
+    env.dispatchWindowEvent(new MockEvent('popstate'));
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
+
+    env.sessionStorage.getItem = get;
+    env.setLocationPath('/saved');
+    env.history.pushState({}, '', '/next');
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/saved', '/next'],
+      index: 2,
+    });
+  });
+
+  it('rechecks unreadable iOS history before committing buffered startup navigation', async () => {
+    const stored = { stack: ['/start', '/saved'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/saved', readyState: 'complete', stored });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/temporary');
+    env.sessionStorage.getItem = get;
+    getCallback()!({ enabled: true });
+
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
+  });
+
   it('seeds stored history when sessionStorage is empty', async () => {
     const env = installMockBrowser({
       initialPath: '/start?tab=1#hero',

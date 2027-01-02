@@ -288,13 +288,14 @@ if (isBrowser) {
       pushJsonCache = null;
     };
 
-    const readStored = (): StoredHistory => {
+    // null means the read failed. Only a successful read can establish an empty stack.
+    const readStored = (): StoredHistory | null => {
       let raw: string | null;
       try {
         raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
       } catch {
         invalidateStoredCache();
-        return { stack: [], index: -1 };
+        return null;
       }
       if (cachedStored !== null && raw === cachedRaw) {
         return cachedStored;
@@ -438,7 +439,7 @@ if (isBrowser) {
     const MAX_PENDING_PHYSICAL = MAX_STACK_ENTRIES * 2;
     let featureActive = false;
     let pendingNativeFlag = false;
-    let pendingHadSavedHistory = false;
+    let pendingHadSavedHistory: boolean | null = false;
     let pendingTouched = false;
     let pendingHistory: StoredHistory = { stack: [], index: -1 };
     let trackPhysicalUntilRestore = false;
@@ -863,7 +864,7 @@ if (isBrowser) {
       if (!current) {
         return;
       }
-      if (stored.stack.length === 0) {
+      if (stored?.stack.length === 0) {
         writeStored([current], 0);
       }
     };
@@ -891,7 +892,11 @@ if (isBrowser) {
       restoredEntryCount = 0;
       if (!hasRestored) {
         const acceptedState = cloneHistoryState(history.state);
-        const result = applyNavigationWithMeta(readStored(), normalized, replace, acceptedState);
+        const stored = readStored();
+        if (!stored) {
+          return;
+        }
+        const result = applyNavigationWithMeta(stored, normalized, replace, acceptedState);
         writeStored(result.history.stack, result.history.index);
         if (trackPhysicalUntilRestore) {
           updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
@@ -899,6 +904,9 @@ if (isBrowser) {
         return;
       }
       const stored = readStored();
+      if (!stored) {
+        return;
+      }
       if (replace && stored.stack.length > 0 && stored.stack.length <= MAX_STACK_ENTRIES) {
         const idx = stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
         if (stored.stack[idx] === normalized && stored.index === idx) {
@@ -960,7 +968,11 @@ if (isBrowser) {
           // An entry that cannot be re-serialized (even one about to be evicted) must not block this navigation's
           // synchronous write: drop the possibly mutated cache and use main's trim-then-serialize full path.
           invalidateStoredCache();
-          const fresh = applyNavigationToStack(readStored(), normalized, replace);
+          const snapshot = readStored();
+          if (!snapshot) {
+            return;
+          }
+          const fresh = applyNavigationToStack(snapshot, normalized, replace);
           writeStored(fresh.stack, fresh.index);
           return;
         }
@@ -1152,7 +1164,7 @@ if (isBrowser) {
         return;
       }
       const stored = readStored();
-      if (stored.stack.length === 0) {
+      if (!stored || stored.stack.length === 0) {
         clearPhysicalTracking();
         clearStartupMetadata();
         hasRestored = true;
@@ -1291,6 +1303,9 @@ if (isBrowser) {
         restoredEntryCount = 0;
       }
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
+      if (!targetHistory) {
+        return;
+      }
       const saveHistory = (next: StoredHistory) => {
         if (isPendingStartup) {
           pendingHistory = next;
@@ -1388,6 +1403,9 @@ if (isBrowser) {
       }
       if (hasRestored) {
         const stored = readStored();
+        if (!stored) {
+          return false;
+        }
         const currentTracked = stored.index >= 0 ? stored.stack[stored.index] : undefined;
         if (currentTracked === preUrl) {
           const cursor = validatedCursorChange(stored.stack, stored.index, preUrl);
@@ -1441,7 +1459,8 @@ if (isBrowser) {
         return false;
       }
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
-      const currentTracked = targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
+      const currentTracked =
+        targetHistory && targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
       if (currentTracked && preUrl !== currentTracked) {
         const preState = readStartupState();
         reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);
@@ -1519,6 +1538,9 @@ if (isBrowser) {
       }
       restoredEntryCount = 0;
       const stored = readStored();
+      if (!stored) {
+        return;
+      }
       if (stored.stack.length <= MAX_STACK_ENTRIES) {
         const idx = stored.stack.lastIndexOf(normalized);
         if (idx >= 0 && stored.stack.indexOf(normalized) === idx) {
@@ -1670,8 +1692,13 @@ if (isBrowser) {
         if (wasPending) {
           if (!hadSaved) {
             clearPhysicalTracking();
-            if (bufferedHistory.stack.length > 0) {
+            // A failed startup read cannot authorize replacing a saved stack. Only commit
+            // the URL buffer if storage was empty or a retry now confirms it is empty.
+            if (bufferedHistory.stack.length > 0 && (hadSaved === false || readStored()?.stack.length === 0)) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
+              hasRestored = true;
+            } else if (touched) {
+              // No physical metadata was captured to rewind these startup navigations safely.
               hasRestored = true;
             }
           } else if (touched && bufferedHistory.stack.length > 0) {
@@ -1806,15 +1833,15 @@ if (isBrowser) {
       pendingNativeFlag = true;
       const existing = readStored();
       const initial = currentRelativeUrl();
-      if (existing.stack.length > 0) {
+      if (existing && existing.stack.length > 0) {
         pendingHadSavedHistory = true;
         pendingHistory = clampHistoryIndex(existing);
       } else {
-        pendingHadSavedHistory = false;
+        pendingHadSavedHistory = existing === null ? null : false;
         pendingHistory = initial ? { stack: [initial], index: 0 } : { stack: [], index: -1 };
       }
       pendingTouched = false;
-      if (existing.stack.length > 0) {
+      if (existing && existing.stack.length > 0) {
         initStartupMetadata(pendingHistory.stack.length, pendingHistory.index, history.state);
         const initialStateSnapshot = startupStates[pendingHistory.index]?.state;
         trackPhysicalUntilRestore = true;
