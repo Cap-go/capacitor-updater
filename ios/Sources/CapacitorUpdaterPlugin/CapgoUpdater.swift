@@ -5467,7 +5467,7 @@ import UIKit
                     self.refundIncompleteDownloadRetry(version: chargedVersion)
                     self.reserveIncompleteDownloadRetry(version: chargedVersion)
                 }
-                self.removeManifestPartials(ownedBy: id)
+                Self.removeManifestPartials(in: cacheFolder, ownedByKeys: [CryptoCipher.shortPathKey(id)])
                 self.removeDeferredDownloadingRecord(id: id)
                 throw CustomError.insufficientDiskSpace
             }
@@ -7043,13 +7043,20 @@ import UIKit
     /// The caller holds `zipPartialsLock`.
     @discardableResult
     private func pruneIdleZipPartialsLocked(keeping limit: Int) -> Int {
-        // The delta cache shares this folder and can hold thousands of files: only read the dates of partials.
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: cacheFolder.path) else {
+        // Stream names via POSIX opendir/readdir so thousands of delta-cache files need no String/URL allocations.
+        let candidates = Self.collectZipPartialNames(in: cacheFolder)
+        guard !candidates.isEmpty else {
             return 0
         }
+        return pruneZipPartialCandidatesLocked(candidates, keeping: limit)
+    }
+
+    /// The caller holds `zipPartialsLock`.
+    @discardableResult
+    private func pruneZipPartialCandidatesLocked(_ candidates: [String], keeping limit: Int) -> Int {
         let cutoff = Date().addingTimeInterval(-Self.zipPartialMaxAge)
-        let idle = names
-            .filter { Self.isZipPartialFileName($0) && !Self.activeZipPartials.contains($0) }
+        let idle = candidates
+            .filter { !Self.activeZipPartials.contains($0) }
             .map { name in
                 let url = cacheFolder.appendingPathComponent(name)
                 return (url: url, modified: modificationDate(of: url))
@@ -7058,6 +7065,67 @@ import UIKit
         let removable = idle.enumerated().filter { $0.offset >= limit || $0.element.modified < cutoff }
         removable.forEach { removeFileIfPresent(at: $0.element.url) }
         return removable.count
+    }
+
+    private static func rawBytesMatchPrefix(_ bytes: UnsafeRawBufferPointer, length: Int, _ prefix: StaticString) -> Bool {
+        let prefixLen = prefix.utf8CodeUnitCount
+        guard length >= prefixLen else { return false }
+        return prefix.withUTF8Buffer { p in
+            for i in 0..<prefixLen where bytes[i] != p[i] {
+                return false
+            }
+            return true
+        }
+    }
+
+    private static func rawBytesMatchSuffix(_ bytes: UnsafeRawBufferPointer, length: Int, _ suffix: StaticString) -> Bool {
+        let suffixLen = suffix.utf8CodeUnitCount
+        guard length >= suffixLen else { return false }
+        let offset = length - suffixLen
+        return suffix.withUTF8Buffer { s in
+            for i in 0..<suffixLen where bytes[offset + i] != s[i] {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Cheap raw-byte prefilter to skip unrelated files (e.g. `<64-hex>_*` cached assets)
+    /// without allocating a `String`; callers still validate against the canonical String matchers.
+    static func couldBeUpdaterTempFileName(_ bytes: UnsafeRawBufferPointer, length: Int) -> Bool {
+        guard length >= 5 else { return false }
+        switch bytes[0] {
+        case UInt8(ascii: "p"), UInt8(ascii: "u"), UInt8(ascii: "w"):
+            return true
+        case UInt8(ascii: "c"):
+            return length >= 6 && bytes[5] == UInt8(ascii: "-")
+        default:
+            return false
+        }
+    }
+
+    private static func collectZipPartialNames(in cacheFolder: URL) -> [String] {
+        guard let directory = opendir(cacheFolder.path) else {
+            return []
+        }
+        defer { closedir(directory) }
+        var matches: [String] = []
+        while let entry = readdir(directory) {
+            let length = Int(entry.pointee.d_namlen)
+            let name: String? = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
+                guard length >= 16,
+                      bytes[0] == UInt8(ascii: "p"),
+                      let decoded = String(bytes: bytes.prefix(length), encoding: .utf8),
+                      Self.isZipPartialFileName(decoded) else {
+                    return nil
+                }
+                return decoded
+            }
+            if let name {
+                matches.append(name)
+            }
+        }
+        return matches
     }
 
     struct ContentRange: Equatable {
@@ -7253,6 +7321,29 @@ import UIKit
         return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
+    /// Zero-allocation equivalent of `^[0-9A-Za-z]{10}_info$`.
+    static func isBundleInfoKey(_ key: String) -> Bool {
+        let utf8 = key.utf8
+        guard utf8.count == 15 else { return false }
+        var idx = utf8.startIndex
+        for _ in 0..<10 {
+            let b = utf8[idx]
+            let isAlnum = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+            if !isAlnum { return false }
+            idx = utf8.index(after: idx)
+        }
+        // "_info" = 0x5F, 0x69, 0x6E, 0x66, 0x6F
+        guard utf8[idx] == 0x5F else { return false }
+        idx = utf8.index(after: idx)
+        guard utf8[idx] == 0x69 else { return false }
+        idx = utf8.index(after: idx)
+        guard utf8[idx] == 0x6E else { return false }
+        idx = utf8.index(after: idx)
+        guard utf8[idx] == 0x66 else { return false }
+        idx = utf8.index(after: idx)
+        return utf8[idx] == 0x6F
+    }
+
     public func list(raw: Bool = false) -> [BundleInfo] {
         if !raw {
             // UserDefaults.standard.dictionaryRepresentation().values
@@ -7262,6 +7353,7 @@ import UIKit
                 var res: [BundleInfo] = []
                 logger.info("list File : \(dest.path)")
                 if dest.exist {
+                    res.reserveCapacity(files.count)
                     for id: String in files {
                         res.append(self.getBundleInfo(id: id))
                     }
@@ -7272,24 +7364,103 @@ import UIKit
                 return []
             }
         } else {
-            guard let regex = try? NSRegularExpression(pattern: "^[0-9A-Za-z]{10}_info$") else {
-                logger.error("Invalid regex ?????")
-                return []
+            let defaults = UserDefaults.standard
+            let representation = defaults.dictionaryRepresentation()
+            var res: [BundleInfo] = []
+            for (key, value) in representation {
+                guard Self.isBundleInfoKey(key) else {
+                    continue
+                }
+                let id = String(key.prefix(10))
+                if let data = value as? Data {
+                    do {
+                        res.append(try self.bundleInfoCache.decode(id: id, raw: data))
+                    } catch {
+                        logger.error("Failed to parse bundle info")
+                        logger.debug("Bundle ID: \(id), Error: \(error.localizedDescription)")
+                        res.append(BundleInfo(id: id, version: "", status: BundleStatus.PENDING, checksum: ""))
+                    }
+                } else {
+                    res.append(self.getBundleInfo(id: id))
+                }
             }
-            return UserDefaults.standard.dictionaryRepresentation().keys.filter {
-                let range = NSRange($0.startIndex..., in: $0)
-                let matches = regex.matches(in: $0, range: range)
-                return !matches.isEmpty
-            }.map {
-                $0.components(separatedBy: "_")[0]
-            }.map {
-                self.getBundleInfo(id: $0)
-            }
+            return res
         }
-
     }
 
     public func delete(id: String, removeInfo: Bool) -> Bool {
+        return self.delete(id: id, removeInfo: removeInfo, synchronize: true)
+    }
+
+    private func isProtectedFromDeleteLocked(id: String, deleted: BundleInfo, logReason: Bool = true) -> Bool {
+        if deleted.isBuiltin() || self.getCurrentBundleId() == id {
+            if logReason {
+                logger.info("Cannot delete current or builtin bundle")
+                logger.debug("Bundle ID: \(id)")
+            }
+            return true
+        }
+
+        #if CAPGO_UPDATER_PREVIEW
+        if let previewFallback = self.getPreviewFallbackBundle(),
+           !previewFallback.isDeleted(),
+           !previewFallback.isErrorStatus(),
+           !previewFallback.isDeleting(),
+           previewFallback.getId() == id {
+            if logReason {
+                logger.info("Cannot delete the preview fallback bundle")
+                logger.debug("Bundle ID: \(id)")
+            }
+            return true
+        }
+        #endif
+
+        // Check if this is the next bundle and prevent deletion if it is
+        if let next = self.getNextBundle(),
+           !next.isDeleted() &&
+            !next.isErrorStatus() &&
+            !next.isDeleting() &&
+            next.getId() == id {
+            if logReason {
+                logger.info("Cannot delete the next bundle")
+                logger.debug("Bundle ID: \(id)")
+            }
+            return true
+        }
+
+        return false
+    }
+
+    /// Marks eligible bundles as `DELETING` under `deleteLock` and flushes `UserDefaults` once
+    /// before disk removal so bulk deletes preserve the crash-recovery barrier with 1 sync per batch.
+    func markBundlesDeletingForBulkDelete(ids: [String]) {
+        guard !ids.isEmpty else { return }
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        var markedAny = false
+        for id in ids {
+            if Thread.current.isCancelled {
+                break
+            }
+            guard let destPersist = try? self.getBundleDirectory(id: id) else {
+                continue
+            }
+            let info = self.getBundleInfo(id: id)
+            guard !info.isDeleting(),
+                  !self.isProtectedFromDeleteLocked(id: id, deleted: info, logReason: false),
+                  self.hasStoredBundleInfo(id: id) || FileManager.default.fileExists(atPath: destPersist.path) else {
+                continue
+            }
+            if self.saveBundleInfo(id: id, bundle: info.setStatus(status: BundleStatus.DELETING.storedValue)) {
+                markedAny = true
+            }
+        }
+        if markedAny {
+            UserDefaults.standard.synchronize()
+        }
+    }
+
+    func delete(id: String, removeInfo: Bool, synchronize: Bool) -> Bool {
         self.deleteLock.lock()
         defer { self.deleteLock.unlock() }
 
@@ -7303,32 +7474,7 @@ import UIKit
         }
 
         let deleted: BundleInfo = self.getBundleInfo(id: id)
-        if deleted.isBuiltin() || self.getCurrentBundleId() == id {
-            logger.info("Cannot delete current or builtin bundle")
-            logger.debug("Bundle ID: \(id)")
-            return false
-        }
-
-        #if CAPGO_UPDATER_PREVIEW
-        if let previewFallback = self.getPreviewFallbackBundle(),
-           !previewFallback.isDeleted(),
-           !previewFallback.isErrorStatus(),
-           !previewFallback.isDeleting(),
-           previewFallback.getId() == id {
-            logger.info("Cannot delete the preview fallback bundle")
-            logger.debug("Bundle ID: \(id)")
-            return false
-        }
-        #endif
-
-        // Check if this is the next bundle and prevent deletion if it is
-        if let next = self.getNextBundle(),
-           !next.isDeleted() &&
-            !next.isErrorStatus() &&
-            !next.isDeleting() &&
-            next.getId() == id {
-            logger.info("Cannot delete the next bundle")
-            logger.debug("Bundle ID: \(id)")
+        if self.isProtectedFromDeleteLocked(id: id, deleted: deleted) {
             return false
         }
 
@@ -7337,7 +7483,7 @@ import UIKit
         if !hadRegistry && !hadFolder {
             logger.error("Cannot delete unknown bundle")
             logger.debug("Bundle ID: \(id)")
-            self.pendingDeletes.remove(id)
+            self.pendingDeletes.remove(id, synchronize: synchronize)
             return false
         }
 
@@ -7379,8 +7525,10 @@ import UIKit
             logger.debug("Bundle ID: \(id)")
             return false
         }
-        UserDefaults.standard.synchronize()
-        self.pendingDeletes.remove(id)
+        self.pendingDeletes.remove(id, synchronize: false)
+        if synchronize {
+            UserDefaults.standard.synchronize()
+        }
         logger.info("Bundle deleted and confirmed gone")
         logger.debug("Version: \(deleted.getVersionName())")
         self.sendStats(action: "delete", versionName: deleted.getVersionName())
@@ -7395,9 +7543,9 @@ import UIKit
             try? self.removeDirectoryAsync(destPersist, trashParent: self.bundleTrashParentDirectory())
         }
         _ = self.saveBundleInfo(id: id, bundle: nil)
+        self.pendingDeletes.remove(id, synchronize: false)
+        self.clearInterruptedDownloadBundle(bundleId: id, synchronize: false)
         UserDefaults.standard.synchronize()
-        self.pendingDeletes.remove(id)
-        self.clearInterruptedDownloadBundle(bundleId: id)
     }
 
     static func canonicalTrashPath(parent: URL, name: String) -> String {
@@ -7733,19 +7881,39 @@ import UIKit
     /// Resume incomplete deletes one-by-one. Safe across app kill / OOM because
     /// delete() marks DELETING before disk work and only clears registry after confirm.
     public func drainPendingDeletes() {
-        var pendingIds = Set(self.list(raw: true).filter { $0.isDeleting() }.map { $0.getId() }.filter { !$0.isEmpty })
+        _ = self.drainPendingDeletes(rawBundles: nil)
+    }
+
+    @discardableResult
+    func drainPendingDeletes(rawBundles: [BundleInfo]?) -> Set<String> {
+        let bundles = rawBundles ?? self.list(raw: true)
+        var pendingIds = Set(bundles.filter { $0.isDeleting() }.map { $0.getId() }.filter { !$0.isEmpty })
         pendingIds.formUnion(self.pendingDeletes.ids())
+        guard !pendingIds.isEmpty else {
+            return []
+        }
+        self.markBundlesDeletingForBulkDelete(ids: Array(pendingIds))
+        var deletedIds = Set<String>()
+        var touchedDefaults = false
         for id in pendingIds {
             if Thread.current.isCancelled {
                 logger.warn("drainPendingDeletes was cancelled")
-                return
+                break
             }
             autoreleasepool {
                 logger.info("Resuming pending delete for bundle: \(id)")
-                // delete owns retirement. A second removal could erase a newer retry for this ID.
-                _ = self.delete(id: id, removeInfo: true)
+                touchedDefaults = true
+                // Retire each ID from pendingDeleteIds inside deleteLock right after confirming removal
+                // (never deferred past lock release, so a re-enqueued ID cannot be retired stalely).
+                if self.delete(id: id, removeInfo: true, synchronize: false) {
+                    deletedIds.insert(id)
+                }
             }
         }
+        if touchedDefaults {
+            UserDefaults.standard.synchronize()
+        }
+        return deletedIds
     }
 
     public func cleanupDeltaCache() {
@@ -7885,9 +8053,9 @@ import UIKit
             return
         }
 
-        // Also cleanup old download temp files (package_*.tmp and update_*.dat)
-        cleanupOldDownloadTempFiles(threadToCheck: threadToCheck)
-        pruneZipPartials(keeping: Self.maxZipPartials)
+        // Single streaming POSIX pass over cacheFolder for stale temp files + idle zip partials,
+        // plus streaming pass over legacy Documents dir for legacy package_*.tmp / update_*.dat.
+        cleanupOldDownloadTempFilesAndZipPartials(threadToCheck: threadToCheck)
     }
 
     private func sweepOrphanedFolders(in directory: URL, allowTempUnzip: Bool, threadToCheck: Thread?) {
@@ -7963,64 +8131,113 @@ import UIKit
         return nil
     }
 
-    private struct TempCleanupTarget {
-        let directory: URL
-        let matches: (String) -> Bool
-        let regularFilesOnly: Bool
+    private enum TempSweepAction {
+        case ignore
+        case collectZipPartial(String)
+        case unlinkIfStale(String)
     }
 
-    private func cleanupOldDownloadTempFiles(threadToCheck: Thread? = nil) {
-        let fileManager = FileManager.default
-        var targets = [
-            TempCleanupTarget(directory: cacheFolder, matches: Self.isStaleUpdaterTempFileName, regularFilesOnly: false)
-        ]
-        if let documentsDir = legacyDocumentsDirectory() {
-            // Only clean legacy updater package/metadata files in the app-shared Documents directory.
-            targets.append(
-                TempCleanupTarget(directory: documentsDir, matches: Self.isLegacyDocumentsUpdaterTempFileName, regularFilesOnly: true)
-            )
+    /// Streams `directoryURL` via POSIX `opendir`/`readdir` so thousands of unrelated files need zero String/URL allocations.
+    /// Returns `false` if cancelled via `threadToCheck`.
+    @discardableResult
+    private func sweepTempDirectory(
+        _ directoryURL: URL,
+        cutoffSec: TimeInterval,
+        threadToCheck: Thread?,
+        zipPartialCandidates: inout [String],
+        classify: (_ bytes: UnsafeRawBufferPointer, _ length: Int) -> TempSweepAction
+    ) -> Bool {
+        guard let directory = opendir(directoryURL.path) else {
+            return true
         }
-        let oneHourAgo = Date().addingTimeInterval(-3600)
-
-        for target in targets {
-            guard fileManager.fileExists(atPath: target.directory.path) else {
-                continue
+        defer { closedir(directory) }
+        let descriptor = dirfd(directory)
+        while let entry = readdir(directory) {
+            if let thread = threadToCheck, thread.isCancelled {
+                logger.warn("cleanupOldDownloadTempFiles was cancelled")
+                return false
             }
-            do {
-                let contents = try fileManager.contentsOfDirectory(
-                    at: target.directory,
-                    includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
-                    options: [.skipsHiddenFiles]
-                )
-
-                for url in contents {
-                    if let thread = threadToCheck, thread.isCancelled {
-                        logger.warn("cleanupOldDownloadTempFiles was cancelled")
-                        return
-                    }
-                    let fileName = url.lastPathComponent
-                    guard target.matches(fileName) else {
-                        continue
-                    }
-
-                    let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
-                    if target.regularFilesOnly, resourceValues?.isDirectory == true {
-                        continue
-                    }
-
-                    // Only delete files older than 1 hour
-                    if let modDate = resourceValues?.contentModificationDate,
-                       modDate < oneHourAgo {
-                        do {
-                            try fileManager.removeItem(at: url)
-                            logger.debug("Deleted old download temp file: \(fileName)")
-                        } catch {
-                            logger.debug("Failed to delete old download temp file: \(fileName), Error: \(error.localizedDescription)")
-                        }
-                    }
+            let length = Int(entry.pointee.d_namlen)
+            let action: TempSweepAction = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
+                classify(bytes, length)
+            }
+            switch action {
+            case .ignore:
+                continue
+            case .collectZipPartial(let fileName):
+                zipPartialCandidates.append(fileName)
+            case .unlinkIfStale(let fileName):
+                var info = stat()
+                guard fstatat(descriptor, fileName, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                      info.st_ino == entry.pointee.d_ino,
+                      (info.st_mode & S_IFMT) == S_IFREG,
+                      (info.st_flags & UInt32(UF_HIDDEN)) == 0 else {
+                    continue
                 }
-            } catch {
-                logger.debug("Failed to enumerate directory for temp file cleanup: \(error.localizedDescription)")
+                let modTime = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000.0
+                if modTime < cutoffSec, unlinkat(descriptor, fileName, 0) == 0 {
+                    logger.debug("Deleted old download temp file: \(fileName)")
+                }
+            }
+        }
+        return true
+    }
+
+    private func cleanupOldDownloadTempFilesAndZipPartials(threadToCheck: Thread? = nil) {
+        let cutoffSec = Date().addingTimeInterval(-3600).timeIntervalSince1970
+
+        // 1. Single streaming pass over cacheFolder: unlink stale updater temp files and collect zip partials.
+        var zipPartialCandidates: [String] = []
+        let cacheCompleted = sweepTempDirectory(
+            cacheFolder,
+            cutoffSec: cutoffSec,
+            threadToCheck: threadToCheck,
+            zipPartialCandidates: &zipPartialCandidates
+        ) { bytes, length in
+            guard Self.couldBeUpdaterTempFileName(bytes, length: length),
+                  let name = String(bytes: bytes.prefix(length), encoding: .utf8) else {
+                return .ignore
+            }
+            if Self.isZipPartialFileName(name) {
+                return .collectZipPartial(name)
+            }
+            if Self.isStaleUpdaterTempFileName(name) {
+                return .unlinkIfStale(name)
+            }
+            return .ignore
+        }
+        guard cacheCompleted else {
+            return
+        }
+
+        if let thread = threadToCheck, thread.isCancelled {
+            logger.warn("cleanupOldDownloadTempFiles was cancelled")
+            return
+        }
+
+        // 2. Prune any zip partials discovered during the single cacheFolder pass.
+        if !zipPartialCandidates.isEmpty {
+            Self.zipPartialsLock.lock()
+            _ = pruneZipPartialCandidatesLocked(zipPartialCandidates, keeping: Self.maxZipPartials)
+            Self.zipPartialsLock.unlock()
+        }
+
+        // 3. Stream legacy Documents directory for legacy updater package_*.tmp / update_*.dat files only.
+        if let documentsDir = legacyDocumentsDirectory() {
+            var ignoredZipPartials: [String] = []
+            sweepTempDirectory(
+                documentsDir,
+                cutoffSec: cutoffSec,
+                threadToCheck: threadToCheck,
+                zipPartialCandidates: &ignoredZipPartials
+            ) { bytes, length in
+                guard length >= 11,
+                      bytes[0] == UInt8(ascii: "p") || bytes[0] == UInt8(ascii: "u"),
+                      let name = String(bytes: bytes.prefix(length), encoding: .utf8),
+                      Self.isLegacyDocumentsUpdaterTempFileName(name) else {
+                    return .ignore
+                }
+                return .unlinkIfStale(name)
             }
         }
     }
@@ -8326,12 +8543,14 @@ import UIKit
         UserDefaults.standard.synchronize()
     }
 
-    func markInterruptedDownloadBundle(bundleId: String) {
+    func markInterruptedDownloadBundle(bundleId: String, synchronize: Bool = true) {
         guard !bundleId.isEmpty else {
             return
         }
         UserDefaults.standard.set(true, forKey: interruptedDownloadBundlePrefix + bundleId)
-        UserDefaults.standard.synchronize()
+        if synchronize {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     func isInterruptedDownloadBundle(bundleId: String) -> Bool {
@@ -8351,8 +8570,8 @@ import UIKit
         return true
     }
 
-    func clearInterruptedDownloadBundle(bundleId: String) {
-        if self.clearInterruptedDownloadBundleKey(bundleId: bundleId) {
+    func clearInterruptedDownloadBundle(bundleId: String, synchronize: Bool = true) {
+        if self.clearInterruptedDownloadBundleKey(bundleId: bundleId), synchronize {
             UserDefaults.standard.synchronize()
         }
     }
@@ -8417,20 +8636,38 @@ import UIKit
 
     /// Interrupted `downloading` records (e.g. process kill) emit `download_fail` once on the next launch, then move to `error`.
     func reconcileInterruptedDownloadsOnLaunch() {
-        for info in self.list(raw: true) {
-            if info.isBuiltin() || info.getId().isEmpty {
+        self.reconcileInterruptedDownloadsOnLaunch(rawBundles: nil, excludingDeletedIds: [])
+    }
+
+    func reconcileInterruptedDownloadsOnLaunch(rawBundles: [BundleInfo]?, excludingDeletedIds: Set<String> = []) {
+        let bundles = rawBundles ?? self.list(raw: true)
+        let currentBundleId = self.getCurrentBundleId()
+        var cappedManifestPartialOwners = Set<String>()
+        var touchedDefaults = false
+        var pendingFailReports: [String] = []
+
+        for info in bundles {
+            let id = info.getId()
+            if info.isBuiltin() || id.isEmpty || excludingDeletedIds.contains(id) {
                 continue
             }
-            if info.getId() == self.getCurrentBundleId() {
+            if id == currentBundleId {
                 continue
             }
             let version = info.getVersionName()
             if info.isErrorStatus() {
+                // Fast pre-check before taking deleteLock or re-decoding JSON for ordinary ERROR rows.
+                guard self.isInterruptedDownloadBundle(bundleId: id),
+                      self.incompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries else {
+                    continue
+                }
                 // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
                 // remove the files. Retry on every launch until they are gone.
                 self.deleteLock.lock()
-                if self.getBundleInfo(id: info.getId()).isErrorStatus() {
-                    self.removeCappedInterruptedBundleFilesLocked(id: info.getId(), version: version)
+                if id != self.getCurrentBundleId(),
+                   self.getBundleInfo(id: id).isErrorStatus(),
+                   self.removeCappedInterruptedBundleFilesLocked(id: id, version: version, deferManifestPartialSweep: true) {
+                    cappedManifestPartialOwners.insert(CryptoCipher.shortPathKey(id))
                 }
                 self.deleteLock.unlock()
                 continue
@@ -8438,19 +8675,20 @@ import UIKit
             if !info.isDownloading() {
                 continue
             }
-            let reportedKey = incompleteFailReportedPrefix + info.getId()
+            let reportedKey = incompleteFailReportedPrefix + id
             // Claim the row under deleteLock so a concurrent delete/replacement cannot interleave between the
             // reread and the ERROR write. The stat is sent outside the lock.
             var shouldReport = false
             self.deleteLock.lock()
-            let currentInfo = self.getBundleInfo(id: info.getId())
+            let currentInfo = self.getBundleInfo(id: id)
             if !currentInfo.isDeleted() && !currentInfo.isDeleting() && currentInfo.isDownloading() {
-                self.markInterruptedDownloadBundle(bundleId: info.getId())
-                _ = self.saveBundleInfo(id: info.getId(), bundle: currentInfo.setStatus(status: BundleStatus.ERROR.storedValue))
+                self.markInterruptedDownloadBundle(bundleId: id, synchronize: false)
+                _ = self.saveBundleInfo(id: id, bundle: currentInfo.setStatus(status: BundleStatus.ERROR.storedValue))
+                touchedDefaults = true
                 // The decrypted ZIP renamed to <staging>/<id> before extraction is not covered by cleanDownloadData,
                 // and no later attempt reuses this id: drop it from both Caches and the legacy Documents staging path.
-                let partialDir = try? self.getBundleDirectory(id: info.getId())
-                for renamedZip in self.interruptedZipStagingPaths(for: info.getId()) {
+                let partialDir = try? self.getBundleDirectory(id: id)
+                for renamedZip in self.interruptedZipStagingPaths(for: id) {
                     var isDirectory: ObjCBool = false
                     if FileManager.default.fileExists(atPath: renamedZip.path, isDirectory: &isDirectory),
                        !isDirectory.boolValue,
@@ -8458,42 +8696,116 @@ import UIKit
                         try? FileManager.default.removeItem(at: renamedZip)
                     }
                 }
-                self.removeCappedInterruptedBundleFilesLocked(id: info.getId(), version: version)
+                if id != self.getCurrentBundleId(),
+                   self.removeCappedInterruptedBundleFilesLocked(id: id, version: version, deferManifestPartialSweep: true) {
+                    cappedManifestPartialOwners.insert(CryptoCipher.shortPathKey(id))
+                }
                 if !UserDefaults.standard.bool(forKey: reportedKey) {
                     UserDefaults.standard.set(true, forKey: reportedKey)
-                    UserDefaults.standard.synchronize()
                     shouldReport = true
                 }
             }
             self.deleteLock.unlock()
             if shouldReport {
-                self.sendStats(action: "download_fail", versionName: version)
+                pendingFailReports.append(version)
             }
+        }
+
+        // Persist the ERROR rows and one-shot report claims before any event leaves the process, so a kill after
+        // a stat is queued cannot resurface the same DOWNLOADING row on the next launch.
+        if touchedDefaults {
+            UserDefaults.standard.synchronize()
+        }
+        for version in pendingFailReports {
+            self.sendStats(action: "download_fail", versionName: version)
+        }
+
+        // Single streaming POSIX pass over cacheFolder for all capped interrupted owners (0 passes if none).
+        if !cappedManifestPartialOwners.isEmpty {
+            Self.removeManifestPartials(in: cacheFolder, ownedByKeys: cappedManifestPartialOwners)
         }
     }
 
     /// No retry will replace a capped interrupted bundle, and cleanup protects every non-deleted record: drop its
     /// partial files. The record and interruption marker stay for retry accounting. Caller holds `deleteLock`.
-    private func removeCappedInterruptedBundleFilesLocked(id: String, version: String) {
-        guard self.isInterruptedDownloadBundle(bundleId: id),
+    /// Returns true if the bundle qualified as capped interrupted (so callers deferring the manifest partial sweep
+    /// know to include its owner key in the single batch scan).
+    @discardableResult
+    func removeCappedInterruptedBundleFilesLocked(
+        id: String,
+        version: String,
+        deferManifestPartialSweep: Bool = false
+    ) -> Bool {
+        guard id != self.getCurrentBundleId(),
+              self.isInterruptedDownloadBundle(bundleId: id),
               self.incompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries,
               let partialDir = try? self.getBundleDirectory(id: id) else {
-            return
+            return false
         }
         removePartialManifestBundleDirectory(partialDir)
         cleanDownloadData(for: id)
-        self.removeManifestPartials(ownedBy: id)
+        if !deferManifestPartialSweep {
+            Self.removeManifestPartials(in: cacheFolder, ownedByKeys: [CryptoCipher.shortPathKey(id)])
+        }
+        return true
     }
 
-    /// Removes manifest partial files owned by one download ID (see `manifestPartialURL`). Verified cache files
-    /// and partials owned by other downloads are kept.
-    private func removeManifestPartials(ownedBy id: String) {
-        let prefix = "partial_\(CryptoCipher.shortPathKey(id))_"
-        guard let files = try? FileManager.default.contentsOfDirectory(at: cacheFolder, includingPropertiesForKeys: nil) else {
+    func removeCappedInterruptedBundleFilesForTesting(id: String, version: String) {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        _ = self.removeCappedInterruptedBundleFilesLocked(id: id, version: version, deferManifestPartialSweep: true)
+    }
+
+    /// Removes manifest partial files owned by any of `ownerKeys` (16-char `shortPathKey(downloadId)` values)
+    /// in a single streaming POSIX pass over `cacheFolder`. Verified cache files and partials owned by other
+    /// downloads are kept.
+    static func removeManifestPartials(in cacheFolder: URL, ownedByKeys ownerKeys: Set<String>) {
+        guard !ownerKeys.isEmpty else {
             return
         }
-        for url in files where url.lastPathComponent.hasPrefix(prefix) && url.lastPathComponent.hasSuffix(".tmp") {
-            try? FileManager.default.removeItem(at: url)
+        guard let directory = opendir(cacheFolder.path) else {
+            return
+        }
+        defer { closedir(directory) }
+        let descriptor = dirfd(directory)
+        let prefixLen = 8 // "partial_"
+        let suffixLen = 4 // ".tmp"
+        let underscore = UInt8(ascii: "_")
+
+        while let entry = readdir(directory) {
+            let length = Int(entry.pointee.d_namlen)
+            let matchedName: String? = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
+                guard length >= prefixLen + 1 + 1 + suffixLen,
+                      bytes[0] == UInt8(ascii: "p"),
+                      rawBytesMatchPrefix(bytes, length: length, "partial_"),
+                      rawBytesMatchSuffix(bytes, length: length, ".tmp") else {
+                    return nil
+                }
+                let searchEnd = length - suffixLen
+                var sepIndex = prefixLen
+                while sepIndex < searchEnd && bytes[sepIndex] != underscore {
+                    sepIndex += 1
+                }
+                guard sepIndex > prefixLen && sepIndex < searchEnd else {
+                    return nil
+                }
+                let ownerRange = prefixLen..<sepIndex
+                guard let ownerKey = String(bytes: bytes[ownerRange], encoding: .utf8),
+                      ownerKeys.contains(ownerKey) else {
+                    return nil
+                }
+                return String(bytes: bytes.prefix(length), encoding: .utf8)
+            }
+            guard let name = matchedName else {
+                continue
+            }
+            var info = stat()
+            guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_ino == entry.pointee.d_ino,
+                  (info.st_mode & S_IFMT) == S_IFREG else {
+                continue
+            }
+            _ = unlinkat(descriptor, name, 0)
         }
     }
 
@@ -8548,30 +8860,42 @@ import UIKit
             self.reset()
             return true
         }
+        var statsAction: String?
+        var oldVersionName: String?
+        self.deleteLock.lock()
         if bundleExists(id: id) {
             do {
                 try self.requireVersionNotBelowBuiltin(newBundle.getVersionName())
             } catch {
+                self.deleteLock.unlock()
                 return false
             }
             let currentBundleName = self.getCurrentBundle().getVersionName()
             guard let bundleDir = try? self.getBundleDirectory(id: id) else {
                 self.setBundleStatus(id: id, status: BundleStatus.ERROR)
+                self.deleteLock.unlock()
                 self.sendStats(action: "set_fail", versionName: newBundle.getVersionName())
                 return false
             }
             self.setCurrentBundle(bundle: bundleDir.path)
             self.setBundleStatus(id: id, status: BundleStatus.PENDING)
-            self.sendStats(action: "set", versionName: newBundle.getVersionName(), oldVersionName: currentBundleName)
-            return true
+            statsAction = "set"
+            oldVersionName = currentBundleName
+        } else {
+            self.setBundleStatus(id: id, status: BundleStatus.ERROR)
+            statsAction = "set_fail"
         }
-        self.setBundleStatus(id: id, status: BundleStatus.ERROR)
-        self.sendStats(action: "set_fail", versionName: newBundle.getVersionName())
-        return false
+        self.deleteLock.unlock()
+        if let statsAction {
+            self.sendStats(action: statsAction, versionName: newBundle.getVersionName(), oldVersionName: oldVersionName)
+        }
+        return statsAction == "set"
     }
 
     /// Stages a pending bundle without finalizing it, checking the version floor before changing the active path.
     func stagePendingReload(bundle: BundleInfo) -> Bool {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
         guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()) else {
             return false
         }
@@ -8588,6 +8912,8 @@ import UIKit
     /// Points the current bundle back at `bundle` without sending stats, after an
     /// install whose reload failed left the WebView on it.
     func restoreCurrentBundle(_ bundle: BundleInfo) {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
         if bundle.isBuiltin() {
             self.setCurrentBundle(bundle: "")
         } else if bundleExists(id: bundle.getId()),
@@ -8598,6 +8924,8 @@ import UIKit
 
     #if CAPGO_UPDATER_PREVIEW
     func stagePreviewFallbackReload(bundle: BundleInfo) -> Bool {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
         guard !bundle.isErrorStatus() else {
             return false
         }

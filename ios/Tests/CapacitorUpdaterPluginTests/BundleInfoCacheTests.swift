@@ -162,4 +162,16 @@ final class BundleInfoCacheTests: XCTestCase {
         XCTAssertEqual(observedVersion, "7.8.9")
         XCTAssertEqual(updater.getBundleInfo(id: id).getVersionName(), "7.8.9")
     }
+
+    func testRawListReusesDecodedCacheForUnchangedSnapshotRows() throws {
+        let id = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10))
+        createdIds.append(id)
+        let bundle = makeBundle(id: id, version: "3.1.4", status: .SUCCESS)
+        XCTAssertTrue(updater.saveBundleInfo(id: id, bundle: bundle))
+
+        let first = updater.getBundleInfo(id: id)
+        let listed = updater.list(raw: true).first { $0.getId() == id }
+        XCTAssertEqual(listed?.getVersionName(), "3.1.4")
+        XCTAssertTrue(listed === first, "Raw list must reuse the decoded cache for an unchanged prefs row")
+    }
 }

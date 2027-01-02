@@ -459,6 +459,17 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
+    public void recoveryIncludesFailuresRecordedAfterLaunchSnapshot() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final CapgoUpdater.LaunchPrefsSnapshot snapshot = updater.captureLaunchPrefsSnapshot();
+        final String key = "capgo_recovered_failure_attempt02";
+        assertTrue(updater.prefs.edit().putString(key, "3.0.0").commit());
+        updater.reconcileInterruptedDownloadsOnLaunch(snapshot, Collections.emptySet());
+        assertEquals(List.of("download_fail"), persistedActions());
+        assertFalse(updater.prefs.contains(key));
+    }
+
+    @Test
     public void recoveredFailureHandoffIsNotDelayedByBackoff() throws Exception {
         final String key = "capgo_recovered_failure_attempt01";
         response = new MockResponse().setResponseCode(500);

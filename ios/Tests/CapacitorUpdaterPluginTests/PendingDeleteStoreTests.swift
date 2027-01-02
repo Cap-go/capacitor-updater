@@ -4,6 +4,14 @@ import XCTest
 
 final class PendingDeleteStoreTests: XCTestCase {
     func testConcurrentCompletionsAndEnqueuesSurviveReopeningDefaults() throws {
+        try checkConcurrentDeletes(batch: false)
+    }
+
+    func testBatchedDeletesPreserveConcurrentEnqueues() throws {
+        try checkConcurrentDeletes(batch: true)
+    }
+
+    private func checkConcurrentDeletes(batch: Bool) throws {
         let suite = "pending-deletes-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -15,12 +23,13 @@ final class PendingDeleteStoreTests: XCTestCase {
 
         DispatchQueue.concurrentPerform(iterations: old.count * 2) { index in
             if index.isMultiple(of: 2) {
-                cleanup.remove(old[index / 2])
+                cleanup.remove(old[index / 2], synchronize: !batch)
             } else {
                 fallback.insert(new[index / 2])
             }
         }
 
+        if batch { defaults.synchronize() }
         let reopened = PendingDeleteStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
         XCTAssertEqual(reopened.ids(), Set(new))
         new.forEach(reopened.remove)

@@ -34,8 +34,15 @@ extension UserDefaults: ObjectSavable {
     }
 
     func getObj<Object>(forKey: String, castTo type: Object.Type) throws -> Object where Object: Decodable {
+        try getObj(forKey: forKey, castTo: type, decoder: JSONDecoder())
+    }
+
+    func getObj<Object>(forKey: String, castTo type: Object.Type, decoder: JSONDecoder) throws -> Object where Object: Decodable {
         guard let data: Data = data(forKey: forKey) else { throw ObjectSavableError.noValue }
-        let decoder: JSONDecoder = JSONDecoder()
+        return try decodeObj(from: data, castTo: type, decoder: decoder)
+    }
+
+    func decodeObj<Object>(from data: Data, castTo type: Object.Type, decoder: JSONDecoder) throws -> Object where Object: Decodable {
         do {
             let object: Object = try decoder.decode(type, from: data)
             return object
@@ -87,6 +94,11 @@ final class BundleInfoCache {
             throw ObjectSavableError.noValue
         }
 
+        return try decode(id: id, raw: rawData)
+    }
+
+    /// Decodes `raw` from a prefs snapshot, reusing a cache hit when the stored bytes are unchanged.
+    func decode(id: String, raw rawData: Data) throws -> BundleInfo {
         lock.lock()
         defer { lock.unlock() }
 
