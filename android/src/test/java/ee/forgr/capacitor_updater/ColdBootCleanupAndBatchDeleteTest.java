@@ -433,10 +433,7 @@ public class ColdBootCleanupAndBatchDeleteTest {
         Thread.currentThread().interrupt();
         try {
             h.updater.deleteObsoleteBundles(Arrays.asList("int0000001"));
-            assertTrue(
-                "Interrupt present before the finalize prefs commit must be restored",
-                Thread.currentThread().isInterrupted()
-            );
+            assertTrue("Interrupt present before the finalize prefs commit must be restored", Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();
         }
