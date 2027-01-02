@@ -2490,6 +2490,10 @@ public class DownloadService extends Worker {
             if (availableSpace < MIN_ZIP_FREE_BYTES) {
                 pruneZipPartials(partialDir, 0);
                 availableSpace = usableSpaceBytes(target.getParentFile());
+                if (availableSpace < MIN_ZIP_FREE_BYTES && keyedPartial != null && keyedPartial.isFile()) {
+                    deleteZipTempFiles(keyedPartial, infoFile);
+                    availableSpace = usableSpaceBytes(target.getParentFile());
+                }
                 if (availableSpace < MIN_ZIP_FREE_BYTES) {
                     deleteZipTempFiles(legacyTempFile, legacyInfoFile);
                     throw new PreRequestRefusalException("insufficient_disk_space");
@@ -2539,7 +2543,7 @@ public class DownloadService extends Worker {
                 if (isStopped()) {
                     throw new DownloadRetryException("download_stopped");
                 }
-                if (inlineRetriesUsed > 0 && System.nanoTime() >= inlineDeadlineNanos) {
+                if ((inlineRetriesUsed > 0 || restartedCleanAfterBadResume) && System.nanoTime() >= inlineDeadlineNanos) {
                     throw new DownloadRetryException("inline_retry_budget_exhausted");
                 }
                 if (response != null) {
@@ -2550,7 +2554,15 @@ public class DownloadService extends Worker {
                 }
 
                 try {
-                    response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine, entityTag));
+                    if (inlineRetriesUsed > 0 || restartedCleanAfterBadResume) {
+                        long remainingInlineMs = TimeUnit.NANOSECONDS.toMillis(inlineDeadlineNanos - System.nanoTime());
+                        if (remainingInlineMs <= 0L) {
+                            throw new DownloadRetryException("inline_retry_budget_exhausted");
+                        }
+                        response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine, entityTag, remainingInlineMs));
+                    } else {
+                        response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine, entityTag));
+                    }
                 } catch (BlockedRedirectException | MalformedURLException e) {
                     throw e;
                 } catch (IOException e) {
@@ -2591,7 +2603,7 @@ public class DownloadService extends Worker {
                                 response.close();
                                 response = null;
                                 deleteZipTempFiles(tempFile, infoFile);
-                                if (canRestartClean) {
+                                if (canRestartClean && System.nanoTime() < inlineDeadlineNanos) {
                                     if (logger != null) {
                                         logger.warn("Resumed zip partial failed checksum after 416; restarting cleanly from byte 0");
                                     }
@@ -2619,7 +2631,7 @@ public class DownloadService extends Worker {
                     response.close();
                     response = null;
                     deleteZipTempFiles(tempFile, infoFile);
-                    if (canRestartClean) {
+                    if (canRestartClean && System.nanoTime() < inlineDeadlineNanos) {
                         downloadedBytes = 0;
                         entityTag = null;
                         resumedFromPartial = false;
@@ -2661,7 +2673,7 @@ public class DownloadService extends Worker {
                             response.close();
                             response = null;
                             deleteZipTempFiles(tempFile, infoFile);
-                            if (canRestartClean) {
+                            if (canRestartClean && System.nanoTime() < inlineDeadlineNanos) {
                                 if (logger != null) {
                                     logger.warn("Unusable 206 continuation for bundle download; restarting cleanly from byte 0");
                                 }
@@ -2682,7 +2694,7 @@ public class DownloadService extends Worker {
                         response.close();
                         response = null;
                         deleteZipTempFiles(tempFile, infoFile);
-                        if (canRestartClean) {
+                        if (canRestartClean && System.nanoTime() < inlineDeadlineNanos) {
                             restartedCleanAfterBadResume = true;
                             downloadedBytes = 0;
                             entityTag = null;
@@ -2770,7 +2782,7 @@ public class DownloadService extends Worker {
                                 response.close();
                                 response = null;
                                 deleteZipTempFiles(tempFile, infoFile);
-                                if (canRestartClean) {
+                                if (canRestartClean && System.nanoTime() < inlineDeadlineNanos) {
                                     if (logger != null) {
                                         logger.warn("Resumed zip partial failed checksum; restarting cleanly from byte 0");
                                     }
@@ -2922,6 +2934,8 @@ public class DownloadService extends Worker {
             }
             retryableFailure = true;
             throw new DownloadRetryException(e.getMessage(), e);
+        } catch (PreRequestRefusalException e) {
+            throw e;
         } catch (Exception e) {
             if (logger != null) logger.error("Download error: " + e.getMessage());
             throw new RuntimeException(e.getMessage(), e);
@@ -3267,6 +3281,10 @@ public class DownloadService extends Worker {
     }
 
     static Call newZipCall(HttpUrl url, long downloadedBytes, boolean allowEngine, @Nullable String entityTag) {
+        return newZipCall(url, downloadedBytes, allowEngine, entityTag, Long.MAX_VALUE);
+    }
+
+    static Call newZipCall(HttpUrl url, long downloadedBytes, boolean allowEngine, @Nullable String entityTag, long callTimeoutMs) {
         Request request = zipRequest(url, downloadedBytes, allowEngine, entityTag);
         Call.Factory override = zipCallFactoryOverride;
         if (override != null) {
@@ -3275,13 +3293,15 @@ public class DownloadService extends Worker {
         // Zip can stall longer than a JSON API call; keep a floor so
         // responseTimeout cannot shrink large-bundle downloads.
         int zipTimeoutMs = Math.max(httpTimeoutMs, 60_000);
-        OkHttpClient zipClient = sharedClient
+        OkHttpClient.Builder zipClient = sharedClient
             .newBuilder()
             .connectTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
-            .writeTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
-            .build();
-        return zipClient.newCall(request);
+            .writeTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS);
+        if (callTimeoutMs > 0L && callTimeoutMs < Long.MAX_VALUE) {
+            zipClient.callTimeout(Math.max(1L, callTimeoutMs), TimeUnit.MILLISECONDS);
+        }
+        return zipClient.build().newCall(request);
     }
 
     static long parseUnsatisfiedContentRangeTotal(String contentRange) {
