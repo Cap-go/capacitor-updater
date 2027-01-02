@@ -533,6 +533,14 @@ final class IoBufferSizeTests: XCTestCase {
         XCTAssertEqual(CryptoCipher.checksumBufferBytes(), 256 * 1024)
         XCTAssertEqual(CryptoCipher.copyBufferBytes(), 256 * 1024)
     }
+
+    func testIoBufferHintsStayBoundedWithoutNarrowingLargeLengths() {
+        XCTAssertEqual(CryptoCipher.ioBufferBytes(-1), 256 * 1024)
+        XCTAssertEqual(CryptoCipher.ioBufferBytes(0), 8192)
+        XCTAssertEqual(CryptoCipher.ioBufferBytes(2048), 8192)
+        XCTAssertEqual(CryptoCipher.ioBufferBytes(12000), 12000)
+        XCTAssertEqual(CryptoCipher.ioBufferBytes(Int64.max), 256 * 1024)
+    }
 }
 
 final class ManifestConcurrencyTests: XCTestCase {

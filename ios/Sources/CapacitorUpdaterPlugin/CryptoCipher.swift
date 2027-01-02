@@ -370,12 +370,17 @@ public struct CryptoCipher {
         }
     }
 
-    /// 256 KiB: one size for checksum, copy, and decode.
+    /// 256 KiB for large or unknown inputs and decode.
     /// 64 workers * 256 KiB = 16 MiB for one buffer; AES/Brotli hold two (~32 MiB).
     static let ioBufferBytesValue = 256 * 1024
 
     static func ioBufferBytes() -> Int {
         return ioBufferBytesValue
+    }
+
+    // A length hint only controls allocation. Always read to EOF, even if the size changes.
+    static func ioBufferBytes(_ sizeHint: Int64) -> Int {
+        return sizeHint < 0 ? ioBufferBytesValue : max(8 * 1024, min(Int(clamping: sizeHint), ioBufferBytesValue))
     }
 
     static func checksumBufferBytes() -> Int {

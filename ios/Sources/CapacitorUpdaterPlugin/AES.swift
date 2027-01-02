@@ -183,7 +183,7 @@ public struct AES128Key {
             }
         }
 
-        let bufferSize = CryptoCipher.ioBufferBytes()
+        let bufferSize = CryptoCipher.ioBufferBytes(sourceSize)
         let outBufSize = bufferSize + 2 * AESConstants.blockSize
         let inPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { inPtr.deallocate() }
