@@ -3,6 +3,7 @@
  */
 
 const KEEP_FLAG_KEY = '__capgo_keep_url_path_after_reload';
+const STALE_CURSOR_KEY = '__capgo_history_stale_cursor__';
 const HISTORY_STORAGE_KEY = '__capgo_history_stack__';
 const MAX_STACK_ENTRIES = 100;
 const REWIND_TIMEOUT_MS = 250;
@@ -288,28 +289,156 @@ if (isBrowser) {
       pushJsonCache = null;
     };
 
-    const readStored = (): StoredHistory => {
-      let raw: string | null;
+    // A native reload may land at /, so remember the accepted route independently
+    // of the unreadable stack. Only trust a duplicate's index after matching every entry.
+    type CursorRepair = { url: string; index: number | null; replace?: boolean };
+    // A second document may be able to write before it can read the previous
+    // document's repairs. Give each document its own ordered batch until commit.
+    let inheritedRepairs: CursorRepair[] | undefined;
+    let cursorRepairs: CursorRepair[] = [];
+    let repairSlot: number | undefined;
+    let committedThrough = -1;
+    const repairKey = (slot: number) => STALE_CURSOR_KEY + slot;
+    const repairSlots = () => {
+      const storage = window.sessionStorage;
+      const slots: number[] = [];
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (key?.startsWith(STALE_CURSOR_KEY)) {
+          const slot = Number(key.slice(STALE_CURSOR_KEY.length));
+          if (Number.isSafeInteger(slot) && slot >= 0 && key === repairKey(slot)) {
+            slots.push(slot);
+          }
+        }
+      }
+      return slots.sort((a, b) => a - b);
+    };
+    let replayRepairs = false;
+    const appendRepair = (repairs: CursorRepair[], { url, index, replace }: CursorRepair) => {
+      const last = repairs[repairs.length - 1];
+      if (replace && last?.replace !== undefined) {
+        // Replacing a failed push changes its destination, not its effect on Back.
+        last.url = url;
+      } else {
+        repairs.push({ url, index, replace });
+        if (repairs.length > MAX_STACK_ENTRIES) {
+          repairs.shift();
+        }
+      }
+    };
+
+    const persistRepairs = (repairs: CursorRepair[]) => {
+      cursorRepairs = repairs;
+      replayRepairs = false;
       try {
-        raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
+        if (repairSlot === undefined) {
+          const slots = repairSlots();
+          repairSlot = slots.length ? slots[slots.length - 1] + 1 : 0;
+        }
+        window.sessionStorage.setItem(repairKey(repairSlot), JSON.stringify(cursorRepairs));
       } catch {
-        invalidateStoredCache();
-        return { stack: [], index: -1 };
+        // Storage may reject writes as well as reads.
       }
-      if (cachedStored !== null && raw === cachedRaw) {
-        return cachedStored;
-      }
-      invalidateStoredCache();
-      let next: StoredHistory = { stack: [], index: -1 };
+    };
+
+    const markCursorStale = (url: string, replace?: boolean, previous?: StoredHistory | null) => {
+      const current = previous ? getNavigationEntryIndex(win) : null;
+      const index =
+        previous && current !== null && matchesNavigationStack(win, previous.stack, current) ? current : null;
+      appendRepair(cursorRepairs, { url, index, replace });
+      persistRepairs(cursorRepairs);
+    };
+
+    const parseRepairs = (raw: string | null): CursorRepair[] => {
       if (raw) {
         try {
-          const parsed = JSON.parse(raw) as StoredHistory;
+          const markers = JSON.parse(raw);
+          if (
+            Array.isArray(markers) &&
+            markers.length <= MAX_STACK_ENTRIES &&
+            markers.every(
+              (marker) =>
+                typeof marker?.url === 'string' &&
+                /^\/(?![/\\])/.test(marker.url) &&
+                (marker.index === null || Number.isInteger(marker.index)) &&
+                (marker.replace === undefined || typeof marker.replace === 'boolean'),
+            )
+          ) {
+            return markers;
+          }
+        } catch {
+          // A malformed marker must not prevent restoring a valid stack.
+        }
+      }
+      return [];
+    };
+
+    const parseStored = (raw: string | null): StoredHistory => {
+      let next: StoredHistory = { stack: [], index: -1 };
+      committedThrough = -1;
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as StoredHistory & { committedThrough?: number };
           if (parsed && Array.isArray(parsed.stack) && typeof parsed.index === 'number') {
+            if (typeof parsed.committedThrough === 'number' && Number.isSafeInteger(parsed.committedThrough)) {
+              committedThrough = parsed.committedThrough;
+            }
             // Externally written fractional indices (e.g. 1.5) are floored so every consumer sees an integer slot.
             next = Number.isInteger(parsed.index) ? parsed : { stack: parsed.stack, index: Math.floor(parsed.index) };
           }
         } catch {
           // Malformed JSON falls back to empty stack.
+        }
+      }
+      return next;
+    };
+
+    const readInheritedRepairs = (): CursorRepair[] => {
+      let prior: CursorRepair[] = [];
+      const slots = repairSlots();
+      for (const slot of slots) {
+        if (slot <= committedThrough || slot === repairSlot) continue;
+        const batch = window.sessionStorage.getItem(repairKey(slot));
+        prior = prior.concat(parseRepairs(batch)).slice(-MAX_STACK_ENTRIES);
+      }
+      repairSlot ??= Math.max(committedThrough, slots[slots.length - 1] ?? -1) + 1;
+      return prior;
+    };
+
+    const applyRepair = (stored: StoredHistory, { url, index, replace }: CursorRepair): StoredHistory => {
+      if (replace !== undefined) {
+        return applyNavigationToStack(stored, url, replace);
+      }
+      return index !== null && stored.stack[index] === url
+        ? { stack: stored.stack, index }
+        : applyPopstateToStack(stored, url);
+    };
+
+    // null means the read failed. Only a successful read can establish an empty stack.
+    const readStored = (): StoredHistory | null => {
+      let raw: string | null;
+      try {
+        raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
+      } catch {
+        invalidateStoredCache();
+        return null;
+      }
+      if (cachedStored !== null && raw === cachedRaw) {
+        return cachedStored;
+      }
+      invalidateStoredCache();
+      let next = parseStored(raw);
+      if (!inheritedRepairs) {
+        try {
+          inheritedRepairs = readInheritedRepairs();
+          replayRepairs ||= inheritedRepairs.length > 0;
+        } catch {
+          return null;
+        }
+      }
+      if (replayRepairs) {
+        for (const repair of [...inheritedRepairs, ...cursorRepairs]) {
+          next = applyRepair(next, repair);
         }
       }
       cachedRaw = raw;
@@ -340,11 +469,48 @@ if (isBrowser) {
       return JSON.stringify({ stack, index });
     };
 
+    const clearRepairs = (slots: number[]) => {
+      inheritedRepairs = [];
+      cursorRepairs = [];
+      replayRepairs = false;
+      repairSlot = committedThrough + 1;
+      for (const slot of slots) {
+        try {
+          // Keep the boundary discoverable until the plain stack write succeeds.
+          // An empty batch cannot replay if its final removal is rejected.
+          if (slot === committedThrough) {
+            window.sessionStorage.setItem(repairKey(slot), '[]');
+          } else {
+            window.sessionStorage.removeItem(repairKey(slot));
+          }
+        } catch {
+          // Leave the highest slot present so an unreadable startup allocates
+          // beyond the committed boundary even if some lower slots were removed.
+          return false;
+        }
+      }
+      return true;
+    };
+
     const writeStoredPayload = (stack: string[], index: number, payload: string): void => {
       try {
-        window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
+        // Commit the batch boundary atomically with the stack. A read-only batch
+        // left behind by cleanup must never be applied to this stack a second time.
+        const needsCleanup = committedThrough >= 0 || cursorRepairs.length || inheritedRepairs?.length;
+        const slots = needsCleanup ? repairSlots() : [];
+        const through = slots[slots.length - 1] ?? -1;
+        const committed = through >= 0 ? `${payload.slice(0, -1)},"committedThrough":${through}}` : payload;
+        window.sessionStorage.setItem(HISTORY_STORAGE_KEY, committed);
+        committedThrough = through;
         cachedStored = { stack, index };
-        cachedRaw = payload;
+        cachedRaw = committed;
+        if (needsCleanup && clearRepairs(slots) && through >= 0) {
+          window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
+          committedThrough = -1;
+          repairSlot = 0;
+          cachedRaw = payload;
+          window.sessionStorage.removeItem(repairKey(through));
+        }
       } catch {
         // Storage might be unavailable; fail silently and drop cache so future reads stay accurate.
         invalidateStoredCache();
@@ -368,6 +534,8 @@ if (isBrowser) {
       invalidateStoredCache();
       try {
         window.sessionStorage.removeItem(HISTORY_STORAGE_KEY);
+        committedThrough = -1;
+        clearRepairs(repairSlots());
       } catch {
         // ignore
       }
@@ -438,8 +606,9 @@ if (isBrowser) {
     const MAX_PENDING_PHYSICAL = MAX_STACK_ENTRIES * 2;
     let featureActive = false;
     let pendingNativeFlag = false;
-    let pendingHadSavedHistory = false;
+    let pendingHadSavedHistory: boolean | null = false;
     let pendingTouched = false;
+    let pendingRepairs: CursorRepair[] = [];
     let pendingHistory: StoredHistory = { stack: [], index: -1 };
     let trackPhysicalUntilRestore = false;
     let physicalNavStartIndex: number | null = null;
@@ -457,6 +626,9 @@ if (isBrowser) {
     let logicalEntryIds: number[] = [];
     let startupStates: StartupStateSnapshot[] = [];
     let isRewinding = false;
+    // Navigations accepted during a rewind while storage was unreadable. They are folded into the
+    // saved stack once restoreHistory() can read it, as a successful record() would have done.
+    let unreadableRewindNavigations: { url: string; replace: boolean; state: unknown }[] = [];
     let cancelPendingRewind: (() => void) | null = null;
     let compensateRewindPush: (() => void) | null = null;
     let activeRewindTargetUrl: string | null = null;
@@ -546,6 +718,7 @@ if (isBrowser) {
       pendingNativeFlag = false;
       pendingHadSavedHistory = false;
       pendingTouched = false;
+      pendingRepairs = [];
       pendingHistory = { stack: [], index: -1 };
     };
 
@@ -813,7 +986,7 @@ if (isBrowser) {
       }
     };
 
-    const clearPendingRewind = () => {
+    const clearPendingRewind = (keepNavigations = false) => {
       cancelPendingRewind?.();
       cancelPendingRewind = null;
       compensateRewindPush = null;
@@ -822,6 +995,9 @@ if (isBrowser) {
       activeRewindTargetNavIndex = null;
       activeRewindTargetStateFingerprint = null;
       activeRewindPendingPushes = 0;
+      if (!keepNavigations) {
+        unreadableRewindNavigations = [];
+      }
       clearPendingRewindMatchMarker();
       clearLateRewind();
     };
@@ -863,9 +1039,53 @@ if (isBrowser) {
       if (!current) {
         return;
       }
-      if (stored.stack.length === 0) {
+      if (stored && replayRepairs && stored.stack.length > 0) {
+        writeStored(stored.stack, stored.index);
+      } else if (stored?.stack.length === 0) {
         writeStored([current], 0);
       }
+    };
+
+    // A startup navigation that could not be recorded makes the saved cursor stale. Keep the
+    // saved data untouched, but never replay it over the live route once storage recovers.
+    const abandonPendingRestore = () => {
+      if (isRewinding || lateRewindActive) {
+        // A queued traversal is still running; its completion path owns the restore state.
+        return;
+      }
+      clearPhysicalTracking();
+      clearStartupMetadata();
+      hasRestored = true;
+      restoredEntryCount = 0;
+    };
+
+    // Apply navigations buffered while reads failed, in order, on the first successful read.
+    const drainUnreadableNavigations = (stored: StoredHistory): StoredHistory => {
+      if (unreadableRewindNavigations.length === 0) {
+        return stored;
+      }
+      let next = stored;
+      for (const nav of unreadableRewindNavigations) {
+        next = applyNavigationWithMeta(next, nav.url, nav.replace, nav.state).history;
+      }
+      unreadableRewindNavigations = [];
+      return next;
+    };
+
+    // The first readable navigation must see all accepted operations before preflight
+    // moves the cursor or a write clears them. Once restoration ends, the URL log
+    // includes both rewind operations and any subsequent navigations. Replaying
+    // the stateful rewind buffer as well would apply its operations twice.
+    const readForNavigation = () => {
+      if (!replayRepairs && cursorRepairs.length) {
+        replayRepairs = true;
+        invalidateStoredCache();
+      }
+      const stored = readStored();
+      if (stored && unreadableRewindNavigations.length > 0) {
+        unreadableRewindNavigations = [];
+      }
+      return stored;
     };
 
     const record = (replace: boolean) => {
@@ -879,6 +1099,9 @@ if (isBrowser) {
       if (!featureActive && pendingNativeFlag) {
         pendingTouched = true;
         if (!pendingHadSavedHistory) {
+          if (pendingHadSavedHistory === null) {
+            appendRepair(pendingRepairs, { url: normalized, replace, index: null });
+          }
           pendingHistory = applyNavigationToStack(pendingHistory, normalized, replace);
           return;
         }
@@ -891,14 +1114,29 @@ if (isBrowser) {
       restoredEntryCount = 0;
       if (!hasRestored) {
         const acceptedState = cloneHistoryState(history.state);
-        const result = applyNavigationWithMeta(readStored(), normalized, replace, acceptedState);
+        const stored = readStored();
+        if (!stored) {
+          markCursorStale(normalized, replace);
+          if (isRewinding || lateRewindActive) {
+            unreadableRewindNavigations.push({ url: normalized, replace, state: acceptedState });
+            return;
+          }
+          abandonPendingRestore();
+          return;
+        }
+        // Keep accepted navigations in order: older buffered ones before this newer one.
+        const result = applyNavigationWithMeta(drainUnreadableNavigations(stored), normalized, replace, acceptedState);
         writeStored(result.history.stack, result.history.index);
         if (trackPhysicalUntilRestore) {
           updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
         }
         return;
       }
-      const stored = readStored();
+      const stored = readForNavigation();
+      if (!stored) {
+        markCursorStale(normalized, replace);
+        return;
+      }
       if (replace && stored.stack.length > 0 && stored.stack.length <= MAX_STACK_ENTRIES) {
         const idx = stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
         if (stored.stack[idx] === normalized && stored.index === idx) {
@@ -960,7 +1198,12 @@ if (isBrowser) {
           // An entry that cannot be re-serialized (even one about to be evicted) must not block this navigation's
           // synchronous write: drop the possibly mutated cache and use main's trim-then-serialize full path.
           invalidateStoredCache();
-          const fresh = applyNavigationToStack(readStored(), normalized, replace);
+          const snapshot = readStored();
+          if (!snapshot) {
+            markCursorStale(normalized, replace);
+            return;
+          }
+          const fresh = applyNavigationToStack(snapshot, normalized, replace);
           writeStored(fresh.stack, fresh.index);
           return;
         }
@@ -1151,8 +1394,13 @@ if (isBrowser) {
       if (!featureActive || isRestoring || isRewinding || lateRewindActive || hasRestored) {
         return;
       }
-      const stored = readStored();
-      if (stored.stack.length === 0) {
+      let stored = readStored();
+      if (stored && unreadableRewindNavigations.length > 0) {
+        // A failed read keeps the buffer for the next successful read instead of dropping it.
+        stored = drainUnreadableNavigations(stored);
+        writeStored(stored.stack, stored.index);
+      }
+      if (!stored || stored.stack.length === 0) {
         clearPhysicalTracking();
         clearStartupMetadata();
         hasRestored = true;
@@ -1281,6 +1529,9 @@ if (isBrowser) {
     ): void => {
       if (isPendingStartup && !pendingHadSavedHistory) {
         pendingTouched = true;
+        if (pendingHadSavedHistory === null) {
+          appendRepair(pendingRepairs, { url: normalized, index: null });
+        }
         pendingHistory = applyPopstateToStack(pendingHistory, normalized);
         return;
       }
@@ -1290,7 +1541,15 @@ if (isBrowser) {
       } else {
         restoredEntryCount = 0;
       }
+      const previous = cachedStored;
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
+      if (!targetHistory) {
+        markCursorStale(normalized, undefined, previous);
+        if (!hasRestored) {
+          abandonPendingRestore();
+        }
+        return;
+      }
       const saveHistory = (next: StoredHistory) => {
         if (isPendingStartup) {
           pendingHistory = next;
@@ -1387,7 +1646,15 @@ if (isBrowser) {
         return false;
       }
       if (hasRestored) {
-        const stored = readStored();
+        // After an unreadable rewind, preUrl is the rewind destination, not a user
+        // traversal. Let record() apply all repairs against the original cursor first.
+        if (unreadableRewindNavigations.length > 0) {
+          return false;
+        }
+        const stored = readForNavigation();
+        if (!stored) {
+          return false;
+        }
         const currentTracked = stored.index >= 0 ? stored.stack[stored.index] : undefined;
         if (currentTracked === preUrl) {
           const cursor = validatedCursorChange(stored.stack, stored.index, preUrl);
@@ -1441,6 +1708,10 @@ if (isBrowser) {
         return false;
       }
       const targetHistory = isPendingStartup ? pendingHistory : readStored();
+      if (!targetHistory) {
+        // Speculative preflight: the native navigation may still be rejected, so let record() decide.
+        return false;
+      }
       const currentTracked = targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
       if (currentTracked && preUrl !== currentTracked) {
         const preState = readStartupState();
@@ -1518,7 +1789,12 @@ if (isBrowser) {
         return;
       }
       restoredEntryCount = 0;
-      const stored = readStored();
+      const previous = cachedStored;
+      const stored = readForNavigation();
+      if (!stored) {
+        markCursorStale(normalized, undefined, previous);
+        return;
+      }
       if (stored.stack.length <= MAX_STACK_ENTRIES) {
         const idx = stored.stack.lastIndexOf(normalized);
         if (idx >= 0 && stored.stack.indexOf(normalized) === idx) {
@@ -1556,7 +1832,7 @@ if (isBrowser) {
         if (generation === patchGeneration) {
           if (shouldCancelRewind) {
             // A pushState at the rewind destination advances past physical index 0; abort replay to avoid duplicating entries.
-            clearPendingRewind();
+            clearPendingRewind(true);
             clearStartupMetadata();
             hasRestored = true;
             restoredEntryCount = 0;
@@ -1651,11 +1927,31 @@ if (isBrowser) {
       }
     };
 
+    // Saved history will be replayed: track startup metadata and the physical origin so the replay
+    // can rewind any navigation made before restoration instead of duplicating browser entries.
+    const armSavedHistoryTracking = (saved: StoredHistory, initial: string | null | undefined) => {
+      initStartupMetadata(saved.stack.length, saved.index, history.state);
+      const initialStateSnapshot = startupStates[saved.index]?.state;
+      trackPhysicalUntilRestore = true;
+      physicalNavStartIndex = getNavigationEntryIndex(win);
+      physicalOriginUrl = initial || null;
+      physicalOriginState = initialStateSnapshot;
+      physicalOriginStateFingerprint = UNCOMPUTED_FINGERPRINT;
+      physicalStack = [initial ?? ''];
+      physicalStates = [initialStateSnapshot];
+      physicalStateFingerprints = [UNCOMPUTED_FINGERPRINT];
+      physicalEntryIds = [logicalEntryIds[saved.index] ?? 0];
+      physicalIndex = 0;
+      physicalBaseOffset = 0;
+      physicalOffsetAmbiguous = false;
+    };
+
     const applyKeepUrlPathFlag = (nextEnabled: boolean) => {
       const wasPending = pendingNativeFlag;
       const hadSaved = pendingHadSavedHistory;
       const touched = pendingTouched;
       const bufferedHistory = pendingHistory;
+      const bufferedRepairs = pendingRepairs;
       resetPendingState();
       try {
         if (nextEnabled) {
@@ -1670,8 +1966,22 @@ if (isBrowser) {
         if (wasPending) {
           if (!hadSaved) {
             clearPhysicalTracking();
-            if (bufferedHistory.stack.length > 0) {
+            // A failed startup read cannot authorize replacing a saved stack. Only commit
+            // the URL buffer if storage was empty or a retry now confirms it is empty.
+            const retried = hadSaved === null ? readStored() : null;
+            if (retried && retried.stack.length > 0 && !touched) {
+              // The retry found saved history before any startup navigation: replay it like a
+              // successful initial read, with physical tracking for navigation before restore.
+              armSavedHistoryTracking(clampHistoryIndex(retried), currentRelativeUrl());
+            } else if (bufferedHistory.stack.length > 0 && (hadSaved === false || retried?.stack.length === 0)) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
+              hasRestored = true;
+            } else if (touched || (hadSaved === null && retried === null)) {
+              if (bufferedRepairs.length > 0) {
+                persistRepairs(bufferedRepairs);
+              }
+              // Untracked startup navigation, or still unreadable: no physical metadata exists to
+              // replay saved history safely. Keep saved data untouched and skip the replay.
               hasRestored = true;
             }
           } else if (touched && bufferedHistory.stack.length > 0) {
@@ -1806,29 +2116,16 @@ if (isBrowser) {
       pendingNativeFlag = true;
       const existing = readStored();
       const initial = currentRelativeUrl();
-      if (existing.stack.length > 0) {
+      if (existing && existing.stack.length > 0) {
         pendingHadSavedHistory = true;
         pendingHistory = clampHistoryIndex(existing);
       } else {
-        pendingHadSavedHistory = false;
+        pendingHadSavedHistory = existing === null ? null : false;
         pendingHistory = initial ? { stack: [initial], index: 0 } : { stack: [], index: -1 };
       }
       pendingTouched = false;
-      if (existing.stack.length > 0) {
-        initStartupMetadata(pendingHistory.stack.length, pendingHistory.index, history.state);
-        const initialStateSnapshot = startupStates[pendingHistory.index]?.state;
-        trackPhysicalUntilRestore = true;
-        physicalNavStartIndex = getNavigationEntryIndex(win);
-        physicalOriginUrl = initial || null;
-        physicalOriginState = initialStateSnapshot;
-        physicalOriginStateFingerprint = UNCOMPUTED_FINGERPRINT;
-        physicalStack = [initial ?? ''];
-        physicalStates = [initialStateSnapshot];
-        physicalStateFingerprints = [UNCOMPUTED_FINGERPRINT];
-        physicalEntryIds = [logicalEntryIds[pendingHistory.index] ?? 0];
-        physicalIndex = 0;
-        physicalBaseOffset = 0;
-        physicalOffsetAmbiguous = false;
+      if (existing && existing.stack.length > 0) {
+        armSavedHistoryTracking(pendingHistory, initial);
       }
       patchHistory();
     } else {

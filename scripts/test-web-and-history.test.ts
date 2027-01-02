@@ -6,6 +6,12 @@ type Listener = (event: unknown) => void;
 
 class MockStorage {
   private map = new Map<string, string>();
+  get length(): number {
+    return this.map.size;
+  }
+  key(index: number): string | null {
+    return [...this.map.keys()][index] ?? null;
+  }
   getItem(key: string): string | null {
     return this.map.has(key) ? (this.map.get(key) ?? null) : null;
   }
@@ -65,6 +71,7 @@ function installMockBrowser(options: {
   initialPath: string;
   readyState?: string;
   keepFlag?: boolean;
+  sessionStorage?: MockStorage;
   stored?: { stack: string[]; index: number } | null;
   asyncGo?: boolean;
   throwOnSecondReplace?: boolean;
@@ -76,7 +83,7 @@ function installMockBrowser(options: {
 
   const origin = 'https://app.local';
   const localStorage = new MockStorage();
-  const sessionStorage = new MockStorage();
+  const sessionStorage = options.sessionStorage ?? new MockStorage();
   if (options.keepFlag) {
     localStorage.setItem('__capgo_keep_url_path_after_reload', '1');
   }
@@ -645,6 +652,614 @@ describe('src/history.ts', () => {
       stack: ['/home', '/items?filter=active#top'],
       index: 1,
     });
+  });
+
+  it('preserves saved history when the initial read throws and retries on restore', async () => {
+    const stored = { stack: ['/start', '/saved'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/saved', readyState: 'complete', keepFlag: true, stored });
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+
+    await loadHistoryFresh();
+
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
+    expect(env.browserStack).toEqual(stored.stack);
+  });
+
+  it('skips only writes based on unreadable history and resumes after recovery', async () => {
+    const stored = { stack: ['/start', '/saved'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/saved', readyState: 'complete', keepFlag: true, stored });
+    await loadHistoryFresh();
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+
+    env.history.pushState({}, '', '/temporary');
+    env.history.replaceState({}, '', '/other');
+    env.dispatchWindowEvent(new MockEvent('popstate'));
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
+
+    env.sessionStorage.getItem = get;
+    env.setLocationPath('/saved');
+    env.history.pushState({}, '', '/next');
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/saved', '/next'],
+      index: 2,
+    });
+  });
+
+  it.each([true, false])('retains failed pushes before a failed replace (deferred iOS: %s)', async (ios) => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = ios ? captureKeepUrlPathListener(env) : null;
+    if (!ios) await loadHistoryFresh();
+    const { sessionStorage } = env;
+    const get = sessionStorage.getItem.bind(sessionStorage);
+    sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    if (ios) await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    env.history.pushState({}, '', '/d');
+    env.history.replaceState({}, '', '/e');
+    sessionStorage.getItem = get;
+    listener?.getCallback()!({ enabled: true });
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserStack).toEqual(['/a', '/b', '/c', '/e']);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe('/c');
+  });
+
+  it.each(['push', 'replace', 'back'])('applies skipped pushes before a readable %s', async (action) => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    await loadHistoryFresh();
+    const { sessionStorage } = env;
+    const get = sessionStorage.getItem.bind(sessionStorage);
+    sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    env.history.pushState({}, '', '/c');
+    env.history.pushState({}, '', '/c2');
+    sessionStorage.getItem = get;
+    if (action === 'back') {
+      env.history.go(-1);
+    } else {
+      env.history[action === 'push' ? 'pushState' : 'replaceState']({}, '', '/d');
+    }
+    const stack = [...env.browserStack];
+    const index = env.browserIndex;
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({ stack, index });
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserStack).toEqual(stack);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe(stack[index - 1]);
+  });
+
+  const installRepairBatches = (failedSlot?: number) => {
+    const env = installMockBrowser({
+      initialPath: '/',
+      keepFlag: true,
+      readyState: 'complete',
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const { sessionStorage } = env;
+    const set = sessionStorage.setItem.bind(sessionStorage);
+    const remove = sessionStorage.removeItem.bind(sessionStorage);
+    for (const [slot, url] of ['/c', '/d'].entries()) {
+      set('__capgo_history_stale_cursor__' + slot, JSON.stringify([{ url, index: null, replace: false }]));
+    }
+    if (failedSlot !== undefined) {
+      sessionStorage.removeItem = (key) => {
+        if (key === '__capgo_history_stale_cursor__' + failedSlot) {
+          throw new Error('SecurityError');
+        }
+        remove(key);
+      };
+    }
+    return { env, sessionStorage, set, remove };
+  };
+
+  it.each(['cleanup write', 'batch removal'])('preserves new unreadable pushes after failed %s', async (failure) => {
+    const { env, sessionStorage, set, remove } = installRepairBatches();
+    let writes = 0;
+    sessionStorage.setItem = (key, value) => {
+      if (key === '__capgo_history_stack__' && ++writes === 2 && failure === 'cleanup write') {
+        throw new Error('QuotaExceededError');
+      }
+      set(key, value);
+    };
+    sessionStorage.removeItem = (key) => {
+      if (key === '__capgo_history_stale_cursor__1' && failure === 'batch removal') {
+        throw new Error('SecurityError');
+      }
+      remove(key);
+    };
+    await loadHistoryFresh();
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    sessionStorage.setItem = set;
+    sessionStorage.removeItem = remove;
+    restoreGlobals();
+    const next = installMockBrowser({ initialPath: '/d', keepFlag: true, readyState: 'complete', sessionStorage });
+    const get = sessionStorage.getItem.bind(sessionStorage);
+    sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    await loadHistoryFresh();
+    next.history.pushState({}, '', '/e');
+    sessionStorage.getItem = get;
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/', keepFlag: true, readyState: 'complete', sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserStack).toEqual(['/a', '/b', '/c', '/d', '/e']);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe('/d');
+  });
+
+  it.each([0, 1])('does not replay committed history when removing repair batch %s fails', async (failedSlot) => {
+    const { env, sessionStorage, remove } = installRepairBatches(failedSlot);
+    await loadHistoryFresh();
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    sessionStorage.removeItem = remove;
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/', keepFlag: true, readyState: 'complete', sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe('/c');
+  });
+
+  it.each([0, 1])('does not replay committed history when repair batch %s is read-only', async (failedSlot) => {
+    const { env, sessionStorage, set, remove } = installRepairBatches(failedSlot);
+    sessionStorage.setItem = (key, value) => {
+      if (key === '__capgo_history_stale_cursor__' + failedSlot) {
+        throw new Error('SecurityError');
+      }
+      set(key, value);
+    };
+    await loadHistoryFresh();
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    env.history.pushState({}, '', '/e');
+    sessionStorage.removeItem = remove;
+    sessionStorage.setItem = set;
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/', keepFlag: true, readyState: 'complete', sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserStack).toEqual(['/a', '/b', '/c', '/d', '/e']);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe('/d');
+  });
+
+  it.each([true, false])(
+    'keeps earlier repairs through consecutive unreadable startups (reload: %s)',
+    async (reload) => {
+      const first = installMockBrowser({
+        initialPath: '/b',
+        readyState: 'complete',
+        keepFlag: true,
+        stored: { stack: ['/a', '/b'], index: 1 },
+      });
+      await loadHistoryFresh();
+      const { sessionStorage } = first;
+      const get = sessionStorage.getItem.bind(sessionStorage);
+      sessionStorage.getItem = () => {
+        throw new Error('SecurityError');
+      };
+      first.history.pushState({}, '', '/c');
+      restoreGlobals();
+      const second = installMockBrowser({ initialPath: '/c', readyState: 'complete', sessionStorage });
+      const listener = captureKeepUrlPathListener(second);
+      await loadHistoryFresh();
+      second.history.pushState({}, '', '/d');
+      listener.getCallback()!({ enabled: true });
+      sessionStorage.getItem = get;
+      if (!reload) {
+        second.history.pushState({}, '', '/e');
+      }
+      restoreGlobals();
+      const fresh = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+      await loadHistoryFresh();
+      expect(fresh.browserStack).toEqual(reload ? ['/a', '/b', '/c', '/d'] : ['/a', '/b', '/c', '/d', '/e']);
+      fresh.history.go(-1);
+      expect(fresh.browserStack[fresh.browserIndex]).toBe(reload ? '/c' : '/d');
+      expect(sessionStorage).toHaveLength(1);
+    },
+  );
+
+  it.each([true, false])(
+    'keeps a buffered replace when a listener pushes at the rewind destination (readable: %s)',
+    async (readable) => {
+      const env = installMockBrowser({
+        initialPath: '/b',
+        readyState: 'complete',
+        stored: { stack: ['/a', '/b'], index: 1 },
+        asyncGo: true,
+      });
+      const listener = captureKeepUrlPathListener(env);
+      window.addEventListener('popstate', () => {
+        if (env.browserStack[env.browserIndex] === '/b') {
+          env.history.pushState({}, '', '/e');
+        }
+      });
+      await loadHistoryFresh();
+      env.history.pushState({}, '', '/c');
+      listener.getCallback()!({ enabled: true });
+      const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+      env.sessionStorage.getItem = () => {
+        if (readable) env.sessionStorage.getItem = get;
+        throw new Error('SecurityError');
+      };
+      env.history.replaceState({}, '', '/d');
+      await env.flushPendingGoPopstates();
+      if (!readable) {
+        env.sessionStorage.getItem = get;
+        env.history.pushState({}, '', '/f');
+      }
+      expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+        stack: readable ? ['/a', '/b', '/d', '/e'] : ['/a', '/b', '/d', '/e', '/f'],
+        index: readable ? 3 : 4,
+      });
+    },
+  );
+
+  it('keeps the validated duplicate entry across a failed Back read and reload', async () => {
+    const stack = ['/a', '/dup', '/middle', '/dup', '/end'];
+    const env = installMockBrowser({
+      initialPath: '/end',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack, index: 4 },
+    });
+    await loadHistoryFresh();
+    const entries = stack.map((path, index) => ({ index, sameDocument: true, url: 'https://app.local' + path }));
+    env.window.navigation = {
+      get currentEntry() {
+        return entries[env.browserIndex];
+      },
+      entries: () => entries,
+    };
+    const { sessionStorage } = env;
+    const get = sessionStorage.getItem.bind(sessionStorage);
+    sessionStorage.getItem = () => {
+      sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    env.history.go(-3);
+    expect(env.browserIndex).toBe(1);
+    restoreGlobals();
+    const fresh = installMockBrowser({ initialPath: '/dup', readyState: 'complete', keepFlag: true, sessionStorage });
+    await loadHistoryFresh();
+    expect(fresh.browserIndex).toBe(1);
+    fresh.history.go(-1);
+    expect(fresh.browserStack[fresh.browserIndex]).toBe('/a');
+  });
+
+  for (const basePath of [true, false]) {
+    for (const action of ['push', 'replace', 'back'] as const) {
+      it(`keeps the live route across a fresh reload after an unreadable ${action} (base path: ${basePath})`, async () => {
+        const stored = { stack: ['/a', '/b'], index: 1 };
+        const env = installMockBrowser({ initialPath: '/b', readyState: 'complete', keepFlag: true, stored });
+        const { sessionStorage } = env;
+        const get = sessionStorage.getItem.bind(sessionStorage);
+        const failOnce = () => {
+          sessionStorage.getItem = () => {
+            sessionStorage.getItem = get;
+            throw new Error('SecurityError');
+          };
+        };
+        if (action === 'back') {
+          await loadHistoryFresh();
+          env.history.pushState({}, '', '/c');
+          failOnce();
+          env.history.go(-1);
+        } else {
+          const { getCallback } = captureKeepUrlPathListener(env);
+          failOnce();
+          await loadHistoryFresh();
+          env.history[action === 'push' ? 'pushState' : 'replaceState']({}, '', '/c');
+          getCallback()!({ enabled: true });
+        }
+        const initialPath = action === 'back' ? '/b' : '/c';
+        expect(env.browserStack[env.browserIndex]).toBe(initialPath);
+        restoreGlobals();
+        const fresh = installMockBrowser({
+          initialPath: basePath ? '/' : initialPath,
+          readyState: 'complete',
+          keepFlag: true,
+          sessionStorage,
+        });
+        const listener = action === 'back' ? null : captureKeepUrlPathListener(fresh);
+        await loadHistoryFresh();
+        listener?.getCallback()!({ enabled: true });
+        expect(fresh.browserStack[fresh.browserIndex]).toBe(initialPath);
+        const saved = JSON.parse(get('__capgo_history_stack__') ?? '{}');
+        expect(saved.stack[saved.index]).toBe(initialPath);
+        expect(saved.stack).toEqual(action === 'replace' ? ['/a', '/c'] : ['/a', '/b', '/c']);
+
+        fresh.history.pushState({}, '', '/later');
+        restoreGlobals();
+        const next = installMockBrowser({ initialPath: '/', readyState: 'complete', keepFlag: true, sessionStorage });
+        await loadHistoryFresh();
+        expect(next.browserStack[next.browserIndex]).toBe('/later');
+      });
+    }
+  }
+
+  it('rechecks unreadable iOS history before committing buffered startup navigation', async () => {
+    const stored = { stack: ['/start', '/saved'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/saved', readyState: 'complete', stored });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/temporary');
+    env.sessionStorage.getItem = get;
+    getCallback()!({ enabled: true });
+
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
+  });
+
+  for (const action of ['push', 'replace', 'back'] as const) {
+    it(`keeps the live route when a startup ${action} read fails and storage recovers before restore`, async () => {
+      const stored = { stack: ['/start', '/saved'], index: 1 };
+      const env = installMockBrowser({ initialPath: '/saved', readyState: 'loading', keepFlag: true, stored });
+      await loadHistoryFresh();
+      const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+      const failNextRead = () => {
+        env.sessionStorage.getItem = () => {
+          throw new Error('SecurityError');
+        };
+      };
+      let expectedHref = 'https://app.local/next';
+      if (action === 'push') {
+        failNextRead();
+        env.history.pushState({}, '', '/next');
+      } else if (action === 'replace') {
+        failNextRead();
+        env.history.replaceState({}, '', '/next');
+      } else {
+        env.history.pushState({}, '', '/next');
+        failNextRead();
+        env.history.go(-1);
+        expectedHref = 'https://app.local/saved';
+      }
+      env.sessionStorage.getItem = get;
+
+      env.document.readyState = 'interactive';
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+      expect((env.window.location as { href: string }).href).toBe(expectedHref);
+      // Unreadable navigations never overwrite saved data, and the stale cursor is not replayed.
+      expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(
+        action === 'back' ? { stack: ['/start', '/saved', '/next'], index: 2 } : stored,
+      );
+    });
+  }
+
+  it('keeps a valid restore when a rejected startup navigation hit a failed read', async () => {
+    const stored = { stack: ['/a', '/b'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/b', readyState: 'loading', keepFlag: true, stored });
+    await loadHistoryFresh();
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    expect(() => env.history.pushState(() => undefined, '', '/c')).toThrow('DataCloneError');
+    env.sessionStorage.getItem = get;
+
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+    expect(env.browserStack).toEqual(['/a', '/b']);
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual(stored);
+  });
+
+  for (const action of ['push', 'replace'] as const) {
+    it(`keeps a ${action} accepted during an in-flight rewind while storage is unreadable`, async () => {
+      const saved = { stack: ['/a', '/b'], index: 1 };
+      const env = installMockBrowser({ initialPath: '/b', readyState: 'complete', stored: saved, asyncGo: true });
+      const { getCallback } = captureKeepUrlPathListener(env);
+      await loadHistoryFresh();
+      env.history.pushState({}, '', '/c');
+      getCallback()!({ enabled: true });
+      const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+      const committed = get('__capgo_history_stack__');
+      env.sessionStorage.getItem = () => {
+        throw new Error('SecurityError');
+      };
+      if (action === 'push') {
+        env.history.pushState({}, '', '/d');
+      } else {
+        env.history.replaceState({}, '', '/d');
+      }
+      expect(get('__capgo_history_stack__')).toBe(committed);
+      env.sessionStorage.getItem = get;
+      for (let i = 0; i < 5; i += 1) {
+        await env.flushPendingGoPopstates();
+      }
+
+      expect(env.browserStack[env.browserIndex]).toBe('/d');
+      const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as typeof saved;
+      expect(after.stack.slice(0, 2)).toEqual(saved.stack);
+      expect(after.stack[after.index]).toBe('/d');
+    });
+  }
+
+  it('arms physical tracking when the iOS authorization retry finds saved history', async () => {
+    const stored = { stack: ['/start', '/saved'], index: 1 };
+    const env = installMockBrowser({ initialPath: '/saved', readyState: 'loading', stored });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    await loadHistoryFresh();
+    getCallback()!({ enabled: true });
+    env.history.pushState({}, '', '/next');
+
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+    expect(env.browserStack).toEqual(['/start', '/saved', '/next']);
+    expect(env.browserStack[env.browserIndex]).toBe('/next');
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/saved', '/next'],
+      index: 2,
+    });
+  });
+
+  const startRewindWithFailedNavigation = async (replace = false) => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    listener.getCallback()!({ enabled: true });
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    env.history[replace ? 'replaceState' : 'pushState']({}, '', '/d');
+    return { env, get, listener };
+  };
+
+  it('keeps a newer readable navigation after a buffered unreadable one during a rewind', async () => {
+    const { env, get } = await startRewindWithFailedNavigation();
+    env.history.pushState({}, '', '/e');
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+
+    expect(env.browserStack[env.browserIndex]).toBe('/e');
+    const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number };
+    expect(after.stack[after.index]).toBe('/e');
+    expect(after.stack.indexOf('/d')).toBeLessThan(after.index);
+  });
+
+  it('keeps a newer readable replace after a buffered unreadable replace during a rewind', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    getCallback()!({ enabled: true });
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = () => {
+      env.sessionStorage.getItem = get;
+      throw new Error('SecurityError');
+    };
+    env.history.replaceState({}, '', '/d');
+    env.history.replaceState({}, '', '/e');
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+
+    expect(env.browserStack[env.browserIndex]).toBe('/e');
+    const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number };
+    expect(after.stack[after.index]).toBe('/e');
+  });
+
+  it('keeps buffered navigations when the restore read also fails and applies them on recovery', async () => {
+    const { env, get } = await startRewindWithFailedNavigation();
+    env.sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+    env.sessionStorage.getItem = get;
+    env.history.pushState({}, '', '/e');
+
+    const after = JSON.parse(get('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number };
+    expect(after.stack[after.index]).toBe('/e');
+    expect(after.stack.slice(-2)).toEqual(['/d', '/e']);
+  });
+
+  it('applies a buffered replacement before the rewind destination can move the saved cursor', async () => {
+    const { env, get } = await startRewindWithFailedNavigation(true);
+    env.sessionStorage.getItem = () => {
+      throw new Error('SecurityError');
+    };
+    await env.flushPendingGoPopstates();
+    env.sessionStorage.getItem = get;
+    env.history.pushState({}, '', '/e');
+
+    expect(JSON.parse(get('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/d', '/e'],
+      index: 3,
+    });
+  });
+
+  it('drops buffered unreadable navigations when tracking is disabled', async () => {
+    const { env, get, listener } = await startRewindWithFailedNavigation();
+    listener.getCallback()!({ enabled: false });
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+    env.history.replaceState({}, '', '/e');
+    listener.getCallback()!({ enabled: true });
+    for (let i = 0; i < 6; i += 1) {
+      await env.flushPendingGoPopstates();
+    }
+
+    expect(env.browserStack[env.browserIndex]).toBe('/e');
+    expect(get('__capgo_history_stack__') ?? '').not.toContain('/d');
+  });
+
+  it('skips untracked replay when the iOS authorization retry is still unreadable', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'loading',
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    const get = env.sessionStorage.getItem.bind(env.sessionStorage);
+    let failures = 2;
+    env.sessionStorage.getItem = (key: string) => {
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error('SecurityError');
+      }
+      return get(key);
+    };
+    await loadHistoryFresh();
+    getCallback()!({ enabled: true });
+    expect(failures).toBe(0);
+    env.history.pushState({}, '', '/c');
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+    expect(env.browserStack).toEqual(['/b', '/c']);
+    expect(env.browserStack[env.browserIndex]).toBe('/c');
   });
 
   it('seeds stored history when sessionStorage is empty', async () => {
